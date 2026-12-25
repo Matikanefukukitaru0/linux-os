@@ -404,7 +404,7 @@ fn battery(s: &Snapshot, out: &mut Vec<Finding>) {
         level: if p <= 5.0 { Level::Trouble } else { Level::Busy },
         short: format!("Battery {p:.0}%"),
         title: "The battery is nearly empty".into(),
-        text: "Plug it in soon. Notepad keeps drafts on disk, but other apps may lose what you have not saved.".into(),
+        text: "Plug it in soon, and save what you are working on.".into(),
         facts: vec![format!("{p:.0}% left")],
         fixes: vec![],
     });

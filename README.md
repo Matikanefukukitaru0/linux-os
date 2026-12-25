@@ -75,7 +75,8 @@ qemu-system-x86_64 -m 1024 -smp 2 -cdrom out/candor.iso
 For a real PC, write the ISO to a stick with any image writer, or on Linux with `dd`,
 and start from it. Secure Boot has to be off. Nothing on the PC is touched until you
 choose *Install Candor*, which takes over a whole disk, and says clearly what is on
-that disk first.
+that disk first. Until then your files are kept in memory only, and gone when you
+switch off.
 
 Good to know: Windows key opens Start and you can type at once, Windows+arrow
 snaps, Windows+E opens Files, Windows+W asks why, Alt+Tab switches, Print takes
@@ -86,7 +87,7 @@ a screenshot.
 On Debian or Ubuntu, with [Rust](https://rustup.rs) installed:
 
 ```bash
-sudo apt install build-essential flex bison bc libelf-dev libssl-dev cpio xorriso erofs-utils mtools zstd gawk python3 musl-tools
+sudo apt install build-essential flex bison bc gawk python3 libelf-dev libssl-dev curl patch xz-utils bzip2 zstd cpio rsync xorriso erofs-utils mtools
 ```
 
 ```bash
@@ -115,6 +116,7 @@ This is a first version, and it would be odd for it to hide its limits.
   that others can reach.
 - The disk is not encrypted, and there are no automatic updates.
 - It has been tested in virtual machines (BIOS and UEFI), **not yet on real PCs**.
+  Expect surprises there, above all with sleep and graphics.
 
 [docs/how-it-works.md](docs/how-it-works.md) explains the insides, the measurements
 and the sources for the problems above.

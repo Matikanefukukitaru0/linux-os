@@ -12,7 +12,7 @@ pub struct AppInfo {
 
 pub const APPS: &[AppInfo] = &[
     AppInfo { id: "files", name: "Files", about: "Your folders, disks and USB sticks", icon: "folder", color: 0xE0A02B, words: "explorer this pc computer documents downloads browse" },
-    AppInfo { id: "notepad", name: "Notepad", about: "Write things down. Drafts survive a power cut", icon: "notebook-pen", color: 0x2F7FC1, words: "text editor write note word" },
+    AppInfo { id: "notepad", name: "Notepad", about: "Write things down. It keeps drafts by itself", icon: "notebook-pen", color: 0x2F7FC1, words: "text editor write note word" },
     AppInfo { id: "pictures", name: "Pictures", about: "Look at photos and images", icon: "image", color: 0x8A5BC7, words: "photo image viewer png jpg" },
     AppInfo { id: "paint", name: "Paint", about: "Draw", icon: "brush", color: 0xD0577E, words: "draw picture mspaint sketch" },
     AppInfo { id: "calculator", name: "Calculator", about: "Sums, with the working shown", icon: "calculator", color: 0x3E8E7E, words: "math sum add calc" },

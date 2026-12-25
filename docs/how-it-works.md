@@ -123,6 +123,11 @@ kernel used here has the fix for a [similar kernel bug](https://lkml.indiana.edu
 so the emulator is the likely cause. That is not proven. `tests/run.py` prints the start
 of the trace if it happens again.
 
+Sleep works in QEMU with four kinds of USB controller (USB 1, USB 2, USB 3 without message
+interrupts, none). With its USB 3 controllers in their usual mode the PC does not wake up:
+the controller never answers the kernel's first command. The emulation is the likely cause
+here too, but only a real PC can tell.
+
 ## Testing
 
 ```bash

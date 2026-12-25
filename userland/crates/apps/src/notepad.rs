@@ -471,6 +471,8 @@ pub struct Notepad {
     draft: PathBuf,
     /// When the draft on disk stopped being up to date.
     stale: Option<Instant>,
+    /// Not installed: everything but sticks is in memory only.
+    trying: bool,
     pick: Option<Pick>,
     ask: Option<Then>,
     then: Option<Then>,
@@ -509,6 +511,7 @@ impl Notepad {
             crlf: false,
             draft: drafts().join(format!("{}-{}.json", candor_core::clock::now(), std::process::id())),
             stale: None,
+            trying: std::path::Path::new("/run/candor/trying").exists(),
             pick: None,
             ask: None,
             then: None,
@@ -747,10 +750,16 @@ impl App for Notepad {
         let mut foot = r.cut_bottom(24);
         ui.line(foot);
         foot = foot.inset2(14, 0);
-        let kept = if !self.changed {
+        // While Candor is only being tried, your folders are in memory.
+        let fleeting = self.trying && self.path.as_ref().is_none_or(|p| !p.starts_with("/media"));
+        let kept = if !self.changed && fleeting {
+            "Saved, but only until this PC is switched off"
+        } else if !self.changed {
             "Saved"
         } else if self.stale.is_some() {
             "Keeping a draft…"
+        } else if self.trying {
+            "Draft kept until this PC is switched off"
         } else {
             "Draft kept: safe even if the power goes"
         };

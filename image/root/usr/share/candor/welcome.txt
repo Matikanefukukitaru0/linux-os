@@ -22,6 +22,10 @@ What happened?
 Want to see all that in action? Open Troublemaker from the Start menu. It
 misbehaves on purpose.
 
+Only trying Candor?
+  Until you install it, what you make is kept in memory, and is gone when the
+  PC is switched off. Save to a USB stick, or open Install Candor.
+
 Handy keys
   Windows            Start menu
   Windows + W        Why is it slow?

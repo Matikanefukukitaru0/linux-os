@@ -39,6 +39,8 @@ impl Diary {
             l.push(b'\n');
             if let Ok(mut f) = std::fs::File::options().append(true).create(true).open(&self.path) {
                 let _ = f.write_all(&l);
+                // it matters most when the power goes a moment later
+                let _ = f.sync_data();
             }
         }
         self.entries.push_back(e);

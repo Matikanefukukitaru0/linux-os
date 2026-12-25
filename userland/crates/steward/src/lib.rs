@@ -223,16 +223,31 @@ impl Steward {
             return;
         }
         let _ = std::fs::write("/run/candor/seen", "");
-        if std::path::Path::new(flag).exists() {
+        let check = sys::read("/run/candor/disk-check").parse().ok();
+        if sys::read("/run/candor/trying") == "broken" {
             self.log(
-                Level::Busy,
-                "The PC went off without warning last time",
-                "It was not shut down: the power went, the battery ran out, or the power button was held. \
-                 The disk has been checked and is fine. Notepad keeps drafts of what you had not saved.",
+                Level::Trouble,
+                "Your files could not be opened",
+                "The part of the disk that holds them is damaged or does not answer. Nothing has been deleted, but this time \
+                 Candor runs without them, and whatever you save now is gone when the PC is switched off, unless you save it on a stick.",
                 true,
             );
+        } else if std::path::Path::new(flag).exists() {
+            let text = format!(
+                "It was not shut down: the power went, the battery ran out, or the power button was held. {} \
+                 Notepad keeps drafts of what you had not saved.",
+                check_story(check)
+            );
+            self.log(Level::Busy, "The PC went off without warning last time", &text, true);
+        } else if check.is_some_and(|c| c != 0) {
+            self.log(Level::Busy, "The disk needed attention", check_story(check), true);
         }
-        let _ = std::fs::write(flag, "");
+        // must be on the disk before the power can go
+        if std::fs::write(flag, "").is_ok() {
+            for f in [flag, "/data"] {
+                let _ = std::fs::File::open(f).and_then(|f| f.sync_all());
+            }
+        }
         if clock::now() < 1_750_000_000 {
             self.log(
                 Level::Busy,
@@ -532,6 +547,19 @@ impl Steward {
         if news {
             self.sent = Some((s, Instant::now()));
         }
+    }
+}
+
+/// What the check of the disk at the start came to, by e2fsck's exit code.
+fn check_story(code: Option<i32>) -> &'static str {
+    match code {
+        Some(0) => "The disk has been checked and is fine.",
+        Some(1..=3) => "The disk has been checked, and some damage was repaired. A file that was being written at that moment may be incomplete.",
+        Some(4..=7) => {
+            "The disk has been checked, and there is damage that could not be repaired without losing something. \
+             Copy what matters to you somewhere else soon."
+        }
+        _ => "The disk could not be checked.",
     }
 }
 

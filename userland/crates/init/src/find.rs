@@ -53,7 +53,10 @@ pub fn run() -> ! {
     let data = devices().into_iter().filter(|_| installed).find(|d| label(d).as_deref() == Some(DATA_LABEL));
     let kept = data.as_ref().is_some_and(|d| {
         // after a power cut, put the filesystem in order before using it
-        let _ = std::process::Command::new("/newroot/sbin/e2fsck").args(["-p", &format!("/dev/{d}")]).output();
+        let check = std::process::Command::new("/newroot/sbin/e2fsck").args(["-p", &format!("/dev/{d}")]).output();
+        // the steward tells the user what came of it
+        let code = check.ok().and_then(|c| c.status.code()).unwrap_or(8);
+        let _ = std::fs::write("/newroot/run/candor/disk-check", code.to_string());
         let r = mount(&format!("/dev/{d}"), "/newroot/data", "ext4", libc::MS_NOATIME, "commit=5");
         if let Err(e) = &r {
             log(&format!("the user's files on {d}: {e}"));

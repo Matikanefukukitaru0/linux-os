@@ -1,0 +1,9 @@
+[package]
+name = "candor-init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+candor-shell = { path = "../shell" }

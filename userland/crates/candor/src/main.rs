@@ -1,0 +1,19 @@
+//! All of Candor is one program that goes by many names. Sharing one file
+//! means sharing one copy in memory, which matters on a PC with little of it.
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().collect();
+    let called = args.remove(0);
+    let mut name = called.rsplit('/').next().unwrap_or("candor").to_string();
+    if name == "candor" && !args.is_empty() {
+        name = args.remove(0);
+    }
+    match name.as_str() {
+        "desktop" => candor_shell::run(&args),
+        app if candor_apps::run(app, &args) => {}
+        _ => {
+            eprintln!("candor: there is no part called {name:?}");
+            std::process::exit(127);
+        }
+    }
+}

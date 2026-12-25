@@ -1,0 +1,12 @@
+[package]
+name = "candor-apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+candor-core.workspace = true
+candor-ui.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+vte.workspace = true

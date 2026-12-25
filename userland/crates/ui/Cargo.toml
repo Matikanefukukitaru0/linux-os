@@ -1,0 +1,17 @@
+[package]
+name = "candor-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+candor-core.workspace = true
+libc.workspace = true
+ab_glyph.workspace = true
+tiny-skia.workspace = true
+svgtypes.workspace = true
+unicode-normalization.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+png.workspace = true
+zune-jpeg.workspace = true

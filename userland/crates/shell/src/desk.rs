@@ -1,0 +1,1655 @@
+//! The desktop: which windows there are, where they are, and who gets the
+//! mouse and keyboard.
+
+use crate::cursor::Shapes;
+use crate::input::Input;
+use crate::panels::{Do, Panel, PanelId};
+use crate::wl::{Clip, Positioner};
+use candor_core::keys::{Key, Keyboard, Mods};
+use candor_core::proto::{Act, FromSteward, Link, RunState, State, ToSteward};
+use candor_core::settings::{home, Settings};
+use candor_core::{apps, clock};
+use candor_ui::geom::{rect, Rect};
+use candor_ui::theme::{theme, Theme};
+use candor_ui::ui::{Button, Cursor, Ev};
+use std::collections::{HashMap, HashSet};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::time::{Duration, Instant};
+use wayland_protocols::xdg::shell::server::{xdg_popup, xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_server::backend::ObjectId;
+use wayland_server::protocol::*;
+use wayland_server::{DisplayHandle, Resource};
+
+pub const BAR: i32 = 46;
+pub const TITLE: i32 = 34;
+/// How far a window's shadow reaches.
+pub const SHADOW: i32 = 26;
+const EDGE: i32 = 6;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Role {
+    None,
+    Window,
+    Popup,
+    Sub { parent: ObjectId, x: i32, y: i32 },
+    Cursor,
+}
+
+#[derive(Default)]
+pub struct Next {
+    pub buffer: Option<Option<wl_buffer::WlBuffer>>,
+    pub shift: (i32, i32),
+    pub damage: Vec<Rect>,
+    pub frames: Vec<wl_callback::WlCallback>,
+    pub geo: Option<Rect>,
+}
+
+pub struct Surf {
+    pub res: wl_surface::WlSurface,
+    pub role: Role,
+    pub next: Next,
+    /// The app's last finished picture, ours to keep.
+    pub px: Vec<u32>,
+    pub w: i32,
+    pub h: i32,
+    pub opaque: bool,
+    pub geo: Option<Rect>,
+    pub input: Option<Vec<(bool, Rect)>>,
+    pub subs: Vec<ObjectId>,
+    pub frames: Vec<wl_callback::WlCallback>,
+}
+
+impl Surf {
+    pub fn new(res: wl_surface::WlSurface) -> Surf {
+        Surf {
+            res,
+            role: Role::None,
+            next: Next::default(),
+            px: Vec::new(),
+            w: 0,
+            h: 0,
+            opaque: false,
+            geo: None,
+            input: None,
+            subs: Vec::new(),
+            frames: Vec::new(),
+        }
+    }
+
+    /// The part of the surface that is the window proper, without any shadow.
+    pub fn geometry(&self) -> Rect {
+        self.geo.unwrap_or(rect(0, 0, self.w, self.h))
+    }
+
+    fn takes_input(&self, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return false;
+        }
+        match &self.input {
+            None => true,
+            Some(list) => list.iter().fold(false, |on, (add, r)| if r.contains(x, y) { *add } else { on }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Normal,
+    Max,
+    Left,
+    Right,
+    Full,
+}
+
+pub struct Win {
+    pub id: u32,
+    pub xdg: xdg_surface::XdgSurface,
+    pub top: xdg_toplevel::XdgToplevel,
+    pub surf: ObjectId,
+    /// The steward's name for this running copy, such as "notepad-3".
+    pub run_id: Option<String>,
+    pub app_id: String,
+    pub title: String,
+    /// The app's part of the window, without our frame.
+    pub r: Rect,
+    pub back_to: Rect,
+    pub place: Place,
+    pub framed: bool,
+    pub mapped: bool,
+    pub minimized: bool,
+    pub min: (i32, i32),
+    pub asked: (i32, i32),
+    /// A resize the app has not caught up with yet.
+    waiting: Option<u32>,
+    /// While resizing by the left or top edge, the corner that stays put.
+    pin: (Option<i32>, Option<i32>),
+    pub used: u64,
+    pub ping: Option<(u32, Instant)>,
+    /// Since when it has not answered.
+    pub silent: Option<Instant>,
+}
+
+impl Win {
+    pub fn new(xdg: xdg_surface::XdgSurface, top: xdg_toplevel::XdgToplevel, surf: ObjectId, pid: i32) -> Win {
+        Win {
+            id: 0,
+            xdg,
+            top,
+            surf,
+            run_id: run_id(pid),
+            app_id: String::new(),
+            title: String::new(),
+            r: rect(0, 0, 0, 0),
+            back_to: rect(0, 0, 0, 0),
+            place: Place::Normal,
+            framed: false,
+            mapped: false,
+            minimized: false,
+            min: (0, 0),
+            asked: (0, 0),
+            waiting: None,
+            pin: (None, None),
+            used: 0,
+            ping: None,
+            silent: None,
+        }
+    }
+
+    pub fn shown(&self) -> bool {
+        self.mapped && !self.minimized
+    }
+
+    pub fn title_height(&self) -> i32 {
+        if self.framed && self.place != Place::Full {
+            TITLE
+        } else {
+            0
+        }
+    }
+
+    /// Everything that belongs to the window, frame included.
+    pub fn frame(&self) -> Rect {
+        let t = self.title_height();
+        rect(self.r.x, self.r.y - t, self.r.w, self.r.h + t)
+    }
+
+    pub fn name(&self) -> &str {
+        match apps::find(&self.app_id) {
+            Some(a) => a.name,
+            None if self.title.is_empty() => "Window",
+            None => &self.title,
+        }
+    }
+}
+
+/// Which app a process belongs to, from the group the steward put it in.
+fn run_id(pid: i32) -> Option<String> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = s.lines().find_map(|l| l.strip_prefix("0::"))?;
+    path.strip_prefix("/apps/").map(|p| p.split('/').next().unwrap_or(p).to_string())
+}
+
+pub struct Popup {
+    pub xdg: xdg_surface::XdgSurface,
+    pub popup: xdg_popup::XdgPopup,
+    pub surf: ObjectId,
+    pub parent: ObjectId,
+    pub pos: Positioner,
+    /// On screen.
+    pub at: Rect,
+    pub mapped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Title,
+    Min,
+    Max,
+    Close,
+    Edge(i32, i32),
+    /// The app's own area while it cannot take part.
+    Inert,
+}
+
+/// What the pointer is over.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Nothing,
+    Panel(PanelId),
+    /// A surface, and where its corner is on screen.
+    Surface(ObjectId, i32, i32),
+    Frame(u32, Part),
+}
+
+enum Grab {
+    None,
+    Move { id: u32, dx: f32, dy: f32, moved: bool, from: Rect },
+    Resize { id: u32, edge: (i32, i32), from: Rect, at: (f32, f32) },
+    /// The button is down on `on`, which keeps the pointer until it is let go.
+    Hold,
+}
+
+pub struct Desktop {
+    pub dh: DisplayHandle,
+    pub w: i32,
+    pub h: i32,
+    pub th: &'static Theme,
+    pub settings: Settings,
+    pub surfs: HashMap<ObjectId, Surf>,
+    /// Bottom to top.
+    pub wins: Vec<Win>,
+    pub popups: Vec<Popup>,
+    pub pointers: Vec<wl_pointer::WlPointer>,
+    pub keyboards: Vec<wl_keyboard::WlKeyboard>,
+    pub data_devices: Vec<wl_data_device::WlDataDevice>,
+    pub bases: Vec<xdg_wm_base::XdgWmBase>,
+    pub clip: Option<Clip>,
+    pub damage: Vec<Rect>,
+    pub px: f32,
+    pub py: f32,
+    pub shapes: Shapes,
+    pub cursor: Cursor,
+    pub guest_cursor: Option<(ObjectId, i32, i32)>,
+    pub cursor_hidden: bool,
+    on: Target,
+    grab: Grab,
+    pub front: Option<u32>,
+    pub kb: Keyboard,
+    keymap: (OwnedFd, u32),
+    layout: usize,
+    eaten: HashSet<u16>,
+    super_alone: bool,
+    serial: u32,
+    uses: u64,
+    start: Instant,
+    last_down: (Instant, (i32, i32), u32),
+    next_id: u32,
+    pub steward: Option<Link>,
+    /// When there was last an attempt to reach the steward.
+    tried: Instant,
+    pub state: State,
+    pub panels: HashMap<PanelId, Panel>,
+    pub data: crate::panels::Data,
+    /// Where a dragged window would snap to.
+    pub snap: Option<Place>,
+    /// Alt+Tab: the windows on offer and the chosen one.
+    pub switch: Option<(Vec<u32>, usize)>,
+    told: Option<(Option<String>, Vec<String>)>,
+    pub quit: bool,
+    pub shots: Vec<String>,
+}
+
+fn keymap_file(kb: &Keyboard) -> (OwnedFd, u32) {
+    use std::io::Write;
+    let mut text = kb.layout.to_xkb().into_bytes();
+    text.push(0);
+    unsafe {
+        let fd = OwnedFd::from_raw_fd(libc::memfd_create(c"keymap".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING));
+        let mut f = std::fs::File::from(fd);
+        f.write_all(&text).expect("keymap");
+        libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&f), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE);
+        (f.into(), text.len() as u32)
+    }
+}
+
+impl Desktop {
+    pub fn new(dh: DisplayHandle, w: i32, h: i32) -> Desktop {
+        let settings = Settings::load();
+        let kb = Keyboard::new(settings.layouts.first().map_or("us", |l| l));
+        let keymap = keymap_file(&kb);
+        let mut d = Desktop {
+            dh,
+            w,
+            h,
+            th: theme(settings.dark),
+            surfs: HashMap::new(),
+            wins: Vec::new(),
+            popups: Vec::new(),
+            pointers: Vec::new(),
+            keyboards: Vec::new(),
+            data_devices: Vec::new(),
+            bases: Vec::new(),
+            clip: None,
+            damage: vec![rect(0, 0, w, h)],
+            px: w as f32 / 2.0,
+            py: h as f32 / 2.0,
+            shapes: Shapes::new(),
+            cursor: Cursor::Arrow,
+            guest_cursor: None,
+            cursor_hidden: false,
+            on: Target::Nothing,
+            grab: Grab::None,
+            front: None,
+            kb,
+            keymap,
+            layout: 0,
+            eaten: HashSet::new(),
+            super_alone: false,
+            serial: 1,
+            uses: 0,
+            start: Instant::now(),
+            last_down: (Instant::now(), (-99, -99), 0),
+            next_id: 1,
+            steward: None,
+            tried: Instant::now() - Duration::from_secs(60),
+            state: State::default(),
+            panels: HashMap::new(),
+            data: Default::default(),
+            snap: None,
+            switch: None,
+            told: None,
+            quit: false,
+            shots: Vec::new(),
+            settings,
+        };
+        d.make_panels();
+        d
+    }
+
+    pub fn serial(&mut self) -> u32 {
+        self.serial += 1;
+        self.serial
+    }
+
+    pub fn now_ms(&self) -> u32 {
+        self.start.elapsed().as_millis() as u32
+    }
+
+    pub fn hurt(&mut self, r: Rect) {
+        let r = r.intersect(&rect(0, 0, self.w, self.h));
+        if r.is_empty() || self.damage.iter().any(|d| d.covers(&r)) {
+            return;
+        }
+        self.damage.retain(|d| !r.covers(d));
+        self.damage.push(r);
+        // many little pieces cost more than one big one
+        if self.damage.len() > 12 {
+            let all = self.damage.iter().fold(rect(0, 0, 0, 0), |a, b| a.union(b));
+            self.damage = vec![all];
+        }
+    }
+
+    pub fn hurt_all(&mut self) {
+        self.damage = vec![rect(0, 0, self.w, self.h)];
+    }
+
+    /// The screen without the taskbar.
+    pub fn room(&self) -> Rect {
+        rect(0, 0, self.w, self.h - BAR)
+    }
+
+    // ---- windows ----
+
+    pub fn window_of(&self, surf: &ObjectId) -> Option<u32> {
+        self.wins.iter().find(|w| w.surf == *surf).map(|w| w.id)
+    }
+
+    pub fn win(&self, id: u32) -> Option<&Win> {
+        self.wins.iter().find(|w| w.id == id)
+    }
+
+    pub fn win_mut(&mut self, id: u32) -> &mut Win {
+        self.wins.iter_mut().find(|w| w.id == id).expect("window")
+    }
+
+    pub fn front_surface(&self) -> Option<ObjectId> {
+        self.front.and_then(|f| self.win(f)).map(|w| w.surf.clone())
+    }
+
+    /// How the steward says an app is doing.
+    pub fn run_state(&self, w: &Win) -> RunState {
+        let id = w.run_id.as_deref();
+        self.state.apps.iter().find(|a| Some(a.id.as_str()) == id).map_or(RunState::Running, |a| a.run)
+    }
+
+    /// Can this window take part in anything right now?
+    fn awake(&self, w: &Win) -> bool {
+        self.run_state(w) == RunState::Running && w.silent.is_none()
+    }
+
+    pub fn hurt_window(&mut self, id: u32) {
+        if let Some(w) = self.win(id) {
+            let r = w.frame().inset(-SHADOW - 8);
+            if w.mapped {
+                self.hurt(r);
+            }
+        }
+        self.panel_changed(PanelId::Bar);
+    }
+
+    pub fn add_window(&mut self, mut w: Win) {
+        w.id = self.next_id;
+        self.next_id += 1;
+        if let Some(s) = self.surfs.get_mut(&w.surf) {
+            s.role = Role::Window;
+        }
+        self.wins.push(w);
+    }
+
+    pub fn remove_window(&mut self, id: u32) {
+        self.hurt_window(id);
+        self.wins.retain(|w| w.id != id);
+        match self.grab {
+            Grab::Move { id: g, .. } | Grab::Resize { id: g, .. } if g == id => self.grab = Grab::None,
+            _ => {}
+        }
+        if let Some((list, at)) = &mut self.switch {
+            list.retain(|w| *w != id);
+            *at = (*at).min(list.len().saturating_sub(1));
+        }
+        if self.front == Some(id) {
+            self.front = None;
+            self.focus_next();
+        }
+        self.repoint();
+        self.panel_changed(PanelId::Bar);
+    }
+
+    fn focus_next(&mut self) {
+        let next = self.wins.iter().rev().find(|w| w.shown()).map(|w| w.id);
+        match next {
+            Some(id) => self.focus(id),
+            None => {
+                self.set_front(None);
+            }
+        }
+    }
+
+    pub fn surface_gone(&mut self, id: &ObjectId) {
+        self.damage_surface(id);
+        if let Some(w) = self.window_of(id) {
+            self.remove_window(w);
+        }
+        self.popups.retain(|p| p.surf != *id);
+        if self.guest_cursor.as_ref().is_some_and(|c| c.0 == *id) {
+            self.guest_cursor = None;
+        }
+        self.surfs.remove(id);
+        self.repoint();
+    }
+
+    pub fn set_title(&mut self, id: u32, title: String) {
+        self.win_mut(id).title = title;
+        self.hurt_window(id);
+    }
+
+    fn configure(&mut self, id: u32) {
+        let serial = self.serial();
+        let active = self.front == Some(id);
+        let resizing = matches!(self.grab, Grab::Resize { id: g, .. } if g == id);
+        let w = self.win_mut(id);
+        let mut st: Vec<u32> = Vec::new();
+        match w.place {
+            Place::Max => st.push(1),
+            Place::Full => st.push(2),
+            Place::Left | Place::Right if w.top.version() >= 2 => st.extend([5, 6, 7, 8]),
+            _ => {}
+        }
+        if active {
+            st.push(4);
+        }
+        if resizing {
+            st.push(3);
+        }
+        let bytes = st.iter().flat_map(|s| s.to_ne_bytes()).collect();
+        let (aw, ah) = w.asked;
+        w.top.configure(aw, ah, bytes);
+        w.xdg.configure(serial);
+        w.waiting = Some(serial);
+    }
+
+    pub fn acked(&mut self, surf: &ObjectId, serial: u32) {
+        if let Some(id) = self.window_of(surf) {
+            let w = self.win_mut(id);
+            if w.waiting == Some(serial) {
+                w.waiting = None;
+            }
+        }
+    }
+
+    pub fn place(&mut self, id: u32, p: Place) {
+        let (room, full) = (self.room(), rect(0, 0, self.w, self.h));
+        self.hurt_window(id);
+        let w = self.win_mut(id);
+        if w.place == Place::Normal && p != Place::Normal {
+            w.back_to = w.r;
+        }
+        w.place = p;
+        let t = w.title_height();
+        w.r = match p {
+            Place::Normal => w.back_to,
+            Place::Max => rect(0, t, room.w, room.h - t),
+            Place::Left => rect(0, t, room.w / 2, room.h - t),
+            Place::Right => rect(room.w / 2, t, room.w - room.w / 2, room.h - t),
+            Place::Full => full,
+        };
+        w.asked = (w.r.w, w.r.h);
+        self.configure(id);
+        self.hurt_window(id);
+        self.repoint();
+    }
+
+    pub fn minimize(&mut self, id: u32) {
+        self.hurt_window(id);
+        self.win_mut(id).minimized = true;
+        if self.front == Some(id) {
+            self.front = None;
+            self.focus_next();
+        }
+        self.repoint();
+        self.tell_focus();
+    }
+
+    /// Bring to the front and give it the keyboard.
+    pub fn focus(&mut self, id: u32) {
+        let Some(i) = self.wins.iter().position(|w| w.id == id) else { return };
+        let mut w = self.wins.remove(i);
+        w.minimized = false;
+        self.uses += 1;
+        w.used = self.uses;
+        self.wins.push(w);
+        self.set_front(Some(id));
+        self.hurt_window(id);
+        self.repoint();
+    }
+
+    fn set_front(&mut self, id: Option<u32>) {
+        if self.front == id {
+            return;
+        }
+        let old = std::mem::replace(&mut self.front, id);
+        let serial = self.serial();
+        if let Some(o) = old.filter(|o| self.win(*o).is_some()) {
+            self.hurt_window(o);
+            let surf = self.win(o).unwrap().surf.clone();
+            if let Some(s) = self.surfs.get(&surf).map(|s| s.res.clone()) {
+                for k in self.keyboards.iter().filter(|k| k.id().same_client_as(&surf)) {
+                    k.leave(serial, &s);
+                }
+            }
+            if self.win(o).unwrap().mapped {
+                self.configure(o);
+            }
+        }
+        if let Some(n) = id {
+            let surf = self.win(n).unwrap().surf.clone();
+            for k in self.keyboards.clone().iter().filter(|k| k.id().same_client_as(&surf)) {
+                self.enter_keyboard(k, &surf);
+            }
+            if self.win(n).unwrap().mapped {
+                self.configure(n);
+            }
+            self.offer_clip();
+        }
+        self.tell_focus();
+        self.panel_changed(PanelId::Bar);
+    }
+
+    fn enter_keyboard(&mut self, k: &wl_keyboard::WlKeyboard, surf: &ObjectId) {
+        let serial = self.serial();
+        let Some(s) = self.surfs.get(surf) else { return };
+        k.enter(serial, &s.res, Vec::new());
+        let (held, locked) = self.kb.mods.to_mask();
+        k.modifiers(serial, held, 0, locked, 0);
+    }
+
+    /// A program asked for the keyboard: tell it how ours works.
+    pub fn greet_keyboard(&mut self, k: &wl_keyboard::WlKeyboard) {
+        k.keymap(wl_keyboard::KeymapFormat::XkbV1, self.keymap.0.as_fd(), self.keymap.1);
+        if k.version() >= 4 {
+            k.repeat_info(30, 400);
+        }
+        if let Some(f) = self.front_surface().filter(|f| k.id().same_client_as(f)) {
+            self.enter_keyboard(k, &f);
+        }
+    }
+
+    /// The front app, and the apps with something on screen.
+    fn tell_focus(&mut self) {
+        let front = self.front.and_then(|f| self.win(f)).and_then(|w| w.run_id.clone());
+        let mut visible: Vec<String> = self.wins.iter().filter(|w| w.shown()).filter_map(|w| w.run_id.clone()).collect();
+        visible.sort();
+        visible.dedup();
+        let now = (front, visible);
+        if self.told.as_ref() != Some(&now) {
+            self.tell(ToSteward::Focus { front: now.0.clone(), visible: now.1.clone() });
+            self.told = Some(now);
+        }
+    }
+
+    pub fn tell(&mut self, m: ToSteward) {
+        if let Some(l) = &mut self.steward {
+            l.send(&m);
+        }
+    }
+
+    // ---- what apps draw ----
+
+    pub fn commit(&mut self, id: &ObjectId) {
+        let Some(s) = self.surfs.get_mut(id) else { return };
+        let next = std::mem::take(&mut s.next);
+        s.frames.extend(next.frames);
+        if next.geo.is_some() {
+            s.geo = next.geo;
+        }
+        let mut changed = Vec::new();
+        let old = (s.w, s.h);
+        let had = !s.px.is_empty();
+        let attached = next.buffer.is_some();
+        match next.buffer {
+            Some(Some(b)) => {
+                if let Some(d) = b.data::<crate::shm::Buffer>() {
+                    let whole = rect(0, 0, d.w, d.h);
+                    if (d.w, d.h) != old || !had {
+                        s.px = vec![0; (d.w * d.h) as usize];
+                        (s.w, s.h) = (d.w, d.h);
+                        changed = vec![whole];
+                    } else {
+                        changed = next.damage.iter().map(|r| r.intersect(&whole)).collect();
+                    }
+                    s.opaque = d.opaque;
+                    for r in &changed {
+                        d.read(&mut s.px, *r);
+                    }
+                }
+                b.release();
+            }
+            Some(None) => {
+                s.px = Vec::new();
+                (s.w, s.h) = (0, 0);
+            }
+            None => {}
+        }
+        let (has, role) = (!s.px.is_empty(), s.role.clone());
+        match role {
+            Role::Window => {
+                let Some(w) = self.window_of(id) else { return };
+                if !self.win(w).unwrap().mapped {
+                    if has {
+                        self.map_window(w);
+                    } else if !attached {
+                        // the first, empty commit asks what size to be
+                        self.configure(w);
+                    }
+                } else if !has {
+                    self.hurt_window(w);
+                    self.win_mut(w).mapped = false;
+                    if self.front == Some(w) {
+                        self.front = None;
+                        self.focus_next();
+                    }
+                } else {
+                    self.settle(w);
+                }
+            }
+            Role::Popup => {
+                let room = rect(0, 0, self.w, self.h);
+                let Some(i) = self.popups.iter().position(|p| p.surf == *id) else { return };
+                if !has {
+                    let (px, py) = self.origin(&self.popups[i].parent.clone()).unwrap_or((0, 0));
+                    let g = self.surfs.get(&self.popups[i].parent).map_or(rect(0, 0, 0, 0), |s| s.geometry());
+                    let (ox, oy) = (px + g.x, py + g.y);
+                    let at = self.popups[i].pos.place(room.translate(-ox, -oy));
+                    let serial = self.serial();
+                    let p = &mut self.popups[i];
+                    p.at = at.translate(ox, oy);
+                    p.popup.configure(at.x, at.y, at.w, at.h);
+                    p.xdg.configure(serial);
+                } else if !self.popups[i].mapped {
+                    self.popups[i].mapped = true;
+                    self.damage_surface(id);
+                    self.repoint();
+                }
+            }
+            Role::Cursor => self.damage_cursor(),
+            _ => {}
+        }
+        if let Some((ox, oy)) = self.origin(id) {
+            for r in changed {
+                self.hurt(r.translate(ox, oy));
+            }
+        }
+    }
+
+    /// Where a surface's corner is on screen.
+    pub fn origin(&self, id: &ObjectId) -> Option<(i32, i32)> {
+        let s = self.surfs.get(id)?;
+        match &s.role {
+            Role::Window => {
+                let w = self.wins.iter().find(|w| w.surf == *id).filter(|w| w.shown())?;
+                let g = s.geometry();
+                Some((w.r.x - g.x, w.r.y - g.y))
+            }
+            Role::Popup => {
+                let p = self.popups.iter().find(|p| p.surf == *id)?;
+                let g = s.geometry();
+                Some((p.at.x - g.x, p.at.y - g.y))
+            }
+            Role::Sub { parent, x, y } => self.origin(parent).map(|(a, b)| (a + x, b + y)),
+            _ => None,
+        }
+    }
+
+    pub fn damage_surface(&mut self, id: &ObjectId) {
+        if let (Some((x, y)), Some(s)) = (self.origin(id), self.surfs.get(id)) {
+            let r = rect(x, y, s.w, s.h);
+            let subs = s.subs.clone();
+            self.hurt(r);
+            for c in subs {
+                self.damage_surface(&c);
+            }
+        }
+    }
+
+    fn map_window(&mut self, id: u32) {
+        let room = self.room();
+        let n = self.wins.iter().filter(|w| w.shown()).count() as i32;
+        let g = self.surfs[&self.win(id).unwrap().surf].geometry();
+        let w = self.win_mut(id);
+        w.mapped = true;
+        if w.place == Place::Normal {
+            let t = w.title_height();
+            let (gw, gh) = (g.w.min(room.w), g.h.min(room.h - t));
+            let c = room.centered(gw, gh + t);
+            // each new window a little further along, so none hides another
+            let step = (n % 6) * 28;
+            let x = (c.x + step - 56).clamp(0, (room.w - gw).max(0));
+            let y = (c.y + step - 56).clamp(0, (room.h - gh - t).max(0)) + t;
+            w.r = rect(x, y, gw, gh);
+            if (gw, gh) != (g.w, g.h) {
+                w.asked = (gw, gh);
+            }
+        }
+        self.focus(id);
+        self.configure(id);
+        self.tell_focus();
+    }
+
+    /// The app drew at a new size: adopt it.
+    fn settle(&mut self, id: u32) {
+        let w = self.win(id).unwrap();
+        let g = self.surfs[&w.surf].geometry();
+        if (g.w, g.h) == (w.r.w, w.r.h) || w.place != Place::Normal {
+            return;
+        }
+        self.hurt_window(id);
+        let w = self.win_mut(id);
+        if let Some(x) = w.pin.0 {
+            w.r.x = x - g.w;
+        }
+        if let Some(y) = w.pin.1 {
+            w.r.y = y - g.h;
+        }
+        (w.r.w, w.r.h) = (g.w, g.h);
+        self.hurt_window(id);
+        // the pointer may have moved on while the app was drawing
+        if let Grab::Resize { id: g, .. } = self.grab {
+            if g == id {
+                self.drag();
+            }
+        }
+    }
+
+    // ---- is anybody there ----
+
+    fn ping(&mut self, id: u32) {
+        let Some(w) = self.win(id) else { return };
+        if w.ping.is_some() || self.run_state(w) != RunState::Running {
+            return;
+        }
+        let Some(b) = self.bases.iter().find(|b| b.id().same_client_as(&w.surf)).cloned() else { return };
+        let serial = self.serial();
+        b.ping(serial);
+        self.win_mut(id).ping = Some((serial, Instant::now()));
+    }
+
+    pub fn pong(&mut self, serial: u32) {
+        let Some(w) = self.wins.iter_mut().find(|w| w.ping.is_some_and(|p| p.0 == serial)) else { return };
+        w.ping = None;
+        if w.silent.take().is_some() {
+            let (id, run) = (w.id, w.run_id.clone());
+            if let Some(app) = run {
+                self.tell(ToSteward::NotAnswering { app, seconds: 0.0 });
+            }
+            self.hurt_window(id);
+        }
+    }
+
+    /// Once a second.
+    pub fn check_answers(&mut self) {
+        if let Some(f) = self.front {
+            self.ping(f);
+        }
+        let ids: Vec<u32> = self.wins.iter().map(|w| w.id).collect();
+        for id in ids {
+            let w = self.win(id).unwrap();
+            let asleep = self.run_state(w) != RunState::Running;
+            let w = self.win_mut(id);
+            if asleep {
+                // paused by us: silence means nothing
+                if let Some(p) = &mut w.ping {
+                    p.1 = Instant::now();
+                }
+                continue;
+            }
+            let Some((_, at)) = w.ping else { continue };
+            let secs = at.elapsed().as_secs_f32();
+            if secs >= 3.0 {
+                let first = w.silent.is_none();
+                w.silent = Some(at);
+                if let Some(app) = w.run_id.clone() {
+                    self.tell(ToSteward::NotAnswering { app, seconds: secs });
+                }
+                if first {
+                    self.hurt_window(id);
+                }
+            }
+        }
+    }
+
+    // ---- pointer ----
+
+    pub fn damage_cursor(&mut self) {
+        let (x, y) = (self.px as i32, self.py as i32);
+        let r = match &self.guest_cursor {
+            Some((id, hx, hy)) => self.surfs.get(id).map(|s| rect(x - hx, y - hy, s.w, s.h)),
+            None => None,
+        };
+        let r = r.unwrap_or_else(|| {
+            let h = self.shapes.hotspot(self.cursor);
+            rect(x - h.0, y - h.1, crate::cursor::SIZE, crate::cursor::SIZE)
+        });
+        self.hurt(r);
+    }
+
+    pub fn set_cursor(&mut self, c: Cursor) {
+        if self.cursor != c {
+            self.damage_cursor();
+            self.cursor = c;
+            self.damage_cursor();
+        }
+    }
+
+    /// Is the pointer over something of this pointer object's program?
+    pub fn pointer_is_on(&self, pointer: &ObjectId) -> bool {
+        matches!(&self.on, Target::Surface(s, ..) if s.same_client_as(pointer))
+    }
+
+    fn hit_surface(&self, id: &ObjectId, ox: i32, oy: i32, x: i32, y: i32) -> Option<Target> {
+        let s = self.surfs.get(id)?;
+        for c in s.subs.iter().rev() {
+            if let Some(Role::Sub { x: sx, y: sy, .. }) = self.surfs.get(c).map(|c| &c.role) {
+                if let Some(t) = self.hit_surface(c, ox + sx, oy + sy, x, y) {
+                    return Some(t);
+                }
+            }
+        }
+        s.takes_input(x - ox, y - oy).then(|| Target::Surface(id.clone(), ox, oy))
+    }
+
+    fn target_at(&self, x: i32, y: i32) -> Target {
+        for id in PanelId::TOP_DOWN {
+            let p = &self.panels[&id];
+            if p.open && p.r.contains(x, y) && id != PanelId::Icons {
+                return Target::Panel(id);
+            }
+        }
+        for p in self.popups.iter().rev().filter(|p| p.mapped) {
+            if let Some((ox, oy)) = self.origin(&p.surf) {
+                if let Some(t) = self.hit_surface(&p.surf, ox, oy, x, y) {
+                    return t;
+                }
+            }
+        }
+        for w in self.wins.iter().rev().filter(|w| w.shown()) {
+            let f = w.frame();
+            if w.framed && w.place == Place::Normal && f.inset(-EDGE).contains(x, y) && !f.inset(1).contains(x, y) {
+                let near = 16;
+                let ex = if x < f.x + near && (x < f.x + 1 || y < f.y + 1 || y >= f.bottom() - 1) && x < f.x + near {
+                    -1
+                } else if x >= f.right() - near && (x >= f.right() - 1 || y < f.y + 1 || y >= f.bottom() - 1) {
+                    1
+                } else {
+                    0
+                };
+                let ey = if y < f.y + near && (y < f.y + 1 || ex != 0 && y < f.y + near) {
+                    -1
+                } else if y >= f.bottom() - near && (y >= f.bottom() - 1 || ex != 0) {
+                    1
+                } else {
+                    0
+                };
+                return Target::Frame(w.id, Part::Edge(ex, ey));
+            }
+            if w.framed && f.contains(x, y) && y < w.r.y {
+                let b = (f.right() - x) / 46;
+                return Target::Frame(w.id, match b {
+                    0 => Part::Close,
+                    1 => Part::Max,
+                    2 => Part::Min,
+                    _ => Part::Title,
+                });
+            }
+            let inside = w.r.contains(x, y);
+            if inside && !self.awake(w) {
+                return Target::Frame(w.id, Part::Inert);
+            }
+            if let Some((ox, oy)) = self.origin(&w.surf) {
+                if let Some(t) = self.hit_surface(&w.surf, ox, oy, x, y) {
+                    // keep apps from drawing over their own frame
+                    if !w.framed || inside {
+                        return t;
+                    }
+                }
+            }
+            if inside {
+                return Target::Frame(w.id, Part::Inert);
+            }
+        }
+        if self.panels[&PanelId::Icons].r.contains(x, y) {
+            return Target::Panel(PanelId::Icons);
+        }
+        Target::Nothing
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.on
+    }
+
+    fn time(&self) -> u32 {
+        self.now_ms()
+    }
+
+    fn client_pointers(&self, surf: &ObjectId) -> Vec<wl_pointer::WlPointer> {
+        self.pointers.iter().filter(|p| p.id().same_client_as(surf)).cloned().collect()
+    }
+
+    /// May we send this surface's program anything? One that is not reading
+    /// would only have it pile up.
+    fn listening(&self, surf: &ObjectId) -> bool {
+        self.wins.iter().filter(|w| w.surf.same_client_as(surf)).all(|w| self.awake(w))
+    }
+
+    fn enter(&mut self, t: Target) {
+        if self.on == t {
+            return;
+        }
+        let old = std::mem::replace(&mut self.on, t.clone());
+        let changed = match (&old, &t) {
+            (Target::Surface(a, ..), Target::Surface(b, ..)) => a != b,
+            _ => true,
+        };
+        let serial = self.serial();
+        if let Target::Surface(s, ..) = &old {
+            if changed && self.listening(s) {
+                if let Some(sf) = self.surfs.get(s).map(|s| s.res.clone()) {
+                    for p in self.client_pointers(s) {
+                        p.leave(serial, &sf);
+                        if p.version() >= 5 {
+                            p.frame();
+                        }
+                    }
+                }
+            }
+        }
+        if let Target::Panel(id) = &old {
+            if old != t {
+                self.panel_event(*id, Ev::Leave);
+            }
+        }
+        for x in [&old, &t] {
+            if let Target::Frame(id, _) = x {
+                self.hurt_window(*id);
+            }
+        }
+        if changed {
+            self.damage_cursor();
+            self.guest_cursor = None;
+            self.cursor_hidden = false;
+        }
+        match &t {
+            Target::Surface(s, ox, oy) if changed => {
+                self.set_cursor(Cursor::Arrow);
+                let (x, y) = ((self.px - *ox as f32) as f64, (self.py - *oy as f32) as f64);
+                if let Some(sf) = self.surfs.get(s).map(|s| s.res.clone()) {
+                    for p in self.client_pointers(s) {
+                        p.enter(serial, &sf, x, y);
+                        if p.version() >= 5 {
+                            p.frame();
+                        }
+                    }
+                }
+            }
+            Target::Frame(_, Part::Edge(ex, ey)) => {
+                let c = match (ex, ey) {
+                    (0, _) => Cursor::ResizeV,
+                    (_, 0) => Cursor::ResizeH,
+                    (a, b) if a == b => Cursor::ResizeNwSe,
+                    _ => Cursor::ResizeNeSw,
+                };
+                self.set_cursor(c);
+            }
+            Target::Surface(..) => {}
+            _ => self.set_cursor(Cursor::Arrow),
+        }
+    }
+
+    /// Something under the pointer may have changed without it moving.
+    pub fn repoint(&mut self) {
+        if matches!(self.grab, Grab::None) {
+            let t = self.target_at(self.px as i32, self.py as i32);
+            self.enter(t);
+        }
+    }
+
+    fn moved(&mut self, x: f32, y: f32) {
+        let (x, y) = (x.clamp(0.0, self.w as f32 - 1.0), y.clamp(0.0, self.h as f32 - 1.0));
+        if (x, y) == (self.px, self.py) {
+            return;
+        }
+        self.damage_cursor();
+        (self.px, self.py) = (x, y);
+        self.damage_cursor();
+        match &self.grab {
+            Grab::Move { .. } | Grab::Resize { .. } => return self.drag(),
+            Grab::Hold => {}
+            Grab::None => {
+                let t = self.target_at(x as i32, y as i32);
+                self.enter(t);
+            }
+        }
+        match self.on.clone() {
+            Target::Panel(id) => self.panel_event(id, Ev::Move),
+            Target::Surface(s, ox, oy) if self.listening(&s) => {
+                let t = self.time();
+                for p in self.client_pointers(&s) {
+                    p.motion(t, (x - ox as f32) as f64, (y - oy as f32) as f64);
+                    if p.version() >= 5 {
+                        p.frame();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn drag(&mut self) {
+        let (x, y) = (self.px, self.py);
+        match self.grab {
+            Grab::Move { id, dx, dy, moved, from } => {
+                let w = self.win(id).unwrap();
+                let far = moved || (w.r.x as f32 - (x - dx)).abs() + (w.r.y as f32 - (y - dy)).abs() > 6.0;
+                if !far {
+                    return;
+                }
+                if w.place != Place::Normal {
+                    // pulled loose: back to its own size, still under the pointer
+                    let from = w.back_to;
+                    let share = (x - w.r.x as f32) / w.r.w as f32;
+                    let bw = w.back_to.w;
+                    self.place(id, Place::Normal);
+                    let dx = share * bw as f32;
+                    self.grab = Grab::Move { id, dx, dy, moved: true, from };
+                    return self.drag();
+                }
+                self.hurt_window(id);
+                let room = self.room();
+                let w = self.win_mut(id);
+                w.r.x = (x - dx) as i32;
+                w.r.y = ((y - dy) as i32).clamp(TITLE, room.h - 4);
+                self.hurt_window(id);
+                self.grab = Grab::Move { id, dx, dy, moved: true, from };
+                let s = if y < 3.0 {
+                    Some(Place::Max)
+                } else if x < 3.0 {
+                    Some(Place::Left)
+                } else if x > self.w as f32 - 4.0 {
+                    Some(Place::Right)
+                } else {
+                    None
+                };
+                if s != self.snap {
+                    self.snap = s;
+                    self.hurt_all();
+                }
+            }
+            Grab::Resize { id, edge, from, at } => {
+                let w = self.win_mut(id);
+                let (mw, mh) = (w.min.0.max(200), w.min.1.max(80));
+                let nw = (from.w as f32 + (x - at.0) * edge.0 as f32).max(mw as f32) as i32;
+                let nh = (from.h as f32 + (y - at.1) * edge.1 as f32).max(mh as f32) as i32;
+                let want = (if edge.0 == 0 { from.w } else { nw }, if edge.1 == 0 { from.h } else { nh });
+                // one request at a time; `settle` asks for the next
+                if w.asked != want && w.waiting.is_none() {
+                    w.asked = want;
+                    w.pin = ((edge.0 < 0).then_some(from.right()), (edge.1 < 0).then_some(from.bottom()));
+                    self.configure(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn start_move(&mut self, id: u32) {
+        let Some(w) = self.win(id) else { return };
+        if w.place == Place::Full {
+            return;
+        }
+        self.grab = Grab::Move { id, dx: self.px - w.r.x as f32, dy: self.py - w.r.y as f32, moved: false, from: w.r };
+    }
+
+    pub fn start_resize(&mut self, id: u32, edge: (i32, i32)) {
+        if let Some(w) = self.win(id).filter(|w| w.place == Place::Normal) {
+            self.grab = Grab::Resize { id, edge, from: w.r, at: (self.px, self.py) };
+        }
+    }
+
+    fn button(&mut self, code: u16, down: bool) {
+        self.super_alone = false;
+        let b = match code {
+            0x110 => Button::Left,
+            0x111 => Button::Right,
+            _ => Button::Middle,
+        };
+        if !down {
+            match std::mem::replace(&mut self.grab, Grab::None) {
+                Grab::Move { id, from, .. } => {
+                    if let Some(p) = self.snap.take() {
+                        // afterwards it goes back to where it came from, not to the edge
+                        self.hurt_window(id);
+                        self.win_mut(id).r = from;
+                        self.place(id, p);
+                        self.hurt_all();
+                    }
+                }
+                Grab::Resize { id, .. } => {
+                    if self.win(id).is_some() {
+                        self.configure(id);
+                    }
+                }
+                _ => {}
+            }
+            match self.on.clone() {
+                Target::Panel(id) => self.panel_event(id, Ev::Up { button: b }),
+                Target::Surface(s, ..) => self.send_button(&s, code, false),
+                Target::Frame(id, part) if b == Button::Left => self.frame_click(id, part),
+                _ => {}
+            }
+            return self.repoint();
+        }
+
+        let here = (self.px as i32, self.py as i32);
+        let (at, pos, n) = self.last_down;
+        let near = (pos.0 - here.0).abs() < 5 && (pos.1 - here.1).abs() < 5;
+        let count = if near && at.elapsed() < Duration::from_millis(400) { n + 1 } else { 1 };
+        self.last_down = (Instant::now(), here, count);
+
+        let on = self.on.clone();
+        // clicking elsewhere closes what had popped up
+        for id in [PanelId::Start, PanelId::Why, PanelId::Menu] {
+            let keep = on == Target::Panel(id) || (on == Target::Panel(PanelId::Bar) && id != PanelId::Menu);
+            if self.panels[&id].open && !keep {
+                self.open_panel(id, false);
+            }
+        }
+        let on_popup = matches!(&on, Target::Surface(s, ..) if self.popups.iter().any(|p| p.surf == *s));
+        if !on_popup {
+            for p in self.popups.iter().rev() {
+                p.popup.popup_done();
+            }
+        }
+        self.grab = Grab::Hold;
+        match on {
+            Target::Panel(id) => self.panel_event(id, Ev::Down { button: b, count }),
+            Target::Surface(s, ..) => {
+                let root = self.root(&s);
+                if let Some(w) = self.window_of(&root) {
+                    if self.front != Some(w) {
+                        self.focus(w);
+                    }
+                    self.ping(w);
+                }
+                self.send_button(&s, code, true);
+            }
+            Target::Frame(id, part) => {
+                self.focus(id);
+                match part {
+                    Part::Title if b == Button::Left && count == 2 => {
+                        let max = self.win(id).unwrap().place == Place::Max;
+                        self.place(id, if max { Place::Normal } else { Place::Max });
+                    }
+                    Part::Title if b == Button::Left => self.start_move(id),
+                    Part::Edge(x, y) if b == Button::Left => self.start_resize(id, (x, y)),
+                    _ => {}
+                }
+            }
+            Target::Nothing if b == Button::Right => {
+                self.act(Do::Menu(here, crate::panels::MenuFor::Desktop));
+            }
+            Target::Nothing => {}
+        }
+    }
+
+    fn frame_click(&mut self, id: u32, part: Part) {
+        let still = self.target_at(self.px as i32, self.py as i32) == Target::Frame(id, part);
+        let Some(w) = self.win(id).filter(|_| still) else { return };
+        match part {
+            Part::Close => self.close(id),
+            Part::Max => {
+                let p = if w.place == Place::Max { Place::Normal } else { Place::Max };
+                self.place(id, p);
+            }
+            Part::Min => self.minimize(id),
+            Part::Inert => {
+                // whatever keeps it from answering is explained there
+                let paused = self.run_state(w) == RunState::Paused;
+                let run = w.run_id.clone();
+                match run {
+                    Some(r) if paused => self.tell(ToSteward::Do(Act::Resume(r))),
+                    _ if w.silent.is_some() || self.run_state(w) == RunState::Held => self.open_panel(PanelId::Why, true),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn close(&mut self, id: u32) {
+        let Some(w) = self.win(id) else { return };
+        if self.awake(w) {
+            w.top.close();
+            self.ping(id);
+        } else if self.run_state(w) == RunState::Running {
+            self.open_panel(PanelId::Why, true);
+        } else if let Some(run) = w.run_id.clone() {
+            // it cannot hear us while paused, so wake it first
+            w.top.close();
+            self.tell(ToSteward::Do(Act::Resume(run)));
+        }
+    }
+
+    fn root(&self, s: &ObjectId) -> ObjectId {
+        match self.surfs.get(s).map(|s| &s.role) {
+            Some(Role::Sub { parent, .. }) => self.root(parent),
+            Some(Role::Popup) => match self.popups.iter().find(|p| p.surf == *s) {
+                Some(p) => self.root(&p.parent),
+                None => s.clone(),
+            },
+            _ => s.clone(),
+        }
+    }
+
+    fn send_button(&mut self, s: &ObjectId, code: u16, down: bool) {
+        if !self.listening(s) {
+            return;
+        }
+        let (serial, t) = (self.serial(), self.time());
+        let st = if down { wl_pointer::ButtonState::Pressed } else { wl_pointer::ButtonState::Released };
+        for p in self.client_pointers(s) {
+            p.button(serial, t, code as u32, st);
+            if p.version() >= 5 {
+                p.frame();
+            }
+        }
+    }
+
+    fn wheel(&mut self, lines: f32) {
+        match self.on.clone() {
+            Target::Panel(id) => self.panel_event(id, Ev::Scroll(lines)),
+            Target::Surface(s, ..) if self.listening(&s) => {
+                let t = self.time();
+                for p in self.client_pointers(&s) {
+                    if p.version() >= 5 {
+                        p.axis_source(wl_pointer::AxisSource::Wheel);
+                        if lines.abs() >= 1.0 {
+                            p.axis_discrete(wl_pointer::Axis::VerticalScroll, (lines / 3.0).round() as i32);
+                        }
+                    }
+                    p.axis(t, wl_pointer::Axis::VerticalScroll, lines as f64 * 10.0);
+                    if p.version() >= 5 {
+                        p.frame();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- keyboard ----
+
+    pub fn next_layout(&mut self) {
+        let n = self.settings.layouts.len();
+        if n < 2 {
+            return;
+        }
+        self.layout = (self.layout + 1) % n;
+        self.use_layout();
+    }
+
+    pub fn layout_name(&self) -> &str {
+        self.settings.layouts.get(self.layout).map_or("us", |l| l)
+    }
+
+    fn use_layout(&mut self) {
+        let name = self.layout_name().to_string();
+        self.kb.set_layout(&name);
+        self.keymap = keymap_file(&self.kb);
+        for k in &self.keyboards {
+            k.keymap(wl_keyboard::KeymapFormat::XkbV1, self.keymap.0.as_fd(), self.keymap.1);
+        }
+        self.panel_changed(PanelId::Bar);
+    }
+
+    fn front_keyboards(&self) -> Vec<wl_keyboard::WlKeyboard> {
+        let Some(f) = self.front_surface().filter(|f| self.listening(f)) else { return Vec::new() };
+        self.keyboards.iter().filter(|k| k.id().same_client_as(&f)).cloned().collect()
+    }
+
+    fn key(&mut self, code: u16, value: i32) {
+        let down = value != 0;
+        if value != 2 && self.kb.track(code, down) {
+            let serial = self.serial();
+            let (held, locked) = self.kb.mods.to_mask();
+            for k in self.front_keyboards() {
+                k.modifiers(serial, held, 0, locked, 0);
+            }
+        }
+        let key = self.kb.layout.key(code);
+        if value == 1 {
+            self.super_alone = key == Key::Super;
+        }
+        if value == 0 {
+            if key == Key::Super && std::mem::take(&mut self.super_alone) {
+                let open = self.panels[&PanelId::Start].open;
+                self.open_panel(PanelId::Start, !open);
+            }
+            if key == Key::Alt {
+                self.end_switch(true);
+            }
+            if self.eaten.remove(&code) {
+                return;
+            }
+        }
+        if down && self.shortcut(key, value == 2) {
+            self.eaten.insert(code);
+            return;
+        }
+        // panels that are being typed into
+        for id in [PanelId::Menu, PanelId::Start, PanelId::Why] {
+            if self.panels[&id].open {
+                if down {
+                    if key == Key::Escape {
+                        self.open_panel(id, false);
+                    } else {
+                        let k = self.kb.press(code, value == 2);
+                        self.panel_event(id, Ev::Key(k));
+                    }
+                    self.eaten.insert(code);
+                    return;
+                }
+                if id != PanelId::Why {
+                    return;
+                }
+            }
+        }
+        if value == 2 {
+            return; // programs repeat keys themselves
+        }
+        let (serial, t) = (self.serial(), self.time());
+        let st = if down { wl_keyboard::KeyState::Pressed } else { wl_keyboard::KeyState::Released };
+        for k in self.front_keyboards() {
+            k.key(serial, t, code as u32, st);
+        }
+        if let (true, Some(f)) = (down, self.front) {
+            self.ping(f);
+        }
+    }
+
+    /// The desktop's own shortcuts. True if this was one.
+    fn shortcut(&mut self, key: Key, repeat: bool) -> bool {
+        let m = self.kb.mods;
+        let plain = Mods { caps: m.caps, ..Default::default() };
+        let only = |f: fn(&mut Mods)| {
+            let mut x = plain;
+            f(&mut x);
+            m == x
+        };
+        if only(|m| m.logo = true) {
+            match key {
+                Key::Char(' ') => self.next_layout(),
+                Key::Char('w') => self.toggle(PanelId::Why),
+                Key::Char('e') => self.launch("files", &[]),
+                Key::Char('i') => self.launch("settings", &[]),
+                Key::Char('r') | Key::Char('s') => self.open_panel(PanelId::Start, true),
+                Key::Char('d') => self.show_desktop(),
+                Key::Left | Key::Right | Key::Up | Key::Down => {
+                    if let Some(f) = self.front {
+                        let now = self.win(f).unwrap().place;
+                        match (key, now) {
+                            (Key::Left, _) => self.place(f, Place::Left),
+                            (Key::Right, _) => self.place(f, Place::Right),
+                            (Key::Up, _) => self.place(f, Place::Max),
+                            (_, Place::Normal) => self.minimize(f),
+                            _ => self.place(f, Place::Normal),
+                        }
+                    }
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        if key == Key::Tab && (only(|m| m.alt = true) || (m.alt && m.shift && !m.ctrl)) {
+            self.step_switch(if m.shift { -1 } else { 1 });
+            return true;
+        }
+        if self.switch.is_some() && key == Key::Escape {
+            self.end_switch(false);
+            return true;
+        }
+        if only(|m| m.alt = true) && key == Key::F(4) && !repeat {
+            if let Some(f) = self.front {
+                self.close(f);
+            }
+            return true;
+        }
+        if m.ctrl && m.shift && !m.alt && key == Key::Escape {
+            self.launch("taskmanager", &[]);
+            return true;
+        }
+        if m.ctrl && m.alt && key == Key::Delete {
+            self.toggle(PanelId::Why);
+            return true;
+        }
+        match key {
+            Key::Print if !repeat => {
+                let l = clock::local(&self.settings.zone, clock::now());
+                let name = format!("Screenshot {}-{:02}-{:02} {:02}.{:02}.{:02}.png", l.year, l.month, l.day, l.hour, l.minute, l.second);
+                self.shots.push(home().join("Pictures").join(name).to_string_lossy().into_owned());
+                true
+            }
+            Key::Other(224) | Key::Other(225) => {
+                if let Some(b) = self.state.brightness {
+                    let b = (b + if key == Key::Other(225) { 0.1 } else { -0.1 }).clamp(0.05, 1.0);
+                    self.state.brightness = Some(b);
+                    self.tell(ToSteward::Brightness(b));
+                }
+                true
+            }
+            Key::Other(116) if !repeat => {
+                self.data.power = true;
+                self.open_panel(PanelId::Start, true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn show_desktop(&mut self) {
+        let shown: Vec<u32> = self.wins.iter().filter(|w| w.shown()).map(|w| w.id).collect();
+        if shown.is_empty() {
+            for id in std::mem::take(&mut self.data.hidden) {
+                if self.win(id).is_some() {
+                    self.focus(id);
+                }
+            }
+        } else {
+            for id in &shown {
+                self.win_mut(*id).minimized = true;
+            }
+            self.data.hidden = shown;
+            self.set_front(None);
+            self.hurt_all();
+            self.panel_changed(PanelId::Bar);
+            self.repoint();
+            self.tell_focus();
+        }
+    }
+
+    fn step_switch(&mut self, by: i32) {
+        let (list, at) = self.switch.take().unwrap_or_else(|| {
+            let mut v: Vec<&Win> = self.wins.iter().filter(|w| w.mapped).collect();
+            v.sort_by_key(|w| std::cmp::Reverse(w.used));
+            (v.iter().map(|w| w.id).collect(), 0)
+        });
+        if list.is_empty() {
+            return;
+        }
+        let n = list.len() as i32;
+        self.switch = Some((list, (at as i32 + by).rem_euclid(n) as usize));
+        self.hurt_all();
+    }
+
+    fn end_switch(&mut self, take: bool) {
+        if let Some((list, at)) = self.switch.take() {
+            self.hurt_all();
+            if let Some(id) = list.get(at).filter(|_| take) {
+                self.focus(*id);
+            }
+        }
+    }
+
+    pub fn input(&mut self, i: Input) {
+        match i {
+            Input::Move(dx, dy) => self.moved(self.px + dx, self.py + dy),
+            Input::MoveTo(x, y) => self.moved((x * self.w as f32).round(), (y * self.h as f32).round()),
+            Input::Button(b, d) => self.button(b, d),
+            Input::Scroll(l) => self.wheel(l),
+            Input::Key(c, v) => self.key(c, v),
+        }
+    }
+
+    // ---- the rest of the system ----
+
+    pub fn launch(&mut self, app: &str, args: &[String]) {
+        // some apps are one of a kind: show the one there is
+        if ["settings", "taskmanager", "install"].contains(&app) && args.is_empty() {
+            if let Some(w) = self.wins.iter().find(|w| w.app_id == app && w.mapped) {
+                return self.focus(w.id);
+            }
+        }
+        if self.steward.is_some() {
+            self.tell(ToSteward::Do(Act::Open { app: app.into(), args: args.to_vec() }));
+        } else if let Ok(exe) = std::env::current_exe() {
+            // no steward: a plain child will do
+            let _ = std::process::Command::new(exe).arg(app).args(args).spawn();
+        }
+    }
+
+    pub fn reach_steward(&mut self) {
+        if self.steward.as_ref().is_some_and(|s| !s.closed) || self.tried.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.tried = Instant::now();
+        self.steward = Link::connect().ok();
+        self.tell(ToSteward::IAmTheDesktop);
+        self.told = None;
+        self.tell_focus();
+    }
+
+    pub fn hear(&mut self, m: FromSteward) {
+        match m {
+            FromSteward::State(s) => {
+                let runs = |s: &State| s.apps.iter().map(|a| (a.id.clone(), a.run)).collect::<Vec<_>>();
+                if runs(&self.state) != runs(&s) {
+                    let ids: Vec<u32> = self.wins.iter().map(|w| w.id).collect();
+                    for id in ids {
+                        self.hurt_window(id);
+                    }
+                }
+                let trying = self.state.trying != s.trying;
+                self.state = *s;
+                self.panel_changed(PanelId::Bar);
+                self.panel_changed(PanelId::Why);
+                if trying {
+                    self.panel_changed(PanelId::Icons);
+                }
+                self.repoint();
+            }
+            FromSteward::Note(n) => self.toast(n),
+            FromSteward::History(h) => {
+                self.data.history = h;
+                self.panel_changed(PanelId::Why);
+            }
+            FromSteward::CloseWindows(app) => {
+                for w in self.wins.iter().filter(|w| w.run_id.as_deref() == Some(&app)) {
+                    w.top.close();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn new_settings(&mut self) {
+        let s = Settings::load();
+        if s == self.settings {
+            return;
+        }
+        let layouts = s.layouts != self.settings.layouts;
+        let paper = s.wallpaper != self.settings.wallpaper;
+        self.settings = s;
+        self.th = theme(self.settings.dark);
+        if layouts {
+            self.layout = 0;
+            self.use_layout();
+        }
+        if paper {
+            self.data.new_wallpaper = true;
+        }
+        for p in self.panels.values_mut() {
+            p.dirty = true;
+        }
+        self.hurt_all();
+    }
+
+    pub fn act(&mut self, d: Do) {
+        match d {
+            Do::Toggle(id) => self.toggle(id),
+            Do::Hide(id) => self.open_panel(id, false),
+            Do::Launch(app, args) => {
+                self.open_panel(PanelId::Start, false);
+                self.launch(&app, &args);
+            }
+            Do::Window(id) => {
+                if self.front == Some(id) {
+                    self.minimize(id);
+                } else {
+                    self.focus(id);
+                }
+            }
+            Do::Focus(id) => self.focus(id),
+            Do::CloseWindow(id) => self.close(id),
+            Do::Tell(m) => self.tell(m),
+            Do::NextLayout => self.next_layout(),
+            Do::Dismiss(i) => self.dismiss(i),
+            Do::Menu(at, what) => {
+                self.data.menu = Some((at, what));
+                self.open_panel(PanelId::Menu, true);
+            }
+        }
+    }
+
+    pub fn toggle(&mut self, id: PanelId) {
+        let open = self.panels[&id].open;
+        self.open_panel(id, !open);
+    }
+}

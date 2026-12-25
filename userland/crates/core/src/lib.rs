@@ -1,0 +1,12 @@
+//! What every part of Candor shares: the language the pieces speak to each
+//! other (`proto`), the reasoning that turns measurements into sentences
+//! (`why`), and small things such as keyboards, clocks and settings.
+
+pub mod apps;
+pub mod calc;
+pub mod clock;
+pub mod keys;
+pub mod proto;
+pub mod settings;
+pub mod why;
+pub mod words;

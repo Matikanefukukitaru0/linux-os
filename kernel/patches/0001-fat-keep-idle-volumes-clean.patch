@@ -1,0 +1,119 @@
+fat: only mark a volume dirty while it has unwritten changes
+
+FAT volumes were flagged dirty at mount and clean at unmount, so pulling out
+an idle stick always left it looking damaged: Windows offers to "scan and fix"
+it and Linux warns at the next mount, although every byte was in place.
+
+Set the flag on the first change instead, and clear it from sync_fs() once
+everything has reached the medium, the way exfat already does.
+
+--- a/fs/fat/fat.h
++++ b/fs/fat/fat.h
+@@ -104,6 +104,9 @@
+ 	struct hlist_head dir_hashtable[FAT_HASH_SIZE];
+ 
+ 	unsigned int dirty;           /* fs state before mount */
++	struct mutex vol_state_lock;  /* protects vol_marked_dirty */
++	bool vol_marked_dirty;	      /* dirty bit currently set on disk by us */
++	atomic_t vol_changes;	      /* bumped by every modification */
+ 	struct rcu_head rcu;
+ };
+ 
+--- a/fs/fat/inode.c
++++ b/fs/fat/inode.c
+@@ -710,10 +710,58 @@
+ 	}
+ 
+ 	mark_buffer_dirty(bh);
+-	sync_dirty_buffer(bh);
++	/* the data must be on the medium before we claim it is consistent */
++	__sync_dirty_buffer(bh, REQ_SYNC | REQ_FUA | REQ_PREFLUSH);
+ 	brelse(bh);
+ }
+ 
++/*
++ * The dirty bit is set by the first change after the volume was last
++ * consistent, not by mounting it, and is cleared again by sync_fs().  A stick
++ * that is mounted but idle is therefore clean on disk and can be pulled out
++ * without the next computer reporting it as damaged.  exfat does the same.
++ */
++static void fat_dirty_inode(struct inode *inode, int flags)
++{
++	struct super_block *sb = inode->i_sb;
++	struct msdos_sb_info *sbi = MSDOS_SB(sb);
++
++	if (sb_rdonly(sb))
++		return;
++
++	atomic_inc(&sbi->vol_changes);
++
++	mutex_lock(&sbi->vol_state_lock);
++	if (!sbi->vol_marked_dirty) {
++		fat_set_state(sb, 1, 0);
++		sbi->vol_marked_dirty = true;
++	}
++	mutex_unlock(&sbi->vol_state_lock);
++}
++
++static int fat_sync_fs(struct super_block *sb, int wait)
++{
++	struct msdos_sb_info *sbi = MSDOS_SB(sb);
++	int changes, err;
++
++	if (!wait || sb_rdonly(sb))
++		return 0;
++
++	changes = atomic_read(&sbi->vol_changes);
++	err = sync_blockdev(sb->s_bdev);
++	if (err)
++		return err;
++
++	mutex_lock(&sbi->vol_state_lock);
++	/* if something changed meanwhile, leave it to the next sync */
++	if (sbi->vol_marked_dirty && changes == atomic_read(&sbi->vol_changes)) {
++		fat_set_state(sb, 0, 0);
++		sbi->vol_marked_dirty = false;
++	}
++	mutex_unlock(&sbi->vol_state_lock);
++	return 0;
++}
++
+ static void fat_reset_iocharset(struct fat_mount_options *opts)
+ {
+ 	if (opts->iocharset != fat_default_iocharset) {
+@@ -820,8 +868,7 @@
+ 	if (new_rdonly != sb_rdonly(sb)) {
+ 		if (new_rdonly)
+ 			fat_set_state(sb, 0, 0);
+-		else
+-			fat_set_state(sb, 1, 1);
++		sbi->vol_marked_dirty = false;
+ 	}
+ 	return 0;
+ }
+@@ -941,6 +988,8 @@
+ 	.free_inode	= fat_free_inode,
+ 	.write_inode	= fat_write_inode,
+ 	.evict_inode	= fat_evict_inode,
++	.dirty_inode	= fat_dirty_inode,
++	.sync_fs	= fat_sync_fs,
+ 	.put_super	= fat_put_super,
+ 	.statfs		= fat_statfs,
+ 	.show_options	= fat_show_options,
+@@ -1570,6 +1619,8 @@
+ 	 */
+ 	sb->s_time_gran = 1;
+ 	mutex_init(&sbi->nfs_build_inode_lock);
++	mutex_init(&sbi->vol_state_lock);
++	atomic_set(&sbi->vol_changes, 0);
+ 	ratelimit_state_init(&sbi->ratelimit, DEFAULT_RATELIMIT_INTERVAL,
+ 			     DEFAULT_RATELIMIT_BURST);
+ 
+@@ -1837,7 +1888,6 @@
+ 		fat_msg(sb, KERN_WARNING,
+ 			"mounting with \"discard\" option, but the device does not support discard");
+ 
+-	fat_set_state(sb, 1, 0);
+ 	return 0;
+ 
+ out_invalid:

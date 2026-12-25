@@ -27,7 +27,7 @@ pub struct Fix {
     pub act: Act,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct Finding {
     /// Stays the same while the situation does.
     pub key: String,
@@ -204,7 +204,8 @@ fn silent(s: &Snapshot, a: &AppSample, out: &mut Vec<Finding>) {
 }
 
 fn memory(s: &Snapshot, out: &mut Vec<Finding>) {
-    if s.memory_total == 0 {
+    // an app on hold is the whole story; `held` tells it
+    if s.memory_total == 0 || s.apps.iter().any(|a| a.run == RunState::Held) {
         return;
     }
     let free = s.memory_free as f32 / s.memory_total as f32;
@@ -269,13 +270,17 @@ fn heat(s: &Snapshot, out: &mut Vec<Finding>) {
 }
 
 fn processor(s: &Snapshot, out: &mut Vec<Finding>) {
-    if s.cpu < 0.85 || s.cpu_wait < 0.15 {
+    if s.cpu < 0.85 {
         return;
     }
+    let waiting = s.cpu_wait >= 0.15;
     let mut facts = vec![format!("The processor is {} busy", percent(s.cpu))];
     let top = s.apps.iter().filter(|a| a.run == RunState::Running).max_by(|a, b| a.cpu.total_cmp(&b.cpu));
     let front = s.apps.iter().find(|a| a.focused);
     let Some(a) = top.filter(|a| a.cpu / s.cores.max(1.0) > 0.18) else {
+        if !waiting {
+            return;
+        }
         let own = s.own_work.as_ref();
         out.push(Finding {
             key: "cpu".into(),
@@ -301,7 +306,17 @@ fn processor(s: &Snapshot, out: &mut Vec<Finding>) {
         fixes.push(fix("Slow it down", Act::Slow(a.id.clone())));
     }
     fixes.push(fix("Pause it", Act::Pause(a.id.clone())));
-    let (title, text) = if a.focused {
+    let (title, text) = if !waiting {
+        // Fully used but nobody kept waiting: that is what a processor is for.
+        (
+            format!("{} is working hard", a.name),
+            format!(
+                "It is using {} of your processor. Nothing else is waiting for a turn, so nothing is being slowed down. \
+                 You may hear the fan, and a battery empties faster.",
+                words::share(share)
+            ),
+        )
+    } else if a.focused {
         (
             format!("{} is working hard", a.name),
             format!("It is using {} of your processor. Other things have to wait until it is done.", words::share(share)),
@@ -466,12 +481,15 @@ mod tests {
     }
 
     #[test]
-    fn being_busy_alone_is_not_a_problem() {
-        // Fully used but nothing kept waiting: that is what a processor is for.
+    fn being_busy_alone_slows_nothing_down() {
         let mut s = calm();
         s.cpu = 1.0;
         s.cpu_wait = 0.02;
         assert!(explain(&s).is_empty());
+        s.apps[1].cpu = 1.9;
+        let f = explain(&s);
+        assert_eq!(f[0].title, "Video Maker is working hard");
+        assert!(f[0].text.contains("nothing is being slowed down"));
     }
 
     #[test]

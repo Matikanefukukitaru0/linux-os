@@ -1,6 +1,8 @@
 //! All of Candor is one program that goes by many names. Sharing one file
 //! means sharing one copy in memory, which matters on a PC with little of it.
 
+mod why;
+
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
     let called = args.remove(0);
@@ -14,7 +16,9 @@ fn main() {
         "install-worker" => candor_steward::install_worker(args.first().map_or("", |a| a)),
         "desktop" => candor_shell::run(&args),
         // the names it goes by, for building the system image
-        "--list" => candor_core::apps::APPS.iter().for_each(|a| println!("{}", a.id)),
+        "--list" => candor_core::apps::APPS.iter().map(|a| a.id).chain(["why", "open"]).for_each(|a| println!("{a}")),
+        "why" => why::run(&args),
+        "open" => why::open(&args),
         app if candor_apps::run(app, &args) => {}
         _ => {
             eprintln!("candor: there is no part called {name:?}");

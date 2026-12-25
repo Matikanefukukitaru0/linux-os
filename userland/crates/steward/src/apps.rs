@@ -42,6 +42,8 @@ pub struct App {
     counters: VecDeque<(Instant, Counters)>,
     /// The user said it may have this much before being held again.
     allowed: u64,
+    /// Stopped for a moment, until room that is on its way has arrived.
+    breather: Option<Instant>,
     /// Was doing something when it was put to sleep.
     was_busy: bool,
     /// The user ended it, so its ending is not news.
@@ -261,6 +263,7 @@ impl Apps {
             return;
         }
         a.was_busy = a.cpu() > 0.05;
+        a.breather = None;
         a.run = how;
         a.silent = None;
         a.set("cgroup.freeze", "1");
@@ -278,6 +281,7 @@ impl Apps {
     pub fn wake(&mut self, id: &str) {
         if let Some(a) = self.get(id) {
             a.run = RunState::Running;
+            a.breather = None;
             a.last_front = Instant::now();
             a.sizes.clear();
             a.counters.clear();
@@ -333,9 +337,28 @@ impl Apps {
         Some(name)
     }
 
-    /// Stop whoever is eating the last of the memory. Returns its name.
+    /// Let apps that were told to wait for room go on, once there is some or
+    /// it is clear that there will not be.
+    pub fn end_breathers(&mut self, free: u64, total: u64) {
+        for a in &mut self.list {
+            if a.breather.is_some_and(|t| free > total / 4 || t.elapsed() > Duration::from_secs(4)) {
+                a.breather = None;
+                a.sizes.clear();
+                if a.run == RunState::Running {
+                    a.set("cgroup.freeze", "0");
+                }
+            }
+        }
+    }
+
+    pub fn any_breathers(&self) -> bool {
+        self.list.iter().any(|a| a.breather.is_some())
+    }
+
+    /// Stop whoever is eating the last of the memory. Returns its name if it
+    /// was put on hold for the user to decide about.
     pub fn hold_the_greedy(&mut self, free: u64, total: u64) -> Option<String> {
-        let able = |a: &&App| a.run == RunState::Running && a.over.is_none() && a.memory > a.allowed;
+        let able = |a: &&App| a.run == RunState::Running && a.over.is_none() && a.memory > a.allowed && a.breather.is_none();
         let greedy = self
             .list
             .iter()
@@ -346,12 +369,22 @@ impl Apps {
         let huge = || self.list.iter().filter(able).filter(|a| free < total / 50 && a.memory > total / 3).max_by_key(|a| a.memory);
         let a = greedy.or_else(huge)?;
         let (id, name) = (a.id.clone(), a.name.clone());
+        // Napping apps are being packed away right now? Then this one only has
+        // to wait for that, and nobody needs to be bothered.
+        let coming: u64 = self.list.iter().filter(|a| a.run == RunState::Napping).map(|a| a.memory.saturating_sub(a.packed)).sum();
+        if coming > total / 6 {
+            let a = self.get(&id)?;
+            a.breather = Some(Instant::now());
+            a.set("cgroup.freeze", "1");
+            return None;
+        }
         self.pause(&id, RunState::Held);
         // Pack some of it away, to give everything else room to breathe.
         let file = format!("{GROUP}/{id}/memory.reclaim");
-        let (want, bell) = ((total / 6).saturating_sub(free), self.bell.clone());
+        let bell = self.bell.clone();
         std::thread::spawn(move || {
-            reclaim(&file, want);
+            // Packed memory still takes some room, so look at what is really won.
+            while crate::measure::memory().1 < total / 5 && set(&file, "16M swappiness=max") {}
             bell.ring(Done::Reclaimed);
         });
         Some(name)
@@ -479,6 +512,7 @@ impl App {
             sizes: VecDeque::new(),
             counters: VecDeque::new(),
             allowed: 0,
+            breather: None,
             was_busy: false,
             dismissed: false,
             over: None,

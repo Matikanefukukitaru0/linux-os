@@ -180,8 +180,8 @@ impl App for Mines {
                     ui.text(q, &c.near.to_string(), Font::Bold, 16.0, col, Align::Center);
                 }
             } else {
-                ui.cv.round_rect(q, 3, if h.hover && self.over.is_none() { th.soft } else { th.title });
-                ui.cv.round_border(q, 3, 1.0, th.line);
+                let shut = candor_ui::canvas::mix(th.line, th.accent, if h.hover && self.over.is_none() { 0.35 } else { 0.12 });
+                ui.cv.round_rect(q, 3, shut);
             }
             if c.flag && !c.open {
                 ui.icon(q, if lost && !c.mine { "x" } else { "flag" }, 16, th.trouble);

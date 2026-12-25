@@ -217,6 +217,7 @@ pub fn run(args: &[String]) {
                 screen.present(&fb, &rects);
             }
             desk.frames_done();
+            desk.tell_focus(); // windows may have been moved over one another
         }
         for path in std::mem::take(&mut desk.shots) {
             let _ = std::fs::create_dir_all(home().join("Pictures"));

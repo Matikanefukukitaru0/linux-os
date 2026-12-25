@@ -83,6 +83,7 @@ dependencies = [
  "candor-init",
  "candor-shell",
  "candor-steward",
+ "serde_json",
 ]
 
 [[package]]

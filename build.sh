@@ -120,15 +120,22 @@ image() {
 
 	# The boot loader, ready for the installer to put on a disk.
 	local g=$PRE/grub b=$r/usr/lib/candor/boot
-	local mods="part_gpt part_msdos fat iso9660 normal configfile linux all_video gfxterm search search_label test echo halt reboot keystatus"
+	local mods="part_gpt part_msdos fat iso9660 normal configfile linux all_video search search_label test echo halt reboot keystatus"
 	cat > "$OUT/early.cfg" <<-'X'
 		search --no-floppy --label CANDOR-BOOT --set root
 		set prefix=($root)/candor/grub
 		configfile ($root)/candor/grub.cfg
 	X
-	"$g/bin/grub-mkimage" -O i386-pc -d "$g/lib/grub/i386-pc" -c "$OUT/early.cfg" -p /candor/grub -o "$b/core.img" biosdisk $mods
-	"$g/bin/grub-mkimage" -O x86_64-efi -d "$g/lib/grub/x86_64-efi" -c "$OUT/early.cfg" -p /candor/grub -o "$b/bootx64.efi" efi_gop efi_uga $mods
+	loader() { # format, early config, output, more modules
+		"$g/bin/grub-mkimage" -O "$1" -d "$g/lib/grub/${1%-eltorito}" -c "$2" -p /candor/grub -o "$3" $4 $mods
+	}
+	loader i386-pc "$OUT/early.cfg" "$b/core.img" biosdisk
+	loader x86_64-efi "$OUT/early.cfg" "$b/bootx64.efi" "efi_gop efi_uga"
 	cp "$g/lib/grub/i386-pc/boot.img" "$b/boot.img"
+	# The same for the disc or stick, which has another name.
+	sed 's/CANDOR-BOOT/CANDOR/' "$OUT/early.cfg" > "$OUT/early-iso.cfg"
+	loader i386-pc-eltorito "$OUT/early-iso.cfg" "$m/candor/bios.img" biosdisk
+	loader x86_64-efi "$OUT/early-iso.cfg" "$OUT/bootx64-iso.efi" "efi_gop efi_uga"
 	sed "s|@FROM@|candor.installed|; s|@CMDLINE@|quiet loglevel=3 $CMDLINE|" image/grub.cfg > "$b/grub.cfg"
 
 	# The memory disk that finds the rest.
@@ -137,7 +144,8 @@ image() {
 	touch "$OUT/start/stage1"
 	(cd "$OUT/start" && find . -mindepth 1 | sort | cpio -o -H newc --quiet --reproducible -R 0:0 | zstd -19 -q) > "$m/candor/start.img"
 	cp "$OUT/linux" "$m/candor/linux"
-	mkfs.erofs -zzstd,level=15 -C65536 -T"$SOURCE_DATE_EPOCH" --all-root -Efragments,dedupe --quiet "$m/candor/system.img" "$r"
+	# lz4 because it unpacks fastest on a slow processor
+	mkfs.erofs -zlz4hc,12 -C65536 -T"$SOURCE_DATE_EPOCH" --all-root -Efragments,dedupe --quiet "$m/candor/system.img" "$r"
 	(cd "$m/candor" && sha256sum linux start.img system.img > sums)
 }
 
@@ -157,19 +165,27 @@ licences() {
 	cp sources.txt "$1/sources.txt"
 }
 
+# One file that starts from a disc or a stick, on old PCs (BIOS) and new ones (UEFI).
 iso() {
-	local m=$OUT/medium
-	mkdir -p "$m/boot/grub"
-	sed "s|candor.installed ||" "$OUT/root/usr/lib/candor/boot/grub.cfg" > "$m/boot/grub/grub.cfg"
-	"$PRE/grub/bin/grub-mkrescue" -o "$OUT/${1:-candor.iso}" --fonts= --locales= --themes= --compress=xz \
-		--install-modules="part_gpt part_msdos fat iso9660 normal linux all_video gfxterm test echo halt reboot keystatus search" \
-		"$m" -- -volid CANDOR 2> "$OUT/logs/iso.log" || { cat "$OUT/logs/iso.log"; return 1; }
-	ls -lh "$OUT/${1:-candor.iso}"
+	local m=$OUT/medium efi=$OUT/efi.img iso=$OUT/${1:-candor.iso}
+	sed "s|candor.installed ||" "$OUT/root/usr/lib/candor/boot/grub.cfg" > "$m/candor/grub.cfg"
+	rm -f "$efi" "$iso"
+	truncate -s 2880K "$efi"
+	mformat -i "$efi" -f 2880 -N 0ca4d042 ::
+	mmd -i "$efi" ::EFI ::EFI/BOOT
+	mcopy -i "$efi" "$OUT/bootx64-iso.efi" ::EFI/BOOT/BOOTX64.EFI
+	xorriso -as mkisofs -quiet -V CANDOR -R -J -o "$iso" \
+		--grub2-mbr "$PRE/grub/lib/grub/i386-pc/boot_hybrid.img" -partition_offset 16 \
+		-b candor/bios.img -c candor/boot.cat -no-emul-boot -boot-load-size 4 -boot-info-table --grub2-boot-info \
+		-eltorito-alt-boot -append_partition 2 0xef "$efi" -e --interval:appended_partition_2:all:: -no-emul-boot \
+		"$m"
 }
 
 step() {
 	local t=$SECONDS
-	if ( "$1" ) > "$OUT/logs/$1.log" 2>&1; then echo "$1: done in $((SECONDS - t)) s"; else
+	# not "if ( step )": bash then ignores failures inside the step
+	( "$1" ) > "$OUT/logs/$1.log" 2>&1 &
+	if wait $!; then echo "$1: done in $((SECONDS - t)) s"; else
 		echo "$1: failed. The end of out/logs/$1.log:"; tail -25 "$OUT/logs/$1.log"; return 1
 	fi
 }

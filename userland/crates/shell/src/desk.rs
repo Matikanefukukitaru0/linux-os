@@ -605,9 +605,12 @@ impl Desktop {
     }
 
     /// The front app, and the apps with something on screen.
-    fn tell_focus(&mut self) {
+    pub fn tell_focus(&mut self) {
         let front = self.front.and_then(|f| self.win(f)).and_then(|w| w.run_id.clone());
-        let mut visible: Vec<String> = self.wins.iter().filter(|w| w.shown()).filter_map(|w| w.run_id.clone()).collect();
+        let shown: Vec<&Win> = self.wins.iter().filter(|w| w.shown()).collect();
+        let frames: Vec<Rect> = shown.iter().map(|w| w.frame()).collect();
+        let mut visible: Vec<String> =
+            shown.iter().enumerate().filter(|(i, _)| !covered(&frames[*i], &frames[i + 1..])).filter_map(|(_, w)| w.run_id.clone()).collect();
         visible.sort();
         visible.dedup();
         let now = (front, visible);
@@ -1651,5 +1654,32 @@ impl Desktop {
     pub fn toggle(&mut self, id: PanelId) {
         let open = self.panels[&id].open;
         self.open_panel(id, !open);
+    }
+}
+
+/// Is (as good as) nothing of this window to be seen behind the others?
+/// Looking at a grid of points is close enough, and works for any overlap.
+fn covered(r: &Rect, above: &[Rect]) -> bool {
+    !above.is_empty()
+        && (0..=12).all(|i| {
+            (0..=8).all(|j| {
+                let (x, y) = (r.x + 4 + (r.w - 9) * i / 12, r.y + 4 + (r.h - 9) * j / 8);
+                above.iter().any(|a| a.contains(x, y))
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_windows_are_told_from_visible_ones() {
+        let w = rect(100, 100, 400, 300);
+        assert!(!covered(&w, &[]));
+        assert!(covered(&w, &[rect(0, 0, 1366, 720)]));
+        assert!(covered(&w, &[rect(0, 0, 300, 720), rect(300, 0, 400, 720)]));
+        assert!(!covered(&w, &[rect(0, 0, 300, 720), rect(340, 0, 400, 720)]));
+        assert!(!covered(&w, &[rect(140, 100, 400, 300)]));
     }
 }

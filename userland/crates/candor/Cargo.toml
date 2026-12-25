@@ -10,3 +10,4 @@ candor-shell = { path = "../shell" }
 candor-apps = { path = "../apps" }
 candor-steward = { path = "../steward" }
 candor-init = { path = "../init" }
+serde_json.workspace = true

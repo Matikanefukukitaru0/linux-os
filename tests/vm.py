@@ -1,0 +1,192 @@
+"""Drives a Candor PC inside QEMU: a root shell over the serial port, the
+screen, the mouse, the keyboard, and sticks that can be pulled out."""
+import json, os, re, shutil, socket, subprocess, tempfile, time
+
+TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(TOP, "out")
+KVM = os.access("/dev/kvm", os.W_OK)
+
+
+# QEMU rounds widths down to a multiple of 8, so 1366 would come out slanted.
+class VM:
+    def __init__(self, iso=None, disks=(), memory=1024, cores=2, uefi=False, name="candor", extra=(), usb_iso=False, vars_file=None):
+        self.dir = tempfile.mkdtemp(prefix="candor-vm-")
+        s = lambda n: os.path.join(self.dir, n)
+        cmd = ["qemu-system-x86_64", "-name", name, "-display", "none", "-m", str(memory), "-smp", str(cores),
+               "-accel", "kvm" if KVM else "tcg,thread=multi", "-cpu", "host" if KVM else "max",
+               "-vga", "none", "-device", "VGA,xres=1360,yres=768", "-rtc", "base=utc",
+               "-device", "qemu-xhci,id=usb", "-device", "usb-tablet,bus=usb.0", "-device", "usb-kbd,bus=usb.0",
+               "-netdev", "user,id=n0", "-device", "e1000,netdev=n0",
+               "-chardev", f"socket,id=ser,path={s('serial')},server=on,wait=off,logfile={s('serial.log')}", "-serial", "chardev:ser",
+               "-qmp", f"unix:{s('qmp')},server=on,wait=off"]
+        if uefi:
+            if not vars_file:
+                vars_file = s("vars.fd")
+                shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_file)
+            cmd += ["-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                    "-drive", f"if=pflash,format=raw,file={vars_file}"]
+        if iso and usb_iso:
+            cmd += ["-drive", f"if=none,id=iso,format=raw,readonly=on,file={iso}", "-device", "usb-storage,bus=usb.0,drive=iso,bootindex=0"]
+        elif iso:
+            cmd += ["-drive", f"if=none,id=iso,media=cdrom,readonly=on,file={iso}", "-device", "ide-cd,drive=iso,bootindex=0"]
+        for i, d in enumerate(disks):
+            cmd += ["-drive", f"if=none,id=d{i},format=raw,file={d}", "-device", f"ide-hd,drive=d{i},bootindex={i + 1}"]
+        self.began = time.time()
+        self.p = subprocess.Popen(cmd + list(extra), stdout=open(s("qemu.log"), "w"), stderr=subprocess.STDOUT)
+        self.qmp = self._connect(s("qmp"))
+        self.qbuf = b""
+        self._line()
+        self.q("qmp_capabilities")
+        self.ser = self._connect(s("serial"))
+        self.got = b""
+        self.n = 0
+
+    def _connect(self, path):
+        for _ in range(100):
+            c = socket.socket(socket.AF_UNIX)
+            try:
+                c.connect(path)
+                return c
+            except OSError:
+                c.close()
+                if self.p.poll() is not None:
+                    raise RuntimeError(open(os.path.join(self.dir, "qemu.log")).read())
+                time.sleep(0.1)
+        raise RuntimeError("QEMU does not answer")
+
+    def _line(self):
+        while b"\n" not in self.qbuf:
+            d = self.qmp.recv(65536)
+            if not d:
+                raise RuntimeError("QEMU has gone")
+            self.qbuf += d
+        line, self.qbuf = self.qbuf.split(b"\n", 1)
+        return json.loads(line)
+
+    def q(self, what, **args):
+        self.qmp.sendall(json.dumps({"execute": what, "arguments": args}).encode() + b"\n")
+        while True:
+            r = self._line()
+            if "error" in r:
+                raise RuntimeError(f"{what}: {r['error']['desc']}")
+            if "return" in r:
+                return r["return"]
+
+    def wait_for(self, text, seconds):
+        """Wait until the serial port has said `text`, and return all before it."""
+        text = text if isinstance(text, bytes) else text.encode()
+        end = time.time() + seconds
+        while text not in self.got:
+            left = end - time.time()
+            if left <= 0:
+                raise TimeoutError(f"no {text!r} within {seconds} s; the end of the output:\n" + self.got[-3000:].decode(errors="replace"))
+            self.ser.settimeout(min(left, 1))
+            try:
+                d = self.ser.recv(65536)
+            except TimeoutError:
+                continue
+            if not d:
+                raise RuntimeError("the PC has switched off:\n" + self.got[-3000:].decode(errors="replace"))
+            self.got += d
+        before, self.got = self.got.split(text, 1)
+        return before.decode(errors="replace")
+
+    def sh(self, command, seconds=60):
+        """Run a command in the root shell and return what it prints."""
+        self.n += 1
+        a, b = f"<<{self.n}:", f":{self.n}>>"
+        # the markers are split, so that the echo of the command does not match them
+        self.ser.sendall(f"echo '<''<{self.n}:'; {command}\necho ':{self.n}>''>'\n".encode())
+        self.wait_for(a, seconds)
+        out = self.wait_for(b, seconds)
+        lines = out.replace("\r", "").split("\n")[1:]
+        return "\n".join(l for l in lines if f":{self.n}>''>" not in l).strip()
+
+    def until(self, command, want, seconds=60, every=1):
+        """Repeat a command until its output matches."""
+        end = time.time() + seconds
+        while True:
+            out = self.sh(command)
+            if re.search(want, out):
+                return out
+            if time.time() > end:
+                raise TimeoutError(f"{command!r} never gave {want!r} but:\n{out}")
+            time.sleep(every)
+
+    def state(self):
+        return json.loads(self.sh("why --json").split("\n")[-1])
+
+    def open(self, app, *args):
+        self.sh(" ".join(["open", app, *args]))
+        self.until("ls /sys/fs/cgroup/apps", app)
+        time.sleep(1)
+
+    def app(self, name):
+        """What the steward says about a running app, or None."""
+        return next((a for a in self.state()["apps"] if a["app"] == name), None)
+
+    def shot(self, file):
+        self.q("screendump", filename=os.path.abspath(file), format="png")
+
+    def move(self, x, y):
+        self.q("input-send-event", events=[{"type": "abs", "data": {"axis": a, "value": int(v * 32767 / m)}} for a, v, m in (("x", x, 1359), ("y", y, 767))])
+        time.sleep(0.15)
+
+    def button(self, down, which="left"):
+        self.q("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": which}}])
+        time.sleep(0.15)
+
+    def click(self, x, y, which="left"):
+        self.move(x, y)
+        self.button(True, which)
+        self.button(False, which)
+        time.sleep(0.4)
+
+    def keys(self, *names):
+        """Press keys together, for example keys("ctrl", "s")."""
+        for down, order in ((True, names), (False, reversed(names))):
+            for n in order:
+                self.q("input-send-event", events=[{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": n}}}])
+                time.sleep(0.04)
+        time.sleep(0.2)
+
+    def type(self, text):
+        names = {" ": "spc", ".": "dot", "-": "minus", "/": "slash", "\n": "ret", ",": "comma"}
+        for c in text:
+            if c.isupper():
+                self.keys("shift", c.lower())
+            else:
+                self.keys(names.get(c, c))
+
+    def plug(self, name, file):
+        self.q("blockdev-add", **{"driver": "raw", "node-name": name, "file": {"driver": "file", "filename": file}})
+        self.q("device_add", driver="usb-storage", bus="usb.0", drive=name, id=name)
+
+    def pull(self, name):
+        """Pull a stick out without warning."""
+        self.q("device_del", id=name)
+        for _ in range(100):
+            try:
+                self.q("blockdev-del", **{"node-name": name})
+                return
+            except RuntimeError:
+                time.sleep(0.1)
+        raise RuntimeError("the stick is stuck")
+
+    def boot(self, seconds=240):
+        """Wait until the desktop shows. Returns how long it took."""
+        self.wait_for("candor# ", seconds)
+        self.until("cat /run/log/desktop.log", r"ready at", seconds)
+        return time.time() - self.began
+
+    def off(self):
+        if self.p.poll() is None:
+            self.p.kill()
+        self.p.wait()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.off()

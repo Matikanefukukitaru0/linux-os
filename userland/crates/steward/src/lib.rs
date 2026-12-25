@@ -31,7 +31,7 @@ pub const HOME: &str = "/home/you";
 /// News from helper threads, which do whatever might take a while.
 pub enum Done {
     Mounted(Box<drives::Volume>),
-    Synced { dev: String, began: Instant, ok: bool },
+    Synced { dev: String, began: Instant, ok: bool, leftover: u64 },
     Reclaimed,
 }
 
@@ -57,6 +57,14 @@ struct Client {
     watching: bool,
 }
 
+/// A finding, with how many looks in a row it was there and then was not, so
+/// that the taskbar does not flicker.
+struct Steady {
+    f: Finding,
+    seen: u32,
+    missed: u32,
+}
+
 struct Steward {
     clients: Vec<Client>,
     apps: Apps,
@@ -67,9 +75,7 @@ struct Steward {
     install: Option<install::Running>,
     settings: Settings,
     settings_time: Option<std::time::SystemTime>,
-    /// Findings and how many looks in a row they were (not) there, so that
-    /// the taskbar does not flicker.
-    steady: Vec<(Finding, i32)>,
+    steady: Vec<Steady>,
     sent: Option<(State, Instant)>,
     trying: bool,
     napped_before: bool,
@@ -348,8 +354,8 @@ impl Steward {
     fn done(&mut self, d: Done) {
         match d {
             Done::Mounted(v) => self.drives.mounted(*v),
-            Done::Synced { dev, began, ok } => {
-                self.drives.synced(&dev, began, ok);
+            Done::Synced { dev, began, ok, leftover } => {
+                self.drives.synced(&dev, began, ok, leftover);
             }
             Done::Reclaimed => {}
         }
@@ -414,11 +420,12 @@ impl Steward {
         self.meter.memory_free = free;
         let share = free as f64 / total.max(1) as f64;
         self.apps.weigh();
+        self.apps.end_breathers(free, total);
         if share > 0.20 {
             if share > 0.30 {
                 self.apps.wake_the_busy(free, total);
             }
-            return false;
+            return self.apps.any_breathers();
         }
         if share < 0.07 {
             if let Some(name) = self.apps.hold_the_greedy(free, total) {
@@ -461,24 +468,7 @@ impl Steward {
         let snap = self.meter.snapshot(self.apps.samples(), self.install.is_some().then(|| "installing itself on a disk".to_string()));
         let found = why::explain(&snap);
 
-        // Believe it when seen twice; let go when gone three times.
-        let old = std::mem::take(&mut self.steady);
-        for f in found {
-            let seen = old.iter().find(|o| o.0.key == f.key).map_or(0, |o| o.1.max(0));
-            let sure = matches!(f.key.split(':').next(), Some("held" | "silent" | "memory" | "space"));
-            self.steady.push((f, if sure { 2 } else { seen + 1 }));
-        }
-        for (f, n) in old {
-            if n >= 2 && !self.steady.iter().any(|s| s.0.key == f.key) {
-                // keep it a moment longer, but not for an app that is gone
-                let app = f.key.split_once(':').map(|k| k.1.to_string());
-                let gone = app.is_some_and(|a| a.contains('-') && !self.apps.exists(&a));
-                if !gone && !f.key.starts_with("held") && !f.key.starts_with("silent") {
-                    self.steady.push((f, 1));
-                }
-            }
-        }
-        self.steady.sort_by_key(|s| std::cmp::Reverse(s.0.level));
+        self.steady = settle(std::mem::take(&mut self.steady), found, |app| self.apps.exists(app));
         let findings = self.findings();
         if let Some(e) = self.diary.moment(clock::now(), findings.first()) {
             self.note(e);
@@ -487,7 +477,7 @@ impl Steward {
     }
 
     fn findings(&self) -> Vec<Finding> {
-        self.steady.iter().filter(|s| s.1 >= 2).map(|s| s.0.clone()).collect()
+        self.steady.iter().filter(|s| s.seen >= 2).map(|s| s.f.clone()).collect()
     }
 
     fn state(&self) -> State {
@@ -542,5 +532,55 @@ impl Steward {
         if news {
             self.sent = Some((s, Instant::now()));
         }
+    }
+}
+
+/// Believe a finding when it is seen twice; let it go when it was gone three times.
+fn settle(old: Vec<Steady>, found: Vec<Finding>, exists: impl Fn(&str) -> bool) -> Vec<Steady> {
+    // these are facts rather than measurements that come and go
+    let fact = |f: &Finding| matches!(f.key.split(':').next(), Some("held" | "silent" | "memory" | "space"));
+    let mut new: Vec<Steady> = Vec::new();
+    for f in found {
+        let seen = old.iter().find(|o| o.f.key == f.key).map_or(0, |o| o.seen);
+        let seen = if fact(&f) { 2 } else { seen.saturating_add(1) };
+        new.push(Steady { f, seen, missed: 0 });
+    }
+    for o in old {
+        let gone = o.f.key.split_once(':').is_some_and(|(_, app)| app.contains('-') && !exists(app));
+        let held = o.f.key.starts_with("held") || o.f.key.starts_with("silent");
+        if o.seen >= 2 && o.missed < 2 && !gone && !held && !new.iter().any(|n| n.f.key == o.f.key) {
+            new.push(Steady { missed: o.missed + 1, ..o });
+        }
+    }
+    new.sort_by_key(|s| std::cmp::Reverse(s.f.level));
+    new
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn findings_neither_flicker_nor_linger() {
+        let f = |key: &str| Finding { key: key.into(), ..Default::default() };
+        let shown = |s: &[Steady]| s.iter().filter(|s| s.seen >= 2).count();
+        let look = |s, keys: &[&str], there: bool| settle(s, keys.iter().map(|k| f(k)).collect(), |_| there);
+        let s = look(vec![], &["cpu:files-1"], true);
+        assert_eq!(shown(&s), 0, "one busy second is not news");
+        let s = look(s, &["cpu:files-1"], true);
+        assert_eq!(shown(&s), 1);
+        let s = look(look(s, &[], true), &[], true);
+        assert_eq!(shown(&s), 1, "a short pause does not end it");
+        let s = look(look(s, &["cpu:files-1"], true), &[], true);
+        assert_eq!(shown(&s), 1, "being seen again starts the count again");
+        assert_eq!(shown(&look(s, &[], false)), 0, "an app that is gone is not to blame");
+        let s = look(vec![], &["held:x-1"], true);
+        assert_eq!(shown(&s), 1);
+        assert!(look(s, &[], true).is_empty());
+        let mut s = look(look(vec![], &["cpu:files-1"], true), &["cpu:files-1"], true);
+        for _ in 0..3 {
+            s = look(s, &[], true);
+        }
+        assert!(s.is_empty());
     }
 }

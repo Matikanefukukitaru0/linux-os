@@ -29,6 +29,9 @@ pub struct Volume {
     synced: Instant,
     syncing: bool,
     pending: u64,
+    /// Entries on the kernel's list of unwritten things that a finished sync
+    /// left behind: written, but not crossed off until the kernel next tidies up.
+    leftover: u64,
     /// Files changed since they were last known to be safe.
     files: Vec<(String, Instant)>,
     state: DriveState,
@@ -162,6 +165,7 @@ impl Drives {
     /// See which devices came and went. Returns the sticks that were pulled
     /// out while being written to, with the files that did not make it.
     pub fn scan(&mut self) -> Vec<(String, Vec<String>)> {
+        self.file_events(); // the last writes may not have been heard of yet
         let mut now = Vec::new();
         let medium = medium();
         for disk in names("/sys/block").into_iter().filter(|n| is_real_disk(n)) {
@@ -189,7 +193,7 @@ impl Drives {
                 unmount(&v.path, true);
                 let _ = std::fs::remove_dir(&v.path);
             }
-            if matches!(v.state, DriveState::Writing { .. }) {
+            if v.changed.is_some() || v.syncing || matches!(v.state, DriveState::Writing { .. }) {
                 lost.push((v.name, v.files.into_iter().map(|f| f.0).collect()));
             }
         }
@@ -262,6 +266,10 @@ impl Drives {
                     if let Some(v) = v {
                         let now = Instant::now();
                         v.changed = Some(now);
+                        if v.state == DriveState::Safe {
+                            // from this moment on it is not, so say so without delay
+                            self.looked = now - Duration::from_secs(1);
+                        }
                         let name = to.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or("").to_string();
                         match v.files.iter_mut().find(|f| f.0 == name) {
                             Some(f) => f.1 = now,
@@ -295,18 +303,24 @@ impl Drives {
             let stats = read(&format!("/sys/kernel/debug/bdi/{bdi}/stats"));
             v.pending = kb(&stats, "BdiWriteback:") + kb(&stats, "BdiReclaimable:");
             let now = Instant::now();
-            // A deletion or a new folder shows up only here.
-            if v.pending > 0 && v.changed.is_none() && !v.syncing {
+            // The numbers above are rounded per processor and may never reach
+            // zero, so they are for show. Whether anything waits is counted
+            // exactly, and also catches a deletion or a new folder.
+            let listed = unwritten(&stats);
+            v.leftover = v.leftover.min(listed);
+            let waiting = listed > v.leftover;
+            if waiting && v.changed.is_none() && !v.syncing {
                 v.changed = Some(now);
             }
             if let Some(c) = v.changed {
                 if !v.syncing && c.elapsed() > Duration::from_millis(250) {
                     v.syncing = true;
-                    let (path, dev, bell) = (v.path.clone(), v.dev.clone(), self.bell.clone());
+                    let (path, dev, bell, bdi) = (v.path.clone(), v.dev.clone(), self.bell.clone(), bdi.clone());
                     std::thread::spawn(move || {
                         let began = Instant::now();
                         let ok = sync_at(&path);
-                        bell.ring(Done::Synced { dev, began, ok });
+                        let leftover = unwritten(&read(&format!("/sys/kernel/debug/bdi/{bdi}/stats")));
+                        bell.ring(Done::Synced { dev, began, ok, leftover });
                     });
                 }
                 // About a second's worth, as the kernel measures the stick.
@@ -317,7 +331,7 @@ impl Drives {
                     set(&format!("/sys/class/bdi/{bdi}/max_bytes"), &limit.to_string());
                 }
             }
-            let state = if v.changed.is_some() || v.pending > 0 || v.syncing {
+            let state = if v.changed.is_some() || waiting || v.syncing {
                 DriveState::Writing { left: v.pending, file: v.files.iter().max_by_key(|f| f.1).map(|f| f.0.clone()) }
             } else {
                 DriveState::Safe
@@ -333,11 +347,12 @@ impl Drives {
         news
     }
 
-    pub fn synced(&mut self, dev: &str, began: Instant, ok: bool) {
+    pub fn synced(&mut self, dev: &str, began: Instant, ok: bool, leftover: u64) {
         let Some(v) = self.volumes.iter_mut().find(|v| v.dev == dev) else { return };
         v.syncing = false;
         if ok {
             v.synced = began;
+            v.leftover = leftover;
             v.files.retain(|f| f.1 >= began);
             if v.changed.is_some_and(|c| c < began) {
                 v.changed = None;
@@ -385,6 +400,11 @@ fn kb(stats: &str, key: &str) -> u64 {
     stats.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0) * 1024
 }
 
+/// How many files and folders have something that is not on the stick yet.
+fn unwritten(stats: &str) -> u64 {
+    ["b_dirty:", "b_io:", "b_more_io:"].iter().map(|k| kb(stats, k) / 1024).sum()
+}
+
 /// Runs on a thread of its own.
 fn open(dev: &str, disk: &str) -> Option<Volume> {
     let stick = is_stick(disk);
@@ -401,6 +421,7 @@ fn open(dev: &str, disk: &str) -> Option<Volume> {
         synced: Instant::now(),
         syncing: false,
         pending: 0,
+        leftover: 0,
         files: Vec::new(),
         state: DriveState::Safe,
         limit: 4 << 20,
@@ -521,5 +542,6 @@ mod tests {
         assert_eq!(kb(s, "BdiWriteback:"), 12 << 10);
         assert_eq!(kb(s, "BdiWriteBandwidth:"), 100 << 20);
         assert_eq!(kb("", "BdiWriteback:"), 0);
+        assert_eq!(unwritten("b_dirty:                     2\nb_io:                        1\nb_more_io:                   0\nb_dirty_time:                9\n"), 3);
     }
 }

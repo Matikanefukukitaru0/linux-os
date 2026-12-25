@@ -1,0 +1,85 @@
+//! `why` in a terminal: the same answer as the panel behind the taskbar.
+//! And `open`, which opens an app, a file or a folder as a double click would.
+
+use candor_core::proto::{Act, FromSteward, Link, State, ToSteward};
+use candor_core::settings::Settings;
+use candor_core::{apps, clock};
+use std::time::{Duration, Instant};
+
+const HELP: &str = "Tells you how this PC is doing, and why.
+
+  why           what is going on now
+  why diary     what happened before
+  why --json    everything that was measured, for scripts";
+
+pub fn run(args: &[String]) {
+    let diary = match args.first().map(String::as_str) {
+        None | Some("--json") => false,
+        Some("diary") => true,
+        _ => return println!("{HELP}"),
+    };
+    let Ok(mut link) = Link::connect() else {
+        eprintln!("The steward does not answer, so there is nothing to say.");
+        std::process::exit(1);
+    };
+    link.send(&if diary { ToSteward::Diary } else { ToSteward::Watch });
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end && !link.closed {
+        for m in link.receive() {
+            match m {
+                FromSteward::State(s) if !args.is_empty() => return println!("{}", serde_json::to_string(&s).unwrap_or_default()),
+                FromSteward::State(s) => return tell(&s),
+                FromSteward::Diary(d) if diary => {
+                    let s = Settings::load();
+                    for e in d {
+                        let t = clock::local(&s.zone, e.time);
+                        println!("{}, {}\n  {}\n  {}\n", t.date(), t.time(s.clock_24h), e.title, e.text);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    eprintln!("The steward did not answer in time.");
+    std::process::exit(1);
+}
+
+fn tell(s: &State) {
+    if s.findings.is_empty() {
+        return println!("{}. Nothing is holding this PC up.", s.mood);
+    }
+    for f in &s.findings {
+        println!("{}\n  {}", f.title, f.text);
+        for fact in &f.facts {
+            println!("  - {fact}");
+        }
+        println!();
+    }
+}
+
+pub fn open(args: &[String]) {
+    let Some(what) = args.first() else { return println!("open APP, FILE or FOLDER") };
+    let (app, args) = match apps::find(what) {
+        Some(_) => (what.clone(), args[1..].to_vec()),
+        None => {
+            let path = match std::fs::canonicalize(what) {
+                Ok(p) => p,
+                Err(_) => {
+                    eprintln!("There is no app, file or folder called {what:?}.");
+                    std::process::exit(1);
+                }
+            };
+            let app = if path.is_dir() { "files" } else { apps::for_file(what) };
+            (app.to_string(), vec![path.to_string_lossy().into_owned()])
+        }
+    };
+    match Link::connect() {
+        Ok(mut l) => l.send(&ToSteward::Do(Act::Open { app, args })),
+        Err(e) => {
+            eprintln!("The steward does not answer: {e}");
+            std::process::exit(1);
+        }
+    }
+}

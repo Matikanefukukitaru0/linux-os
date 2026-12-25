@@ -19,7 +19,7 @@ impl Troublemaker {
         // for tests: start with one of the tricks
         match args.first().map(String::as_str) {
             Some("cpu") => t.work(),
-            Some("memory") => t.eat(),
+            Some("memory") => t.eat(args.get(1).and_then(|n| n.parse::<u64>().ok()).map_or(u64::MAX, |mb| mb << 20)),
             _ => {}
         }
         t
@@ -39,7 +39,7 @@ impl Troublemaker {
         self.busy = Some(stop);
     }
 
-    fn eat(&mut self) {
+    fn eat(&mut self, most: u64) {
         self.eating = true;
         let eaten = self.eaten.clone();
         std::thread::spawn(move || {
@@ -60,6 +60,9 @@ impl Troublemaker {
                 }
                 all.push(v);
                 eaten.store((all.len() as u64) << 23, Relaxed);
+                while (all.len() as u64) << 23 >= most {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
                 std::thread::sleep(Duration::from_millis(8));
             }
         });
@@ -118,7 +121,7 @@ impl App for Troublemaker {
                         Some(s) => s.store(true, Relaxed),
                         None => self.work(),
                     },
-                    1 => self.eat(),
+                    1 => self.eat(u64::MAX),
                     2 => loop {
                         std::hint::black_box(0);
                     },

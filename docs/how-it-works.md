@@ -1,0 +1,154 @@
+# How Candor works
+
+## The problems, and who reported them
+
+Each of the four ideas started from complaints that are easy to find and old:
+
+| Problem | Where people describe it |
+|---|---|
+| A copy to a USB stick looks finished long before it is | [KDE bug 281270](https://bugs.kde.org/show_bug.cgi?id=281270), [Ubuntu bug 30640](https://launchpad.net/bugs/30640), ["Do not unplug yet! Files are still being transferred..."](https://discuss.kde.org/t/do-not-unplug-yet-files-are-still-being-transferred/5782) |
+| Writing to a slow stick stalls the whole PC | [LWN: The pernicious USB-stick stall problem](https://lwn.net/Articles/938015/) |
+| Apps are closed without a word when memory is short | [Fedora: "Systemd-oomd very aggressive in killing apps"](https://bugzilla.redhat.com/show_bug.cgi?id=1941170), [Ubuntu: "Systemd-oomd frequently kills applications on 8GB RAM machine"](https://launchpad.net/bugs/1969248) |
+| Or the PC locks up instead | [Fedora: "systemd-oomd doesn't kick in on high memory pressure, leading to system lockup"](https://bugzilla.redhat.com/show_bug.cgi?id=2248071) |
+
+Parts of the answers exist. [psi-notify](https://www.mankier.com/1/psi-notify) warns
+about pressure, [Mission Center](https://itsfoss.com/mission-center/) shows it nicely,
+and Android has long frozen apps in the background. I did not find a
+desktop distribution that puts them together and explains the result to someone who
+does not know what a page cache is. That does not prove there is none.
+
+## The parts
+
+```
+GRUB ─▶ Linux + start.img ─▶ system.img (read-only) ─▶ init ─┬─▶ steward   (root)
+                                                             └─▶ desktop   (you)
+                                                                   ▲ │ Wayland
+                                         steward starts apps ─▶ Files, Notepad, …
+```
+
+Everything written for Candor is one program, `/bin/candor`, that goes by many names.
+One file means one copy in memory. An empty Notepad adds about 3 MB.
+
+| Part | What it does | Where |
+|---|---|---|
+| init | finds the system, mounts it, sets up memory, starts and restarts the other two, says goodbye properly | `userland/crates/init` |
+| steward | starts apps, measures, explains, decides who naps, looks after sticks, installs | `userland/crates/steward` |
+| desktop | Wayland compositor, taskbar, Start menu, windows; draws with the processor only | `userland/crates/shell` |
+| toolkit | drawing, text, buttons, for the desktop and the apps | `userland/crates/ui` |
+| apps | Files, Notepad, Pictures, Paint, Calculator, Terminal, Task Manager, Settings, Minesweeper, Install, Troublemaker | `userland/crates/apps` |
+| core | what they share: the reasoning behind "Why?", the protocol, keyboards, copying files | `userland/crates/core` |
+
+From others, built from source by `build.sh`: Linux 6.18 LTS, BusyBox, musl,
+e2fsprogs and GRUB.
+
+The system is a single compressed, read-only file. It cannot be half updated or slowly
+fall apart, and a power cut cannot damage it. Your files live on a partition of their own.
+
+## "Why?"
+
+Once a second the steward reads what the kernel measures anyway, per app: processor
+time, memory, disk traffic, and *pressure*, the share of time in which something had to
+wait. `core/src/why.rs` turns that into findings. It is a plain function from numbers
+to sentences, without any access to the system, so every rule has a test.
+
+The rules for the rules:
+
+- Nothing is claimed without a measurement, and the measurement is shown.
+- Being busy is not a problem in itself. Something must be kept waiting before Candor
+  says that the PC is being slowed down.
+- If no single app is to blame, it says so.
+- One busy second is not news: a finding has to be there twice, and to be gone three
+  times, before the taskbar changes.
+
+Whether a silent app loops or waits is judged by its processor use and by what the kernel
+says its main process is doing.
+
+## Sticks
+
+1. `strict_limit` and `max_bytes` on the stick's writeback settings allow about a
+   second's worth of waiting data, following the speed the kernel measures. Whoever
+   writes is held to the stick's real speed, so any program's progress is honest, and
+   a slow stick no longer fills memory.
+2. `fanotify` tells the steward about each change at once, and which file it was.
+3. When writing pauses for a quarter of a second, everything is flushed.
+4. "Safe" is shown when a full sync that began *after* the last change has succeeded
+   and the kernel lists nothing as unwritten since. Changes to files are heard of at once.
+   A new folder, a new name or a deletion made in a terminal may take half a second to show.
+5. The patch in `patches/` makes FAT set its "dirty" mark on the first change rather than
+   on mounting, and clear it after a sync, as exFAT does already.
+
+Files copies to a temporary name and gives the file its real name at the end, so an
+interrupted copy never looks like a complete one.
+
+## Memory
+
+- Memory is compressed (zram with zstd) before anything else happens.
+- Every app has a control group. Below 15 % free memory, the app that has not been
+  looked at for longest is frozen and its memory is pushed into the compressed area.
+  Focusing it thaws it.
+- Below 7 %, whoever is growing fastest is stopped. If napping apps are still being
+  packed away, it only has to wait a moment for that. Otherwise it is put on hold and
+  the user is asked.
+- The desktop and the steward have reserved memory, so they always respond.
+
+## Focus
+
+The app in front has a processor weight of 800, and so does one that is just starting.
+Other visible ones have 200, and the rest 30.
+The same goes for the disk (BFQ). Weights only matter when there is competition, so
+nothing is wasted.
+
+## What was measured
+
+In QEMU without hardware help (a slow, emulated PC), by `tests/run.py`:
+
+| What | Result |
+|---|---|
+| Image | 20 MB |
+| Memory in use at the desktop, on a PC with 256 MB | 26 to 32 MB |
+| From switching on to the desktop, installed on a disk | 9 to 10 s (BIOS), 13 to 15 s (UEFI) |
+| Processor use when idle | about 1 % of one emulated core |
+| Slowest answer while an app eats all memory (768 MB PC) | 0.01 to 0.13 s |
+| Three apps of 330 MB each and Notepad on a 1 GB PC | all stay alive, none held |
+| Share of the processor for the app in front of two equal rivals | 67 %, or 33 % with the setting off |
+| Installing to an empty disk | under 10 s |
+| Shutting down | 0.2 to 0.3 s |
+
+These numbers come from an emulator. Real PCs will differ.
+
+One thing is unexplained. In well over a hundred virtual starts, one ended in a kernel
+panic two seconds in, while the kernel was changing its own code (`sched_clock_cpu`). The
+same picture is [known from QEMU's emulation](https://launchpad.net/bugs/2051965), and the
+kernel used here has the fix for a [similar kernel bug](https://lkml.indiana.edu/hypermail/linux/kernel/2506.2/02328.html),
+so the emulator is the likely cause. That is not proven. `tests/run.py` prints the start
+of the trace if it happens again.
+
+## Testing
+
+```bash
+cd userland && cargo test --workspace
+```
+
+```bash
+CANDOR_CMDLINE="console=ttyS0 candor.serial" ./build.sh userland image iso
+```
+
+```bash
+tests/run.py
+```
+
+The first runs the unit tests. The second builds an image with a root shell on
+the serial port, which `tests/run.py` needs: it starts virtual PCs and uses them with a mouse
+and a keyboard, pulls sticks out in the middle of a copy, cuts the power, and checks the
+filesystems afterwards. Run `./build.sh image iso` again before giving the image to
+anyone, so that the root shell is gone.
+
+## Security, plainly
+
+- Apps run as one ordinary user without a way to become root. The steward does the few things
+  that need it, over a socket only that user can open.
+- Any app you run can do what you can do: read your files and ask the steward to open or close
+  apps. Only the Install app can ask for a disk to be erased.
+- Sticks are mounted so that programs on them cannot gain rights. Other systems'
+  partitions are opened read-only.
+- There is no password, no encryption, no firewall. Nothing listens on the network.

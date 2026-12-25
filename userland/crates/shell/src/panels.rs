@@ -365,7 +365,9 @@ impl Desktop {
             r.cut_right(6);
             let (words, color) = match &d.state {
                 DriveState::Safe => ("safe to unplug".to_string(), bar::GOOD),
-                DriveState::Writing { left, .. } => (format!("wait, {} left", words::size(*left)), bar::BUSY),
+                // The number we have is only what has been handed over so far.
+                // In the middle of a long copy it would sound like the end.
+                DriveState::Writing { .. } => ("wait, still writing".into(), bar::BUSY),
                 DriveState::ReadOnly => ("read only".into(), bar::DIM),
                 DriveState::Unreadable => ("cannot be read".into(), bar::TROUBLE),
             };
@@ -487,6 +489,9 @@ impl Desktop {
             ("Restart", "rotate-ccw", ToSteward::Restart),
             ("Sleep", "moon", ToSteward::Sleep),
         ] {
+            if label == "Sleep" && !crate::desk::can_sleep() {
+                continue;
+            }
             let b = row(&mut side);
             let main = d.power && label == "Shut down";
             let id = id_of(label);

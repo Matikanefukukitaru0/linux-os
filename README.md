@@ -1,0 +1,125 @@
+# Candor
+
+**The computer that tells you the truth.**
+
+Candor is a Linux distribution made from scratch: its own desktop, its own system
+service, its own apps and installer, on top of the plain Linux kernel. It uses no
+other distribution's packages. It looks and works like Windows where that helps,
+fits on a 20 MB image, and uses about 30 MB of memory at the desktop.
+
+![The Candor desktop](docs/desktop.png)
+
+## What it is for
+
+Most distributions differ in packages, looks and defaults. Candor is about four
+everyday annoyances that people have reported for many years, and for which I
+could not find a distribution that solves them out of the box.
+
+### 1. "Why is my PC slow?"
+
+Task managers show numbers and leave the conclusion to you. Candor draws it. The
+taskbar always says in words how the PC is doing. Click it, or press Windows+W, and
+it names the cause, shows the measurements behind it, and offers buttons that help.
+
+![An app that is stuck, explained](docs/stuck.png)
+
+- An app that hangs is not just "not responding": Candor tells whether it is going
+  round in circles, waiting for something, or held up by the disk.
+- An app that disappears leaves a sentence about what happened.
+- The diary (Task Manager > Diary) keeps it all, in plain words, across restarts.
+  That includes the power going, and what the disk check really found.
+- In a terminal, `why` gives the same answer, and `why --json` every number.
+
+### 2. "Is it safe to pull out this stick?"
+
+On Linux a copy often looks finished while much of it is still in memory; on many
+desktops the bar races to 100 % and then nothing seems to happen.
+
+![A copy that shows its real progress](docs/copy.png)
+
+- A stick may only have about one second's worth of data waiting, so progress is
+  the real progress.
+- "Done" means that the stick has confirmed it has everything.
+- The taskbar says "safe to unplug" or "wait, still writing". There is no eject.
+- Pull it out too early and you are told which file is incomplete.
+- A small kernel patch keeps idle FAT sticks marked as clean, so other computers do
+  not offer to "scan and fix" them.
+
+### 3. "It froze, and then it closed my program"
+
+When memory runs out, Linux first grinds to a halt and then kills something.
+
+- Candor puts apps you are not using to sleep and packs their memory away. A click
+  wakes them where they were.
+- An app that eats everything is put on hold *before* the PC freezes, and you
+  decide: end it, or let it carry on. Nothing in it is lost while you think.
+
+![An app on hold](docs/hold.png)
+
+### 4. "My window stutters because of something in the background"
+
+The app in the window you are using gets first call on the processor and the disk. This follows
+your clicks, with nothing to set up. (Settings > Speed turns it off.)
+
+Try all of this safely with **Troublemaker**, an app in the Start menu that
+misbehaves on purpose.
+
+## Try it
+
+You need an x86-64 PC with 256 MB of memory or more, or a virtual machine.
+
+```bash
+qemu-system-x86_64 -m 1024 -smp 2 -cdrom out/candor.iso
+```
+
+For a real PC, write the ISO to a stick with any image writer, or on Linux with `dd`,
+and start from it. Secure Boot has to be off. Nothing on the PC is touched until you
+choose *Install Candor*, which takes over a whole disk, and says clearly what is on
+that disk first.
+
+Good to know: Windows key opens Start and you can type at once, Windows+arrow
+snaps, Windows+E opens Files, Windows+W asks why, Alt+Tab switches, Print takes
+a screenshot.
+
+## Build it
+
+On Debian or Ubuntu, with [Rust](https://rustup.rs) installed:
+
+```bash
+sudo apt install build-essential flex bison bc libelf-dev libssl-dev cpio xorriso erofs-utils mtools zstd gawk python3 musl-tools
+```
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+```
+
+```bash
+./build.sh
+```
+
+This downloads the sources listed in `sources.txt`, checks them against their
+checksums, and ends with `out/candor.iso`. Single steps work too, for example
+`./build.sh userland image iso`.
+
+## What it cannot do
+
+This is a first version, and it would be odd for it to hide its limits.
+
+- **No web browser.** Nor any other outside app: programs for other distributions
+  do not run on it yet. The desktop speaks Wayland, so they can be built for it.
+- **No Wi-Fi.** Wired networks and USB network adapters work by themselves.
+- **No sound controls**, and no app that plays sound or video.
+- **AMD and Nvidia graphics** use the plain picture the firmware sets up, at one
+  resolution and without sleep. Intel graphics have a real driver.
+- **One screen**, one user, no login password. Do not use it for secrets on a PC
+  that others can reach.
+- The disk is not encrypted, and there are no automatic updates.
+- It has been tested in virtual machines (BIOS and UEFI), **not yet on real PCs**.
+
+[docs/how-it-works.md](docs/how-it-works.md) explains the insides, the measurements
+and the sources for the problems above.
+
+## Licence
+
+GPL-3.0-or-later, except the kernel patch (GPL-2.0, as the kernel). Fonts and
+icons have their own free licences, in `userland/assets`.

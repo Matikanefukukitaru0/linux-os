@@ -18,12 +18,14 @@ pub enum Input {
     Scroll(f32),
     /// 0 up, 1 down, 2 repeating
     Key(u16, i32),
+    LidClosed,
 }
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
+const EV_SW: u16 = 5;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_TOUCH: u16 = 0x14a;
@@ -133,12 +135,15 @@ impl Inputs {
         while unsafe { libc::read(self.watch, b.as_mut_ptr().cast(), b.len()) } > 0 {
             news = true;
         }
-        if news {
-            self.scan();
-        }
         let mut out = Vec::new();
         let s = &self.settings;
+        let before = self.devices.len();
         self.devices.retain(|_, d| d.read(s, &mut out));
+        // Unplugged and back at once, a device may have the same name again,
+        // so look after letting go of the old one.
+        if news || self.devices.len() < before {
+            self.scan();
+        }
         out
     }
 }
@@ -202,6 +207,7 @@ impl Device {
                         (EV_KEY, BTN_TOUCH) => out.push(Input::Button(BTN_LEFT, r.value != 0)),
                         (EV_KEY, 0x110..=0x117) => out.push(Input::Button(r.code, r.value != 0)),
                         (EV_KEY, c) => out.push(Input::Key(c, r.value)),
+                        (EV_SW, 0) if r.value == 1 => out.push(Input::LidClosed),
                         (EV_SYN, 0) => {
                             if *rel != (0, 0) {
                                 let (dx, dy) = accelerate(rel.0 as f32, rel.1 as f32, s.pointer_speed);

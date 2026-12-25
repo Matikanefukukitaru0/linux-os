@@ -33,6 +33,8 @@ pub struct App {
     slowed: bool,
     front: bool,
     visible: bool,
+    /// Has not opened a window yet, since then.
+    starting: Option<Instant>,
     last_front: Instant,
     silent: Option<(f32, Instant)>,
     memory: u64,
@@ -123,7 +125,7 @@ impl App {
 impl Apps {
     /// Apps that are already running stay ours when the steward is restarted.
     pub fn adopt(bell: Bell) -> Apps {
-        let mut a = Apps { list: Vec::new(), next: 1, bell, last_nap: Instant::now(), settings: Settings::load() };
+        let mut a = Apps { list: Vec::new(), next: 1, bell, last_nap: Instant::now(), settings: crate::users_settings() };
         for id in names(GROUP) {
             let Some((app, n)) = id.rsplit_once('-') else { continue };
             let Ok(n) = n.parse::<u32>() else { continue };
@@ -182,10 +184,10 @@ impl Apps {
         match c.spawn() {
             Ok(p) => {
                 let mut a = App::new(id, app.into(), p.id() as i32, RunState::Running);
-                // it is about to appear in front; let it start quickly
-                a.visible = true;
-                a.set("cpu.weight", "500");
+                a.starting = Some(Instant::now());
                 self.list.push(a);
+                let s = self.settings.clone();
+                self.weights(&s);
                 Ok(())
             }
             Err(e) => {
@@ -212,6 +214,9 @@ impl Apps {
             }
             a.front = is;
             a.visible = visible.contains(&a.id);
+            if a.front || a.visible {
+                a.starting = None;
+            }
             if is && a.run == RunState::Napping {
                 wake = Some(a.id.clone());
             }
@@ -226,14 +231,22 @@ impl Apps {
     pub fn weights(&mut self, s: &Settings) {
         self.settings = s.clone();
         for a in &self.list {
-            let (cpu, io) = match (s.focus_boost, a.front, a.visible) {
-                (false, ..) => (100, 100),
-                (_, true, _) => (800, 500),
-                (_, _, true) => (200, 100),
-                _ => (30, 20),
-            };
+            // whoever is starting was just asked for, and is about to be in front
+            let (cpu, io) = share(s.focus_boost, a.front || a.starting.is_some(), a.visible);
             a.set("cpu.weight", &if a.slowed { 5 } else { cpu }.to_string());
             a.set("io.bfq.weight", &if a.slowed { 5 } else { io }.to_string());
+        }
+    }
+
+    /// Whoever takes this long to open a window may not have one to open.
+    pub fn end_starts(&mut self) {
+        let mut news = false;
+        for a in &mut self.list {
+            news |= a.starting.take_if(|t| t.elapsed() > Duration::from_secs(20)).is_some();
+        }
+        if news {
+            let s = self.settings.clone();
+            self.weights(&s);
         }
     }
 
@@ -326,7 +339,7 @@ impl Apps {
         let a = self
             .list
             .iter()
-            .filter(|a| a.run == RunState::Running && !a.front && a.over.is_none() && a.app != "install")
+            .filter(|a| a.run == RunState::Running && !a.front && a.over.is_none() && a.starting.is_none() && a.app != "install")
             .filter(|a| (!a.visible || urgent) && a.last_front.elapsed() > Duration::from_secs(5))
             // putting something tiny to sleep gains nothing
             .filter(|a| a.memory.saturating_sub(a.packed) > 8 << 20)
@@ -462,6 +475,7 @@ impl Apps {
                 app: a.app.clone(),
                 name: a.name.clone(),
                 run: a.run,
+                front: a.front,
                 slowed: a.slowed,
                 cpu: a.cpu(),
                 memory: a.memory.saturating_sub(a.packed),
@@ -505,6 +519,7 @@ impl App {
             slowed: false,
             front: false,
             visible: false,
+            starting: None,
             last_front: Instant::now(),
             silent: None,
             memory: 0,
@@ -517,6 +532,17 @@ impl App {
             dismissed: false,
             over: None,
         }
+    }
+}
+
+/// Weights for the processor and the disk. They only matter when there is not
+/// enough for everyone.
+fn share(boost: bool, front: bool, visible: bool) -> (u32, u32) {
+    match (boost, front, visible) {
+        (false, ..) => (100, 100),
+        (_, true, _) => (800, 500),
+        (_, _, true) => (200, 100),
+        _ => (30, 20),
     }
 }
 
@@ -568,6 +594,13 @@ mod tests {
         assert_eq!(stalled("some avg10=1.00 avg60=0.00 avg300=0.00 total=4242\nfull avg10=0 total=1\n"), 4242);
         assert_eq!(stalled(""), 0);
         assert_eq!(moved("8:0 rbytes=10 wbytes=20 rios=1\n8:16 rbytes=1 wbytes=2\n"), (11, 22));
+    }
+
+    #[test]
+    fn the_window_in_use_goes_first() {
+        let (front, seen, hidden) = (share(true, true, true), share(true, false, true), share(true, false, false));
+        assert!(front.0 > seen.0 && seen.0 > hidden.0 && front.1 > seen.1 && seen.1 > hidden.1);
+        assert_eq!(share(false, true, true), share(false, false, false));
     }
 
     #[test]

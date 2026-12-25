@@ -82,6 +82,8 @@ pub struct AppState {
     pub app: String,
     pub name: String,
     pub run: RunState,
+    /// Its window is the one in use.
+    pub front: bool,
     pub slowed: bool,
     /// Processor use, in cores.
     pub cpu: f32,

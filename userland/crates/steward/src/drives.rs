@@ -12,6 +12,7 @@ use crate::sys::{self, mount, names, number, read, set, space, sync_at, unmount}
 use crate::{Bell, Done, USER};
 use candor_core::proto::{Drive, DriveState};
 use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub struct Volume {
@@ -34,6 +35,8 @@ pub struct Volume {
     leftover: u64,
     /// Files changed since they were last known to be safe.
     files: Vec<(String, Instant)>,
+    /// Files that some program has open, with their size when last looked at.
+    open: Vec<(PathBuf, u64)>,
     state: DriveState,
     limit: u64,
 }
@@ -227,7 +230,7 @@ impl Drives {
                 libc::fanotify_mark(
                     self.notify,
                     libc::FAN_MARK_ADD | libc::FAN_MARK_MOUNT,
-                    libc::FAN_MODIFY | libc::FAN_CLOSE_WRITE,
+                    libc::FAN_OPEN | libc::FAN_MODIFY | libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE,
                     libc::AT_FDCWD,
                     c.as_ptr(),
                 )
@@ -247,8 +250,26 @@ impl Drives {
         }
     }
 
-    /// Someone wrote to a file on a stick.
+    /// Someone used a file on a stick.
     pub fn file_events(&mut self) {
+        self.read_events();
+        // A large write is only reported once it is over, which can take many
+        // seconds. The file grows all the while, though.
+        for v in &mut self.volumes {
+            let mut grown = Vec::new();
+            for (path, size) in &mut v.open {
+                let now = std::fs::metadata(&*path).map_or(*size, |m| m.len());
+                if std::mem::replace(size, now) != now {
+                    grown.push(file_name(path));
+                }
+            }
+            for name in grown {
+                v.wrote(name);
+            }
+        }
+    }
+
+    fn read_events(&mut self) {
         let mut b = [0u64; 1024];
         loop {
             let n = unsafe { libc::read(self.notify, b.as_mut_ptr().cast(), size_of_val(&b)) };
@@ -260,20 +281,21 @@ impl Drives {
                 let e = unsafe { &*b.as_ptr().cast::<u8>().add(at).cast::<libc::fanotify_event_metadata>() };
                 if e.fd >= 0 {
                     let to = std::fs::read_link(format!("/proc/self/fd/{}", e.fd)).unwrap_or_default();
+                    let size = std::fs::metadata(format!("/proc/self/fd/{}", e.fd)).map_or(0, |m| m.len());
                     unsafe { libc::close(e.fd) };
-                    let to = to.to_string_lossy();
-                    let v = self.volumes.iter_mut().filter(|v| v.writable).find(|v| to.strip_prefix(&v.path).is_some_and(|r| r.starts_with('/')));
-                    if let Some(v) = v {
-                        let now = Instant::now();
-                        v.changed = Some(now);
-                        if v.state == DriveState::Safe {
-                            // from this moment on it is not, so say so without delay
-                            self.looked = now - Duration::from_secs(1);
+                    if let Some(v) = self.volumes.iter_mut().find(|v| v.writable && !v.path.is_empty() && to.starts_with(&v.path)) {
+                        if e.mask & libc::FAN_OPEN != 0 && !v.open.iter().any(|o| o.0 == to) {
+                            v.open.push((to.clone(), size));
                         }
-                        let name = to.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or("").to_string();
-                        match v.files.iter_mut().find(|f| f.0 == name) {
-                            Some(f) => f.1 = now,
-                            None => v.files.push((name, now)),
+                        if e.mask & (libc::FAN_MODIFY | libc::FAN_CLOSE_WRITE) != 0 {
+                            if v.state == DriveState::Safe {
+                                // from this moment on it is not, so say so without delay
+                                self.looked = Instant::now() - Duration::from_secs(1);
+                            }
+                            v.wrote(file_name(&to));
+                        }
+                        if e.mask & (libc::FAN_CLOSE_WRITE | libc::FAN_CLOSE_NOWRITE) != 0 {
+                            v.open.retain(|o| o.0 != to);
                         }
                     }
                 }
@@ -287,7 +309,13 @@ impl Drives {
         if w.is_empty() {
             return None;
         }
-        let every = if w.iter().any(|v| v.state != DriveState::Safe || v.changed.is_some()) { 100 } else { 500 };
+        let every = if w.iter().any(|v| v.state != DriveState::Safe || v.changed.is_some()) {
+            100
+        } else if w.iter().any(|v| !v.open.is_empty()) {
+            200
+        } else {
+            500
+        };
         Some(Duration::from_millis(every).saturating_sub(self.looked.elapsed()))
     }
 
@@ -296,6 +324,7 @@ impl Drives {
         if self.wait().is_none_or(|w| w > Duration::ZERO) {
             return false;
         }
+        self.file_events();
         self.looked = Instant::now();
         let mut news = false;
         for v in self.volumes.iter_mut().filter(|v| v.writable) {
@@ -396,6 +425,23 @@ impl Drives {
     }
 }
 
+impl Volume {
+    fn wrote(&mut self, name: String) {
+        let now = Instant::now();
+        self.changed = Some(now);
+        match self.files.iter_mut().find(|f| f.0 == name) {
+            Some(f) => f.1 = now,
+            None => self.files.push((name, now)),
+        }
+    }
+}
+
+/// The last part of a path, also of a file that has just been deleted.
+fn file_name(path: &Path) -> String {
+    let n = path.file_name().unwrap_or_default().to_string_lossy();
+    n.strip_suffix(" (deleted)").unwrap_or(&n).to_string()
+}
+
 fn kb(stats: &str, key: &str) -> u64 {
     stats.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0) * 1024
 }
@@ -423,6 +469,7 @@ fn open(dev: &str, disk: &str) -> Option<Volume> {
         pending: 0,
         leftover: 0,
         files: Vec::new(),
+        open: Vec::new(),
         state: DriveState::Safe,
         limit: 4 << 20,
     };
@@ -523,6 +570,12 @@ mod tests {
         });
         std::fs::remove_file(path).unwrap();
         c
+    }
+
+    #[test]
+    fn deleted_files_keep_their_name() {
+        assert_eq!(file_name(Path::new("/media/HOLIDAY/a b/film.mp4 (deleted)")), "film.mp4");
+        assert_eq!(file_name(Path::new("/media/HOLIDAY/film (1).mp4")), "film (1).mp4");
     }
 
     #[test]

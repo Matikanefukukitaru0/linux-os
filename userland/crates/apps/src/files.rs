@@ -883,8 +883,12 @@ impl Files {
                 }
             } else {
                 let left = (run.p.total - run.p.done.min(run.p.total)) as f64 / run.p.per_second.max(1.0);
-                let when = if run.p.per_second > 0.0 { format!(", {} left", words::duration(left)) } else { String::new() };
-                format!("{} of {} at {}{when}", words::size(run.p.done), words::size(run.p.total), words::speed(run.p.per_second))
+                let pace = if run.p.per_second > 0.0 {
+                    format!(" at {}, {} left", words::speed(run.p.per_second), words::duration(left))
+                } else {
+                    String::new() // too early to tell
+                };
+                format!("{} of {}{pace}", words::size(run.p.done), words::size(run.p.total))
             };
             ui.dim(c, &text);
         }
@@ -942,6 +946,12 @@ impl Files {
                     News::Clash { name } => run.clash = Some(name),
                     News::End(e) => ended.push((i, e)),
                 }
+            }
+        }
+        if any {
+            // what is arriving grows, and the folder does not tell us
+            for f in self.list.iter_mut().filter(|f| f.name.ends_with(".part")) {
+                f.size = std::fs::metadata(&f.path).map_or(f.size, |m| m.len());
             }
         }
         for (i, e) in ended.into_iter().rev() {
@@ -1136,7 +1146,10 @@ impl App for Files {
             ui.line(foot);
             let mut foot = foot.inset2(12, 0);
             let text = if self.picked.is_empty() {
-                format!("{} items", self.list.len())
+                match self.list.len() {
+                    1 => "1 item".into(),
+                    n => format!("{n} items"),
+                }
             } else {
                 let size: u64 = self.list.iter().filter(|i| self.picked.contains(&i.name)).map(|i| i.size).sum();
                 format!("{} selected, {}", self.picked.len(), words::size(size))
@@ -1196,8 +1209,7 @@ fn drive_icon(d: &Drive) -> &'static str {
 fn drive_word(d: &Drive, th: &candor_ui::theme::Theme) -> (String, u32) {
     match &d.state {
         DriveState::Safe => ("Safe to unplug".into(), th.good),
-        DriveState::Writing { left: 0, .. } => ("Being written to, do not unplug".into(), th.busy),
-        DriveState::Writing { left, .. } => (format!("Do not unplug, {} left", words::size(*left)), th.busy),
+        DriveState::Writing { .. } => ("Do not unplug yet".to_string(), th.busy),
         DriveState::ReadOnly => ("Look, but not change".into(), th.dim),
         DriveState::Unreadable => ("Candor cannot read what is on it".into(), th.trouble),
     }

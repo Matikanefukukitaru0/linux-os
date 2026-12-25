@@ -98,6 +98,7 @@ userland() {
 	cd "$TOP/userland"
 	cargo build --release --target x86_64-unknown-linux-musl -p candor
 	cp target/x86_64-unknown-linux-musl/release/candor "$OUT/candor"
+	python3 "$TOP/tools/crate-licences.py" > "$OUT/crates.txt"
 }
 
 image() {
@@ -161,7 +162,8 @@ licences() {
 	cp userland/assets/fonts/OFL-atkinson.txt "$1/font-atkinson.txt"
 	cp userland/assets/fonts/OFL-noto.txt "$1/font-noto.txt"
 	cp userland/assets/icons/LICENSE "$1/icons-lucide.txt"
-	[ ! -e LICENSE ] || cp LICENSE "$1/candor.txt"
+	cp "$OUT/crates.txt" "$1/rust-libraries.txt"
+	cp LICENSE "$1/candor.txt"
 	cp sources.txt "$1/sources.txt"
 }
 

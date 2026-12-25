@@ -27,6 +27,12 @@ pub use install::worker as install_worker;
 
 pub const USER: u32 = 1000;
 pub const HOME: &str = "/home/you";
+const SETTINGS: &str = "/home/you/.config/candor/settings.json";
+
+/// The user's settings, not root's.
+pub fn users_settings() -> Settings {
+    Settings::load_from(SETTINGS.as_ref())
+}
 
 /// News from helper threads, which do whatever might take a while.
 pub enum Done {
@@ -107,7 +113,7 @@ pub fn run() -> ! {
         net: net::Net::default(),
         diary: Diary::open("/data/diary.jsonl"),
         install: None,
-        settings: Settings::load(),
+        settings: users_settings(),
         settings_time: None,
         steady: Vec::new(),
         sent: None,
@@ -116,7 +122,8 @@ pub fn run() -> ! {
     };
     s.apps.limit(s.meter.memory_total);
     s.first_words();
-    s.drives.scan();
+    // Whatever was plugged in before we listened, but after init looked.
+    s.hardware_changed();
 
     let mut next_tick = Instant::now();
     let mut watch_until = Instant::now();
@@ -436,6 +443,7 @@ impl Steward {
         let share = free as f64 / total.max(1) as f64;
         self.apps.weigh();
         self.apps.end_breathers(free, total);
+        self.apps.end_starts();
         if share > 0.20 {
             if share > 0.30 {
                 self.apps.wake_the_busy(free, total);
@@ -447,7 +455,7 @@ impl Steward {
                 self.log(
                     Level::Trouble,
                     &format!("{name} is on hold"),
-                    &format!("It was about to use up all your memory, which would have frozen the PC. Nothing in it is lost. {} was left.", words::size(free)),
+                    &format!("It was about to use up all your memory, which would have frozen the PC. Nothing in it is lost.{}", if free > 1 << 20 { format!(" Only {} was left.", words::size(free)) } else { String::new() }),
                     true,
                 );
                 self.show(true);
@@ -470,11 +478,10 @@ impl Steward {
     }
 
     fn tick(&mut self) {
-        let path = std::path::Path::new(HOME).join(".config/candor/settings.json");
-        let time = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let time = std::fs::metadata(SETTINGS).and_then(|m| m.modified()).ok();
         if time != self.settings_time {
             self.settings_time = time;
-            self.settings = Settings::load();
+            self.settings = users_settings();
             self.apps.weights(&self.settings);
         }
         self.net.tick();
@@ -538,9 +545,12 @@ impl Steward {
             serde_json::to_string(&s).unwrap_or_default()
         };
         let news = self.sent.as_ref().is_none_or(|(old, at)| at.elapsed() > Duration::from_secs(5) || plain(old) != plain(&s));
+        // Whether a stick can go must be right everywhere, not a second late.
+        let kinds = |s: &State| s.drives.iter().map(|d| (d.device.clone(), std::mem::discriminant(&d.state))).collect::<Vec<_>>();
+        let urgent = self.sent.as_ref().is_some_and(|(old, _)| kinds(old) != kinds(&s));
         let msg = FromSteward::State(Box::new(s.clone()));
         for c in &mut self.clients {
-            if (c.desktop && news) || (c.watching && !now) {
+            if (c.desktop && news) || (c.watching && (!now || urgent)) {
                 c.link.send(&msg);
             }
         }

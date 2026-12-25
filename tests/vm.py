@@ -9,13 +9,13 @@ KVM = os.access("/dev/kvm", os.W_OK)
 
 # QEMU rounds widths down to a multiple of 8, so 1366 would come out slanted.
 class VM:
-    def __init__(self, iso=None, disks=(), memory=1024, cores=2, uefi=False, name="candor", extra=(), usb_iso=False, vars_file=None):
+    def __init__(self, iso=None, disks=(), memory=1024, cores=2, uefi=False, name="candor", extra=(), usb_iso=False, vars_file=None, keyboard=True):
         self.dir = tempfile.mkdtemp(prefix="candor-vm-")
         s = lambda n: os.path.join(self.dir, n)
         cmd = ["qemu-system-x86_64", "-name", name, "-display", "none", "-m", str(memory), "-smp", str(cores),
                "-accel", "kvm" if KVM else "tcg,thread=multi", "-cpu", "host" if KVM else "max",
                "-vga", "none", "-device", "VGA,xres=1360,yres=768", "-rtc", "base=utc",
-               "-device", "qemu-xhci,id=usb", "-device", "usb-tablet,bus=usb.0", "-device", "usb-kbd,bus=usb.0",
+               "-device", "qemu-xhci,id=usb", "-device", "usb-tablet,bus=usb.0", *(["-device", "usb-kbd,bus=usb.0"] if keyboard else []),
                "-netdev", "user,id=n0", "-device", "e1000,netdev=n0",
                "-chardev", f"socket,id=ser,path={s('serial')},server=on,wait=off,logfile={s('serial.log')}", "-serial", "chardev:ser",
                "-qmp", f"unix:{s('qmp')},server=on,wait=off"]
@@ -32,7 +32,8 @@ class VM:
         for i, d in enumerate(disks):
             cmd += ["-drive", f"if=none,id=d{i},format=raw,file={d}", "-device", f"ide-hd,drive=d{i},bootindex={i + 1}"]
         self.began = time.time()
-        self.p = subprocess.Popen(cmd + list(extra), stdout=open(s("qemu.log"), "w"), stderr=subprocess.STDOUT)
+        # it must not outlive the test, however that ends
+        self.p = subprocess.Popen(["setpriv", "--pdeathsig", "KILL", *cmd, *extra], stdout=open(s("qemu.log"), "w"), stderr=subprocess.STDOUT)
         self.qmp = self._connect(s("qmp"))
         self.qbuf = b""
         self._line()
@@ -77,6 +78,10 @@ class VM:
         text = text if isinstance(text, bytes) else text.encode()
         end = time.time() + seconds
         while text not in self.got:
+            if b"end Kernel panic" in self.got:
+                log = self.got.decode(errors="replace").replace("\r", "")
+                at = re.search(r"\n.*(cut here|Oops|BUG:|int3:|general protection)", log)
+                raise RuntimeError("the kernel panicked:" + log[at.start() if at else 0:][:2500])
             left = end - time.time()
             if left <= 0:
                 raise TimeoutError(f"no {text!r} within {seconds} s; the end of the output:\n" + self.got[-3000:].decode(errors="replace"))
@@ -117,9 +122,15 @@ class VM:
         return json.loads(self.sh("why --json").split("\n")[-1])
 
     def open(self, app, *args):
+        """Open an app and wait until its window is in front."""
+        before = {a["id"] for a in self.state()["apps"]}
         self.sh(" ".join(["open", app, *args]))
-        self.until("ls /sys/fs/cgroup/apps", app)
-        time.sleep(1)
+        for _ in range(100):
+            if any(a["app"] == app and a["front"] and a["id"] not in before for a in self.state()["apps"]):
+                time.sleep(0.5)
+                return
+            time.sleep(0.1)
+        raise TimeoutError(f"{app} did not open a window")
 
     def app(self, name):
         """What the steward says about a running app, or None."""
@@ -127,6 +138,15 @@ class VM:
 
     def shot(self, file):
         self.q("screendump", filename=os.path.abspath(file), format="png")
+
+    def pixel(self, x, y):
+        """The colour at a place on the screen, such as 0xRRGGBB."""
+        f = os.path.join(self.dir, "pixel.ppm")
+        self.q("screendump", filename=f)
+        with open(f, "rb") as d:
+            head, data = d.read().split(b"\n255\n", 1)
+        width = int(head.split()[1])
+        return int.from_bytes(data[(y * width + x) * 3:][:3], "big")
 
     def move(self, x, y):
         self.q("input-send-event", events=[{"type": "abs", "data": {"axis": a, "value": int(v * 32767 / m)}} for a, v, m in (("x", x, 1359), ("y", y, 767))])
@@ -188,5 +208,11 @@ class VM:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, error, *_):
+        if error and self.p.poll() is None:
+            try:
+                self.shot(os.path.join(OUT, "failed.png"))
+                print("the screen at that moment is in out/failed.png")
+            except Exception as e:
+                print(f"no screenshot: {e}")
         self.off()

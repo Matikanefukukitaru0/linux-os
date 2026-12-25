@@ -1538,6 +1538,8 @@ impl Desktop {
             Input::Button(b, d) => self.button(b, d),
             Input::Scroll(l) => self.wheel(l),
             Input::Key(c, v) => self.key(c, v),
+            Input::LidClosed if can_sleep() => self.tell(ToSteward::Sleep),
+            Input::LidClosed => {}
         }
     }
 
@@ -1655,6 +1657,18 @@ impl Desktop {
         let open = self.panels[&id].open;
         self.open_panel(id, !open);
     }
+}
+
+/// Sleep is only offered where the picture comes back afterwards. That takes a
+/// real driver for the graphics; the firmware's own screen is lost for good.
+pub fn can_sleep() -> bool {
+    static ABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ABLE.get_or_init(|| {
+        let driver = std::fs::read_link("/sys/class/drm/card0/device/driver").unwrap_or_default();
+        std::fs::read_to_string("/sys/power/state").is_ok_and(|s| s.split_whitespace().any(|w| w == "mem"))
+            && !driver.as_os_str().is_empty()
+            && !driver.ends_with("simple-framebuffer")
+    })
 }
 
 /// Is (as good as) nothing of this window to be seen behind the others?

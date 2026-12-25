@@ -203,6 +203,27 @@ def everyday():
         assert "yzßzy" in text, text
 
 
+@test
+def sleeps():
+    """Goes to sleep from the Start menu, and carries on where it was."""
+    # with message interrupts, QEMU's USB 3 controller does not answer after sleep
+    with start(usb="nec-usb-xhci,msi=off,msix=off") as v:
+        v.open("notepad")
+        v.type("before")
+        v.keys("meta_l")
+        time.sleep(0.6)
+        v.click(75, 600)
+        assert wait(lambda: v.q("query-status")["status"] == "suspended", 10), "it does not go to sleep"
+        time.sleep(1)
+        v.q("system_wakeup")
+        time.sleep(4)
+        v.type("after")
+        time.sleep(1.5)
+        shot(v, "awake")
+        text = v.sh("cat /home/you/.local/state/candor/drafts/*; echo", 10)
+        assert "beforeafter" in text, text
+
+
 # ---- sticks ----
 
 def changes(kind):

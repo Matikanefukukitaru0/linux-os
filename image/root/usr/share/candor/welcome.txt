@@ -1,0 +1,34 @@
+Welcome to Candor
+=================
+
+This PC tells you the truth.
+
+If it feels slow, look at the bottom right of the screen. It says how the PC
+is doing, in words. Click it (or press Windows+W) and it tells you what is
+going on, how it knows, and what you can do about it.
+
+USB sticks
+  The taskbar says whether a stick is safe to pull out. When a copy says it
+  is done, it is done.
+
+When memory runs low
+  Apps you are not using take a nap to make room. Click them and they wake
+  up where you left them. Nothing is closed behind your back.
+
+What happened?
+  Task Manager > Diary keeps a list, in plain words, of anything that went
+  wrong and why.
+
+Want to see all that in action? Open Troublemaker from the Start menu. It
+misbehaves on purpose.
+
+Handy keys
+  Windows            Start menu
+  Windows + W        Why is it slow?
+  Windows + E        Files
+  Windows + D        Show the desktop
+  Windows + arrows   Put a window on one side
+  Alt + Tab          Switch windows
+  Ctrl + Alt + Del   Task Manager's shorter cousin
+
+You can delete this file. It is only here to say hello.

@@ -77,7 +77,16 @@ pub struct Mem {
     edits: HashMap<u64, Edit>,
     overlay: bool,
     overlay_next: bool,
+    /// Held while clicking.
+    pub mods: candor_core::keys::Mods,
     pub cmds: Vec<Cmd>,
+}
+
+impl Mem {
+    /// Has the button been held down since it was pressed on this?
+    pub fn is_active(&self, id: u64) -> bool {
+        self.active == id
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

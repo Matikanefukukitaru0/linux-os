@@ -8,3 +8,5 @@ license.workspace = true
 candor-core.workspace = true
 candor-shell = { path = "../shell" }
 candor-apps = { path = "../apps" }
+candor-steward = { path = "../steward" }
+candor-init = { path = "../init" }

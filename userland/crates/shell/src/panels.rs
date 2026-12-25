@@ -146,7 +146,9 @@ impl Desktop {
             }
             PanelId::Toasts => {
                 let h: i32 = self.data.toasts.iter().map(|t| toast_height(&t.0) + 10).sum();
-                rect(self.w - 398, room.h - h - 2, 390, h)
+                // beside the "Why?" panel rather than over it, if there is room
+                let beside = if self.panels[&PanelId::Why].open && self.w >= 880 { 468 } else { 0 };
+                rect(self.w - 398 - beside, room.h - h - 2, 390, h)
             }
             PanelId::Menu => {
                 let Some(((x, y), what)) = &self.data.menu else { return rect(0, 0, 0, 0) };
@@ -203,6 +205,9 @@ impl Desktop {
         }
         if id != PanelId::Bar {
             self.panel_changed(PanelId::Bar);
+        }
+        if id == PanelId::Why && self.panels[&PanelId::Toasts].open {
+            self.open_panel(PanelId::Toasts, true); // make way, or come back
         }
         self.repoint();
     }

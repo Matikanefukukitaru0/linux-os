@@ -9,7 +9,12 @@ fn main() {
         name = args.remove(0);
     }
     match name.as_str() {
+        "init" => candor_init::run(),
+        "steward" => candor_steward::run(),
+        "install-worker" => candor_steward::install_worker(args.first().map_or("", |a| a)),
         "desktop" => candor_shell::run(&args),
+        // the names it goes by, for building the system image
+        "--list" => candor_core::apps::APPS.iter().for_each(|a| println!("{}", a.id)),
         app if candor_apps::run(app, &args) => {}
         _ => {
             eprintln!("candor: there is no part called {name:?}");

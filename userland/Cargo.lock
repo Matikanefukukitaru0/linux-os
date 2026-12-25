@@ -80,7 +80,9 @@ version = "0.1.0"
 dependencies = [
  "candor-apps",
  "candor-core",
+ "candor-init",
  "candor-shell",
+ "candor-steward",
 ]
 
 [[package]]
@@ -129,6 +131,11 @@ dependencies = [
 [[package]]
 name = "candor-steward"
 version = "0.1.0"
+dependencies = [
+ "candor-core",
+ "libc",
+ "serde_json",
+]
 
 [[package]]
 name = "candor-ui"

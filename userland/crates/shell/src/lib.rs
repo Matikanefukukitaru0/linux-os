@@ -81,6 +81,7 @@ pub fn run(args: &[String]) {
     let mut inbox = Vec::new();
     let mut next_second = Instant::now();
     let mut minute = 0;
+    let mut slept = time_asleep();
     eprintln!("desktop: ready at {w}x{h}");
     if let Ok(p) = std::env::var("CANDOR_READY") {
         let _ = std::fs::write(p, "");
@@ -189,6 +190,12 @@ pub fn run(args: &[String]) {
             next_second = Instant::now() + Duration::from_secs(1);
             desk.check_answers();
             desk.age_toasts();
+            if time_asleep() != slept {
+                // the screen may have forgotten everything
+                slept = time_asleep();
+                screen.restore();
+                desk.hurt_all();
+            }
             let m = candor_core::clock::now() / 60;
             if m != minute {
                 minute = m;
@@ -230,6 +237,16 @@ pub fn run(args: &[String]) {
             }
         }
     }
+}
+
+/// Seconds this PC has spent asleep since it was switched on.
+fn time_asleep() -> i64 {
+    let read = |c| unsafe {
+        let mut t = std::mem::zeroed::<libc::timespec>();
+        libc::clock_gettime(c, &mut t);
+        t.tv_sec * 1000 + t.tv_nsec / 1_000_000
+    };
+    (read(libc::CLOCK_BOOTTIME) - read(libc::CLOCK_MONOTONIC) + 500) / 1000
 }
 
 /// Orders for the headless desktop, one per line: `move X Y`, `down`, `up`,

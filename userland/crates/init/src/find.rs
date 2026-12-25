@@ -13,8 +13,12 @@ pub fn run() -> ! {
     let _ = mount("dev", "/dev", "devtmpfs", 0, "mode=0755");
     log("looking for the system image");
     let start = Instant::now();
+    // An installed Candor and a stick can both be plugged in; the boot loader
+    // knows which one it came from.
+    let installed = read("/proc/cmdline").split(' ').any(|w| w == "candor.installed");
+    let kinds: &[&str] = if installed { &["vfat"] } else { &["iso9660", "vfat"] };
     let dev = loop {
-        if let Some(d) = devices().into_iter().find(|d| holds_image(d)) {
+        if let Some(d) = devices().into_iter().find(|d| holds_image(d, kinds)) {
             break d;
         }
         // slow USB sticks can take a while to show up
@@ -46,8 +50,10 @@ pub fn run() -> ! {
 
     // Somewhere to keep the user's things. Without an installed Candor that is
     // memory, and the desktop says so.
-    let data = devices().into_iter().find(|d| label(d).as_deref() == Some(DATA_LABEL));
+    let data = devices().into_iter().filter(|_| installed).find(|d| label(d).as_deref() == Some(DATA_LABEL));
     let kept = data.as_ref().is_some_and(|d| {
+        // after a power cut, put the filesystem in order before using it
+        let _ = std::process::Command::new("/newroot/sbin/e2fsck").args(["-p", &format!("/dev/{d}")]).output();
         let r = mount(&format!("/dev/{d}"), "/newroot/data", "ext4", libc::MS_NOATIME, "commit=5");
         if let Err(e) = &r {
             log(&format!("the user's files on {d}: {e}"));
@@ -114,7 +120,7 @@ fn label(dev: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&b[0x478..0x488]).trim_end_matches('\0').to_string())
 }
 
-fn holds_image(dev: &str) -> bool {
+fn holds_image(dev: &str, kinds: &[&str]) -> bool {
     let Some(b) = head(dev) else { return false };
     let kind = if &b[0x8001..0x8006] == b"CD001" {
         "iso9660"
@@ -123,6 +129,9 @@ fn holds_image(dev: &str) -> bool {
     } else {
         return false;
     };
+    if !kinds.contains(&kind) {
+        return false;
+    }
     if mount(&format!("/dev/{dev}"), "/medium", kind, libc::MS_RDONLY, "").is_err() {
         return false;
     }

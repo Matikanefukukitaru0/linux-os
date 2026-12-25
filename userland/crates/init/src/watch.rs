@@ -215,6 +215,8 @@ fn finish(restart: bool, services: &[Service]) -> ! {
             let _ = unmount(&at.replace("\\040", " "), false);
         }
     }
+    // so that the next start knows this was a proper goodbye
+    let _ = std::fs::remove_file("/data/running");
     let _ = unmount("/home", false);
     if unmount("/data", false).is_err() {
         let _ = mount("", "/data", "", libc::MS_REMOUNT | libc::MS_RDONLY, "");

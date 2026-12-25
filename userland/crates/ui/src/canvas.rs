@@ -213,6 +213,9 @@ impl<'a> Canvas<'a> {
     /// Paint `c` through an 8-bit mask.
     pub fn mask(&mut self, x: i32, y: i32, mw: i32, mh: i32, mask: &[u8], c: Color) {
         let v = rect(x, y, mw, mh).intersect(&self.clip);
+        if v.is_empty() {
+            return;
+        }
         for yy in v.y..v.bottom() {
             let m = ((yy - y) * mw + (v.x - x)) as usize;
             let w = self.w;
@@ -336,6 +339,41 @@ mod tests {
             let v = over(rgb(0xffffff), rgba(0xffffff, a));
             assert_eq!(v >> 24, 255);
             assert!((v & 0xff) >= 254);
+        }
+    }
+
+    /// The desktop draws whatever it is asked to, wherever that is. None of it
+    /// may ever panic, or write outside the clip.
+    #[test]
+    fn nothing_breaks_at_the_edges() {
+        let mut seed = 7u32;
+        let mut next = |n: i32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as i32 % n
+        };
+        let src = vec![rgba(0x808080, 100); 400];
+        let mask = vec![128u8; 400];
+        for _ in 0..20_000 {
+            let mut px = vec![0u32; 30 * 20];
+            let mut c = Canvas::new(&mut px, 30, 20);
+            let clip = rect(next(60) - 15, next(40) - 10, next(40), next(30));
+            c.push_clip(clip);
+            let r = rect(next(80) - 25, next(60) - 20, next(50) - 5, next(40) - 5);
+            match next(10) {
+                0 => c.fill(r, rgba(0xffffff, 90)),
+                1 => c.round_rect(r, next(12), rgb(0xffffff)),
+                2 => c.round_border(r, next(12), 1.5, rgb(0xffffff)),
+                3 => c.shadow(r, 1 + next(20), 80),
+                4 => c.mask(r.x, r.y, 20, 20, &mask, rgb(0xffffff)),
+                5 => c.copy(r.x, r.y, &src, 20, 20),
+                6 => c.blend_alpha(r.x, r.y, &src, 20, 20, 77),
+                7 => c.image(r, &src, 20, 20),
+                8 => c.gradient(r, rgb(1), rgb(2)),
+                _ => drop(crate::text::draw(&mut c, crate::text::Font::Ui, 9.0 + next(20) as f32, r.x as f32, r.y, "Wjé日", rgb(0xffffff))),
+            }
+            for (i, p) in px.iter().enumerate() {
+                assert!(*p == 0 || clip.contains(i as i32 % 30, i as i32 / 30));
+            }
         }
     }
 

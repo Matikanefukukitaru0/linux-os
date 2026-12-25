@@ -275,6 +275,7 @@ pub fn run(mut app: impl App) {
                 e => e,
             };
             let moved = ev == Ev::Move;
+            mem.mods = r.mods;
             let out = event_pass(&mut mem, th, w, h, ev, mouse, |ui| app.ui(ui));
             set_cursor(&mut r, out.cursor);
             dirty |= !moved || out.hot_changed || mem.dragging();

@@ -1,1 +1,546 @@
+//! The steward: the one part of Candor that runs as root and keeps an eye on
+//! the machine. It starts apps, measures what they cost, decides who gets the
+//! processor and who takes a nap, looks after USB sticks, and explains.
 
+mod apps;
+mod diary;
+mod drives;
+mod install;
+mod measure;
+mod net;
+mod sys;
+
+use apps::Apps;
+use candor_core::proto::{Act, Entry, FromSteward, Link, RunState, State, ToSteward};
+use candor_core::settings::Settings;
+use candor_core::why::{self, Finding, Fix, Level};
+use candor_core::{clock, words};
+use diary::Diary;
+use drives::Drives;
+use measure::Meter;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixListener;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+pub use install::worker as install_worker;
+
+pub const USER: u32 = 1000;
+pub const HOME: &str = "/home/you";
+
+/// News from helper threads, which do whatever might take a while.
+pub enum Done {
+    Mounted(Box<drives::Volume>),
+    Synced { dev: String, began: Instant, ok: bool },
+    Reclaimed,
+}
+
+/// How helper threads reach the main loop.
+#[derive(Clone)]
+pub struct Bell {
+    tx: mpsc::Sender<Done>,
+    fd: i32,
+}
+
+impl Bell {
+    pub fn ring(&self, d: Done) {
+        let _ = self.tx.send(d);
+        unsafe { libc::write(self.fd, 1u64.to_ne_bytes().as_ptr().cast(), 8) };
+    }
+}
+
+struct Client {
+    link: Link,
+    /// The running app it belongs to.
+    app: Option<String>,
+    desktop: bool,
+    watching: bool,
+}
+
+struct Steward {
+    clients: Vec<Client>,
+    apps: Apps,
+    drives: Drives,
+    meter: Meter,
+    net: net::Net,
+    diary: Diary,
+    install: Option<install::Running>,
+    settings: Settings,
+    settings_time: Option<std::time::SystemTime>,
+    /// Findings and how many looks in a row they were (not) there, so that
+    /// the taskbar does not flicker.
+    steady: Vec<(Finding, i32)>,
+    sent: Option<(State, Instant)>,
+    trying: bool,
+    napped_before: bool,
+}
+
+pub fn run() -> ! {
+    sys::catch_signals();
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    let _ = std::fs::create_dir_all("/run/candor");
+    let _ = std::fs::create_dir_all("/run/log/apps");
+    let path = candor_core::proto::SOCKET;
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).expect("steward socket");
+    listener.set_nonblocking(true).expect("steward socket");
+    sys::chown(path, USER);
+    sys::chmod(path, 0o600);
+
+    let (tx, rx) = mpsc::channel();
+    let bell = Bell { tx, fd: unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) } };
+    let uevents = sys::uevent_socket();
+    let squeeze = sys::psi_trigger("/proc/pressure/memory", "some 70000 1000000");
+    let high = std::fs::File::open(format!("{}/memory.events", apps::GROUP)).ok();
+
+    let mut s = Steward {
+        clients: Vec::new(),
+        apps: Apps::adopt(bell.clone()),
+        drives: Drives::new(bell.clone()),
+        meter: Meter::new(),
+        net: net::Net::default(),
+        diary: Diary::open("/data/diary.jsonl"),
+        install: None,
+        settings: Settings::load(),
+        settings_time: None,
+        steady: Vec::new(),
+        sent: None,
+        trying: std::path::Path::new("/run/candor/trying").exists(),
+        napped_before: false,
+    };
+    s.apps.limit(s.meter.memory_total);
+    s.first_words();
+    s.drives.scan();
+
+    let mut next_tick = Instant::now();
+    let mut watch_until = Instant::now();
+    loop {
+        let now = Instant::now();
+        let watching = now < watch_until;
+        let mut wait = next_tick.saturating_duration_since(now);
+        if watching {
+            wait = wait.min(Duration::from_millis(60));
+        }
+        if let Some(d) = s.drives.wait() {
+            wait = wait.min(d);
+        }
+        let pri = libc::POLLPRI | libc::POLLERR;
+        let mut fds = vec![
+            (listener.as_raw_fd(), libc::POLLIN),
+            (bell.fd, libc::POLLIN),
+            (sys::signal_fd(), libc::POLLIN),
+            (uevents, libc::POLLIN),
+            (s.drives.notify, libc::POLLIN),
+            (squeeze.as_ref().map_or(-1, |f| f.as_raw_fd()), libc::POLLPRI),
+            (high.as_ref().map_or(-1, |f| f.as_raw_fd()), libc::POLLPRI),
+            (s.install.as_ref().map_or(-1, |i| i.fd()), libc::POLLIN),
+        ];
+        let clients_at = fds.len();
+        fds.extend(s.clients.iter().map(|c| (c.link.fd(), libc::POLLIN | if c.link.wants_write() { libc::POLLOUT } else { 0 })));
+        let ready = sys::poll(&fds, wait);
+
+        if ready[0] != 0 {
+            while let Ok((stream, _)) = listener.accept() {
+                let app = apps::of_process(sys::peer(stream.as_raw_fd()));
+                if let Ok(link) = Link::new(stream) {
+                    s.clients.push(Client { link, app, desktop: false, watching: false });
+                }
+            }
+        }
+        if ready[1] != 0 {
+            sys::drain(bell.fd);
+            while let Ok(d) = rx.try_recv() {
+                s.done(d);
+            }
+        }
+        if ready[2] != 0 {
+            sys::drain(sys::signal_fd());
+            if sys::ended() {
+                std::process::exit(0);
+            }
+            s.reap();
+        }
+        if ready[3] != 0 {
+            sys::drain(uevents);
+            // drivers settle in bursts; one look after the burst is enough
+            std::thread::sleep(Duration::from_millis(30));
+            sys::drain(uevents);
+            s.hardware_changed();
+        }
+        if ready[4] != 0 {
+            s.drives.file_events();
+        }
+        if (ready[5] | ready[6]) & pri != 0 {
+            if let Some(f) = &high {
+                sys::reread(f);
+            }
+            watch_until = Instant::now() + Duration::from_secs(3);
+        }
+        if ready[7] != 0 {
+            s.install_news();
+        }
+        for i in 0..s.clients.len().min(ready.len() - clients_at) {
+            if ready[clients_at + i] & libc::POLLOUT != 0 {
+                s.clients[i].link.flush();
+            }
+            if ready[clients_at + i] & !libc::POLLOUT != 0 {
+                for m in s.clients[i].link.receive::<ToSteward>() {
+                    s.hear(i, m);
+                }
+            }
+        }
+        s.clients.retain(|c| !c.link.closed);
+
+        if s.drives.look() {
+            s.show(true);
+        }
+        let now = Instant::now();
+        if now < watch_until || now >= next_tick {
+            if s.memory_watch() {
+                watch_until = now + Duration::from_secs(3);
+            }
+        }
+        if now >= next_tick {
+            next_tick = now + Duration::from_secs(1);
+            s.tick();
+        }
+    }
+}
+
+impl Steward {
+    /// What there is to say about how this start went, and the last stop.
+    fn first_words(&mut self) {
+        let flag = "/data/running";
+        if std::fs::write("/run/candor/steward-started", "").is_ok() && std::path::Path::new("/run/candor/seen").exists() {
+            // the steward itself was restarted; the PC was not
+            self.log(Level::Busy, "The steward restarted itself", "Candor's own helper stopped and was started again. Your apps kept running.", false);
+            return;
+        }
+        let _ = std::fs::write("/run/candor/seen", "");
+        if std::path::Path::new(flag).exists() {
+            self.log(
+                Level::Busy,
+                "The PC went off without warning last time",
+                "It was not shut down: the power went, the battery ran out, or the power button was held. \
+                 The disk has been checked and is fine. Notepad keeps drafts of what you had not saved.",
+                true,
+            );
+        }
+        let _ = std::fs::write(flag, "");
+        if clock::now() < 1_750_000_000 {
+            self.log(
+                Level::Busy,
+                "The PC has lost track of time",
+                "Its clock went back to the past while it was off. The small round battery inside (a CR2032) is probably empty.",
+                true,
+            );
+        }
+        let up = sys::read("/proc/uptime").split(' ').next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        self.log(Level::Good, "The PC was switched on", &format!("It took {}.", words::duration(up)), false);
+    }
+
+    fn log(&mut self, level: Level, title: &str, text: &str, show: bool) {
+        self.note(Entry { time: clock::now(), level, title: title.into(), text: text.into(), fix: None, show });
+    }
+
+    /// Write it in the diary, and say it on screen if it is worth that.
+    fn note(&mut self, e: Entry) {
+        self.diary.add(e.clone());
+        if self.clients.iter().any(|c| c.desktop) {
+            self.diary.seen();
+        }
+        if e.show {
+            for c in self.clients.iter_mut().filter(|c| c.desktop) {
+                c.link.send(&FromSteward::Note(e.clone()));
+            }
+        }
+    }
+
+    fn hear(&mut self, i: usize, m: ToSteward) {
+        match m {
+            ToSteward::IAmTheDesktop => {
+                self.clients[i].desktop = true;
+                self.sent = None;
+                // what happened before there was anyone to tell
+                for e in self.diary.unseen() {
+                    self.clients[i].link.send(&FromSteward::Note(e));
+                }
+            }
+            ToSteward::Watch => {
+                self.clients[i].watching = true;
+                let s = FromSteward::State(Box::new(self.state()));
+                self.clients[i].link.send(&s);
+            }
+            ToSteward::Do(a) => self.act(a),
+            ToSteward::Focus { front, visible } => {
+                self.apps.focus(front, &visible, &self.settings);
+                self.show(true);
+            }
+            ToSteward::NotAnswering { app, seconds } => self.apps.silent(&app, seconds),
+            ToSteward::History => {
+                let h = FromSteward::History(self.diary.spans.iter().cloned().collect());
+                self.clients[i].link.send(&h);
+            }
+            ToSteward::Diary => {
+                let d = FromSteward::Diary(self.diary.entries.iter().cloned().collect());
+                self.clients[i].link.send(&d);
+            }
+            ToSteward::Disks => {
+                let d = FromSteward::Disks(install::disks());
+                self.clients[i].link.send(&d);
+            }
+            ToSteward::Install { disk } => {
+                // This wipes a disk, so only the app that asks properly may.
+                let allowed = self.clients[i].app.as_deref().is_some_and(|a| a.starts_with("install-"));
+                let error = if !allowed {
+                    Some("Only the Install app can do that.".to_string())
+                } else if self.install.is_some() {
+                    Some("Another installation is already running.".into())
+                } else {
+                    self.drives.release(&disk);
+                    match install::start(&disk) {
+                        Ok(r) => {
+                            self.install = Some(r);
+                            None
+                        }
+                        Err(e) => Some(format!("The installer could not be started: {e}")),
+                    }
+                };
+                if error.is_some() {
+                    self.clients[i].link.send(&FromSteward::InstallEnd { error });
+                }
+            }
+            ToSteward::PowerOff => sys::ask_init(libc::SIGUSR1),
+            ToSteward::Restart => sys::ask_init(libc::SIGUSR2),
+            ToSteward::Sleep => {
+                unsafe { libc::sync() };
+                if !sys::set("/sys/power/state", "mem") {
+                    self.log(Level::Busy, "This PC could not go to sleep", "Its firmware refused, or a device was busy. Shutting down works.", true);
+                }
+            }
+            ToSteward::Brightness(b) => measure::set_brightness(b),
+        }
+    }
+
+    fn act(&mut self, a: Act) {
+        match a {
+            Act::Open { app, args } => {
+                if let Err(e) = self.apps.open(&app, &args) {
+                    self.log(Level::Trouble, &format!("{app} could not be opened"), &e, true);
+                }
+            }
+            Act::Close(id) => {
+                self.apps.wake(&id);
+                for c in self.clients.iter_mut().filter(|c| c.desktop) {
+                    c.link.send(&FromSteward::CloseWindows(id.clone()));
+                }
+            }
+            Act::End(id) => self.apps.end(&id),
+            Act::Pause(id) => self.apps.pause(&id, RunState::Paused),
+            Act::Resume(id) => self.apps.wake(&id),
+            Act::Slow(id) => self.apps.slow(&id, true),
+            Act::FullSpeed(id) => self.apps.slow(&id, false),
+            Act::AllowMemory(id) => self.apps.allow_memory(&id, self.meter.memory_total),
+        }
+        self.show(true);
+    }
+
+    fn done(&mut self, d: Done) {
+        match d {
+            Done::Mounted(v) => self.drives.mounted(*v),
+            Done::Synced { dev, began, ok } => {
+                self.drives.synced(&dev, began, ok);
+            }
+            Done::Reclaimed => {}
+        }
+        self.show(true);
+    }
+
+    fn reap(&mut self) {
+        while let Some((pid, signal, code)) = sys::reap() {
+            self.net.reaped(pid);
+            if self.install.as_ref().is_some_and(|i| i.pid == pid) {
+                self.install_news();
+                if self.install.take().is_some_and(|i| !i.ended) {
+                    self.tell_installer(&FromSteward::InstallEnd { error: Some("The installer stopped unexpectedly.".into()) });
+                }
+            }
+            if let Some((name, app, story)) = self.apps.ended(pid, signal, code) {
+                if let Some((title, text)) = story {
+                    let fix = (app != "install").then(|| Fix {
+                        label: format!("Open {name} again"),
+                        act: Act::Open { app, args: vec![] },
+                    });
+                    self.note(Entry { time: clock::now(), level: Level::Trouble, title, text, fix, show: true });
+                }
+            }
+        }
+        self.show(true);
+    }
+
+    fn hardware_changed(&mut self) {
+        sys::hand_over_devices();
+        self.net.look();
+        for (name, files) in self.drives.scan() {
+            let text = match files.as_slice() {
+                [] => "Something was still being written to it. Put it back in and check the last thing you changed.".to_string(),
+                [one] => format!("“{one}” had not been written completely. Put it back in and copy it again."),
+                [one, rest @ ..] => {
+                    format!("“{one}” and {} more had not been written completely. Put it back in and copy them again.", rest.len())
+                }
+            };
+            self.log(Level::Trouble, &format!("{name} was pulled out too soon"), &text, true);
+        }
+        self.show(true);
+    }
+
+    fn install_news(&mut self) {
+        let Some(i) = &mut self.install else { return };
+        for m in i.read() {
+            self.tell_installer(&m);
+        }
+    }
+
+    fn tell_installer(&mut self, m: &FromSteward) {
+        for c in self.clients.iter_mut().filter(|c| c.app.as_deref().is_some_and(|a| a.starts_with("install-"))) {
+            c.link.send(m);
+        }
+    }
+
+    /// Keep the PC from choking. Returns true while it is close to that.
+    fn memory_watch(&mut self) -> bool {
+        let (total, free) = measure::memory();
+        self.meter.memory_total = total;
+        self.meter.memory_free = free;
+        let share = free as f64 / total.max(1) as f64;
+        self.apps.weigh();
+        if share > 0.20 {
+            if share > 0.30 {
+                self.apps.wake_the_busy(free, total);
+            }
+            return false;
+        }
+        if share < 0.07 {
+            if let Some(name) = self.apps.hold_the_greedy(free, total) {
+                self.log(
+                    Level::Trouble,
+                    &format!("{name} is on hold"),
+                    &format!("It was about to use up all your memory, which would have frozen the PC. Nothing in it is lost. {} was left.", words::size(free)),
+                    true,
+                );
+                self.show(true);
+                return true;
+            }
+        }
+        if share < 0.15 && self.settings.nap {
+            if let Some(name) = self.apps.nap_one(share < 0.10) {
+                let first = !std::mem::replace(&mut self.napped_before, true);
+                self.log(
+                    Level::Good,
+                    &format!("{name} is taking a nap"),
+                    "Memory was getting short, so an app you were not using was paused and packed away. Click it and it carries on where it was.",
+                    first,
+                );
+                self.show(true);
+            }
+        }
+        true
+    }
+
+    fn tick(&mut self) {
+        let path = std::path::Path::new(HOME).join(".config/candor/settings.json");
+        let time = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if time != self.settings_time {
+            self.settings_time = time;
+            self.settings = Settings::load();
+            self.apps.weights(&self.settings);
+        }
+        self.net.tick();
+        self.meter.tick(&self.drives);
+        self.apps.tick();
+        let snap = self.meter.snapshot(self.apps.samples(), self.install.is_some().then(|| "installing itself on a disk".to_string()));
+        let found = why::explain(&snap);
+
+        // Believe it when seen twice; let go when gone three times.
+        let old = std::mem::take(&mut self.steady);
+        for f in found {
+            let seen = old.iter().find(|o| o.0.key == f.key).map_or(0, |o| o.1.max(0));
+            let sure = matches!(f.key.split(':').next(), Some("held" | "silent" | "memory" | "space"));
+            self.steady.push((f, if sure { 2 } else { seen + 1 }));
+        }
+        for (f, n) in old {
+            if n >= 2 && !self.steady.iter().any(|s| s.0.key == f.key) {
+                // keep it a moment longer, but not for an app that is gone
+                let app = f.key.split_once(':').map(|k| k.1.to_string());
+                let gone = app.is_some_and(|a| a.contains('-') && !self.apps.exists(&a));
+                if !gone && !f.key.starts_with("held") && !f.key.starts_with("silent") {
+                    self.steady.push((f, 1));
+                }
+            }
+        }
+        self.steady.sort_by_key(|s| std::cmp::Reverse(s.0.level));
+        let findings = self.findings();
+        if let Some(e) = self.diary.moment(clock::now(), findings.first()) {
+            self.note(e);
+        }
+        self.show(false);
+    }
+
+    fn findings(&self) -> Vec<Finding> {
+        self.steady.iter().filter(|s| s.1 >= 2).map(|s| s.0.clone()).collect()
+    }
+
+    fn state(&self) -> State {
+        let findings = self.findings();
+        let (level, mood) = why::mood(&findings);
+        let m = &self.meter;
+        State {
+            level,
+            mood,
+            findings,
+            apps: self.apps.states(),
+            drives: self.drives.list(),
+            cores: m.cores,
+            cpu: m.cpu,
+            memory_total: m.memory_total,
+            memory_free: m.memory_free,
+            disk_total: m.home.0,
+            disk_free: m.home.1,
+            temperature: m.temperature,
+            battery: m.battery.clone(),
+            network: self.net.state(),
+            brightness: m.brightness,
+            trying: self.trying,
+        }
+    }
+
+    /// Tell the desktop when something it shows has changed, and watchers
+    /// every time. The numbers alone do not wake the desktop every second.
+    fn show(&mut self, now: bool) {
+        let s = self.state();
+        let plain = |s: &State| {
+            let mut s = s.clone();
+            (s.cpu, s.memory_free, s.disk_free, s.temperature) = (0.0, 0, 0, None);
+            if let Some(b) = &mut s.battery {
+                b.minutes_left = None;
+            }
+            for a in &mut s.apps {
+                (a.cpu, a.memory, a.packed, a.disk) = (0.0, 0, 0, 0.0);
+            }
+            for d in &mut s.drives {
+                d.free = 0;
+            }
+            serde_json::to_string(&s).unwrap_or_default()
+        };
+        let news = self.sent.as_ref().is_none_or(|(old, at)| at.elapsed() > Duration::from_secs(5) || plain(old) != plain(&s));
+        let msg = FromSteward::State(Box::new(s.clone()));
+        for c in &mut self.clients {
+            if (c.desktop && news) || (c.watching && !now) {
+                c.link.send(&msg);
+            }
+        }
+        if news {
+            self.sent = Some((s, Instant::now()));
+        }
+    }
+}

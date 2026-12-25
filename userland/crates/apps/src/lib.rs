@@ -1,11 +1,34 @@
 //! The apps that come with Candor. Each runs as a process of its own.
 
 mod calculator;
+mod files;
+mod install;
+mod mines;
+mod notepad;
+mod paint;
+mod pick;
+mod pictures;
+mod settings;
+mod taskmanager;
+mod terminal;
+mod troublemaker;
+
+use candor_ui::client::run as window;
 
 /// Run the app called `name`. False if there is none.
 pub fn run(name: &str, args: &[String]) -> bool {
     match name {
-        "calculator" => candor_ui::client::run(calculator::Calculator::new(args)),
+        "calculator" => window(calculator::Calculator::new(args)),
+        "files" => window(files::Files::new(args)),
+        "install" => window(install::Install::new()),
+        "mines" => window(mines::Mines::new()),
+        "notepad" => window(notepad::Notepad::new(args)),
+        "paint" => window(paint::Paint::new(args)),
+        "pictures" => window(pictures::Pictures::new(args)),
+        "settings" => window(settings::SettingsApp::new(args)),
+        "taskmanager" => window(taskmanager::TaskManager::new(args)),
+        "terminal" => window(terminal::Terminal::new(args)),
+        "troublemaker" => window(troublemaker::Troublemaker::new(args)),
         _ => return false,
     }
     true

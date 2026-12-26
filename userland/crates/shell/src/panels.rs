@@ -426,7 +426,9 @@ impl Desktop {
         r.cut_left(4);
         let mut wins: Vec<_> = self.wins.iter().filter(|w| w.mapped).collect();
         wins.sort_by_key(|w| w.id);
-        let each = if wins.is_empty() { 0 } else { (r.w / wins.len() as i32).clamp(30, 190) };
+        let open = |id: &str| wins.iter().any(|w| w.run_id.as_deref() == Some(id));
+        let starting: Vec<_> = self.state.apps.iter().filter(|a| a.starting && !open(&a.id)).collect();
+        let each = (r.w / (wins.len() + starting.len()).max(1) as i32).clamp(30, 190);
         for w in wins {
             let b = r.cut_left(each).inset2(2, 5);
             let front = self.front == Some(w.id);
@@ -463,6 +465,16 @@ impl Desktop {
                 };
                 let name = if w.title.is_empty() { w.name() } else { &w.title };
                 ui.text(t, name, Font::Ui, 13.0, c, Align::Left);
+            }
+        }
+        for a in starting {
+            let mut t = r.cut_left(each).inset2(2, 5);
+            let i = t.cut_left(34.min(t.w)).centered(22, 22);
+            app_tile(&mut ui.cv, i, &a.app);
+            ui.cv.round_rect(i, 5, scale(bar::BACK, 150));
+            t.cut_right(6);
+            if t.w > 20 {
+                ui.text(t, &format!("Opening {}…", a.name), Font::Ui, 13.0, scale(bar::DIM, 200), Align::Left);
             }
         }
     }

@@ -311,7 +311,7 @@ fn watch_desktop_folder() -> i32 {
     unsafe {
         let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
         let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
-        libc::inotify_add_watch(fd, c.as_ptr(), libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVE | libc::IN_ONLYDIR);
+        libc::inotify_add_watch(fd, c.as_ptr(), libc::IN_CREATE | libc::IN_CLOSE_WRITE | libc::IN_DELETE | libc::IN_MOVE | libc::IN_ONLYDIR);
         fd
     }
 }

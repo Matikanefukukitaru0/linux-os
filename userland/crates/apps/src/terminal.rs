@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use vte::{Params, Parser, Perform};
 
 const SIZE: f32 = 15.0;
+/// Around the text.
+const EDGE: i32 = 8;
 const HISTORY: usize = 5000;
 const BACK: u32 = 0x151A23;
 const FORE: u32 = 0xE4E8EF;
@@ -450,14 +452,20 @@ struct Once {
 impl Terminal {
     pub fn new(args: &[String]) -> Self {
         let dir = args.first().cloned().unwrap_or(home().to_string_lossy().into_owned());
-        Self::start("/bin/sh", &["-sh".into()], &dir).0
+        Self::start("/bin/sh", &["-sh".into()], &dir, &[]).0
     }
 
     /// Run a program in the folder that it is in.
     pub fn program(path: &Path, how: &Run) -> Self {
         let args = program::command(path, how);
         let dir = path.parent().unwrap_or(Path::new("/")).to_string_lossy().into_owned();
-        let (mut t, errno) = Self::start(&args[0], &args, &dir);
+        let mut env = vec![];
+        if let Run::Inside(folder) = how {
+            // what an AppImage is told about itself
+            let file = path.to_string_lossy().into_owned();
+            env = vec![("APPIMAGE", file.clone()), ("ARGV0", file), ("APPDIR", folder.clone()), ("OWD", dir.clone())];
+        }
+        let (mut t, errno) = Self::start(&args[0], &args, &dir, &env);
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let watch = unsafe { libc::syscall(libc::SYS_pidfd_open, t.pid, 0) } as RawFd;
         let end = (errno != 0).then(|| (None, 127, format!("“{name}” could not be started. {}", program::refused(errno)), Level::Trouble));
@@ -469,7 +477,7 @@ impl Terminal {
     }
 
     /// Also returns why the program could not be started, or 0.
-    fn start(file: &str, args: &[String], dir: &str) -> (Self, i32) {
+    fn start(file: &str, args: &[String], dir: &str, more: &[(&str, String)]) -> (Self, i32) {
         let c = |s: &str| CString::new(s).unwrap_or_default();
         let mut fd = -1;
         let size = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
@@ -479,6 +487,7 @@ impl Terminal {
         let env: Vec<CString> = std::env::vars()
             .filter(|(k, _)| k != "TERM")
             .chain([("TERM".to_string(), "xterm-256color".to_string())])
+            .chain(more.iter().map(|(k, v)| (k.to_string(), v.clone())))
             .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
             .collect();
         let env: Vec<*const libc::c_char> = env.iter().map(|e| e.as_ptr()).chain([std::ptr::null()]).collect();
@@ -518,6 +527,19 @@ impl Terminal {
         self.once.as_ref().is_some_and(|o| o.spoke)
     }
 
+    /// It reads the keyboard key by key, as text programs that fill the
+    /// whole window do.
+    pub fn wants_keys(&self) -> bool {
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        unsafe { libc::tcgetattr(self.fd, &mut t) == 0 && t.c_lflag & libc::ICANON == 0 }
+    }
+
+    /// The last lines on screen, without the breaks.
+    fn last_words(&self) -> String {
+        let l: Vec<String> = self.g.lines.iter().map(|l| l.iter().map(|c| c.c).collect::<String>()).filter(|l| !l.trim().is_empty()).collect();
+        l[l.len().saturating_sub(12)..].iter().map(|l| if l.ends_with(' ') { format!("{} ", l.trim_end()) } else { l.clone() }).collect()
+    }
+
     fn collect(&mut self) {
         let Some(o) = self.once.as_mut().filter(|o| o.end.is_none()) else { return };
         let mut s = 0;
@@ -526,8 +548,16 @@ impl Terminal {
         }
         let signal = libc::WIFSIGNALED(s).then(|| libc::WTERMSIG(s));
         let code = libc::WEXITSTATUS(s);
-        let (text, level) = program::ended(&o.name, &o.path, signal, code, !o.spoke);
-        o.end = Some((signal, code, text, level));
+        let (mut text, level) = program::ended(&o.name, &o.path, signal, code, !o.spoke);
+        if level != Level::Good {
+            let hint = program::hint(&self.last_words());
+            if let (Some(h), Some(o)) = (hint, &self.once) {
+                text = format!("“{}” could not go on. {h}", o.name);
+            }
+        }
+        if let Some(o) = &mut self.once {
+            o.end = Some((signal, code, text, level));
+        }
     }
 
     /// End the way the program did, for the steward to see and explain.
@@ -696,7 +726,8 @@ impl App for Terminal {
         if self.g.title.is_empty() { "Terminal".into() } else { format!("{} - Terminal", self.g.title) }
     }
     fn size(&self) -> (i32, i32) {
-        (740, 460)
+        // room for the 80 letters a line that programs expect
+        ((text::measure(Font::Mono, SIZE, "M") * 80.0).ceil() as i32 + 2 * EDGE, 460)
     }
     fn fds(&self) -> Vec<(RawFd, bool)> {
         let mut v = if self.ended { vec![] } else { vec![(self.fd, !self.out.is_empty())] };
@@ -756,7 +787,7 @@ impl App for Terminal {
         ui.cv.fill(full, rgb(BACK));
         let cw = text::measure(Font::Mono, SIZE, "M");
         let lh = text::line_height(SIZE) + 1;
-        let r = full.inset(8);
+        let r = full.inset(EDGE);
         let (w, h) = (((r.w as f32 / cw) as usize).max(4), ((r.h / lh) as usize).max(2));
         if (w, h) != (self.g.w, self.g.h) {
             self.g.resize(w, h);

@@ -245,14 +245,16 @@ __asm__(".globl _start\\n_start: mov $4,%eax; mov $1,%ebx; mov $m,%ecx; mov $14,
 def programs(d):
     """Puts programs of several kinds in a folder."""
     musl = f"{OUT}/tools/musl/bin/musl-gcc"
-    for name, source, cc in [("hello", HELLO, [musl]), ("crash", CRASH, [musl]), ("small", SMALL, ["gcc", "-m32", "-nostdlib"]), ("shared", HELLO, ["gcc", "-no-pie"])]:
+    for name, source, cc in [("hello", HELLO, [musl]), ("crash", CRASH, [musl]), ("small", SMALL, ["gcc", "-m32", "-nostdlib"])]:
         with open(f"{WORK}/{name}.c", "w") as f:
             f.write(source)
-        subprocess.run([*cc, *([] if name == "shared" else ["-static"]), "-o", f"{d}/{name}", f"{WORK}/{name}.c"], check=True)
+        subprocess.run([*cc, "-static", "-o", f"{d}/{name}", f"{WORK}/{name}.c"], check=True)
     with open(f"{d}/ask.sh", "w") as f:
         f.write("#!/usr/bin/env sh\nprintf 'Your name? '; read n; echo \"hi $n\" > answer.txt; exit 3\n")
     with open(f"{d}/deploy", "w") as f:
-        f.write("#!/bin/bash\necho hi\n")
+        f.write("#!/bin/bash\na=(from bash); echo ${a[@]} ${#a[@]}\n")
+    with open(f"{d}/thing.py", "w") as f:
+        f.write("#!/usr/bin/env python3\nprint(1)\n")
     with open(f"{d}/hello-arm", "wb") as f, open(f"{d}/hello", "rb") as h:
         b = bytearray(h.read())
         b[18] = 0xB7
@@ -273,6 +275,12 @@ def programs_run():
     with start() as v:
         running = lambda name: wait(lambda: name in [a["name"] for a in v.state()["apps"]], 5)
         gone = lambda name: wait(lambda: name not in [a["name"] for a in v.state()["apps"]], 5)
+
+        # on the desktop, its icon is grey only until it is copied to the end
+        new = "/home/you/Desktop/copied"
+        v.sh(f"(head -c 300000 /bin/busybox; sleep 2; tail -c +300001 /bin/busybox) > {new}")
+        assert wait(lambda: v.pixel(40, 440) == 0x2B8A9E, 5), "its icon is still grey"
+        v.sh(f"rm {new}")
 
         # from a stick, with the mouse: it asks first
         plug(v, "s", f)
@@ -356,16 +364,196 @@ def programs_run():
 
         # and those that cannot run
         words = v.sh(f"cd {home}; what *")
-        for w in ("setup.exe: Windows program, 64-bit, cannot run here", "hello-arm: Linux program for other processors, cannot run here", "shared: Linux program, 64-bit, cannot run here",
-                  "asks for libc.so.6", "deploy: Bash script, may run here", "ask.sh: script, runs here", "small: Linux program, 32-bit, runs here"):
+        for w in ("setup.exe: Windows program, 64-bit, cannot run here", "hello-arm: Linux program for other processors, cannot run here",
+                  "thing.py: Python script, cannot run here", "deploy: Bash script, runs here", "ask.sh: script, runs here", "small: Linux program, 32-bit, runs here"):
             assert w in words, f"{w}\n{words}"
-        for name in ("setup.exe", "shared", "deploy"):
+        for name in ("setup.exe", "thing.py", "deploy"):
             v.sh(f"open {home}/{name}")
             assert running(name)
             time.sleep(1)
             shot(v, f"programs-{name}")
             v.keys("esc")
             assert gone(name)
+
+
+SHARED_C = """
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <zlib.h>
+int main() {
+    time_t t = 1782907200;
+    char s[40], packed[99], back[40];
+    strftime(s, 40, "%H:%M %Z", localtime(&t));
+    uLongf n = 99, m = 40;
+    if (compress(packed, &n, s, strlen(s) + 1) || uncompress(back, &m, packed, n)) return 9;
+    FILE *f = fopen("/home/you/shared-c.txt", "w"); fputs(back, f); return fclose(f);
+}
+"""
+SHARED_CPP = """
+#include <fstream>
+#include <stdexcept>
+#include <thread>
+int from_beside();
+int main() {
+    int n = 0;
+    try { throw std::runtime_error("x"); } catch (const std::exception &) { n = 1; }
+    std::thread([&] { n += from_beside(); }).join();
+    std::ofstream("/home/you/shared-cpp.txt") << "n=" << n;
+}
+"""
+GTK = """
+#include <gtk/gtk.h>
+static void said(GtkEntry *e, gpointer w) { g_file_set_contents("/home/you/gtk.txt", gtk_entry_get_text(e), -1, NULL); gtk_window_close(GTK_WINDOW(w)); }
+int main(int argc, char **argv) {
+    gtk_init(&argc, &argv);
+    GtkWidget *w = gtk_window_new(GTK_WINDOW_TOPLEVEL), *b = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12), *e = gtk_entry_new();
+    gtk_window_set_title(GTK_WINDOW(w), "Made with GTK");
+    gtk_window_set_default_size(GTK_WINDOW(w), 420, 240);
+    gtk_container_set_border_width(GTK_CONTAINER(b), 24);
+    gtk_box_pack_start(GTK_BOX(b), gtk_label_new("This window comes from a program that\\nuses the shared libraries. Grüße, Привет!"), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(b), e, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(b), gtk_button_new_with_label("A button"), FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(w), b);
+    g_signal_connect(e, "activate", G_CALLBACK(said), w);
+    g_signal_connect(w, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    gtk_widget_grab_focus(e);
+    gtk_widget_show_all(w);
+    gtk_main();
+    return 0;
+}
+"""
+# loads for a long time without listening, as big programs do, and then opens its real window
+LOADING = """
+#include <gtk/gtk.h>
+static GtkWidget *show(const char *title) { GtkWidget *w = gtk_window_new(GTK_WINDOW_TOPLEVEL); gtk_window_set_title(GTK_WINDOW(w), title); gtk_window_set_default_size(GTK_WINDOW(w), 420, 240); gtk_widget_show_all(w); return w; }
+int main(int argc, char **argv) {
+    gtk_init(&argc, &argv);
+    GtkWidget *w = show("Loading");
+    for (int i = 0; i < 100; i++) { while (gtk_events_pending()) gtk_main_iteration(); g_usleep(10000); }
+    g_file_set_contents("/home/you/loading.txt", "", 0, NULL);
+    g_usleep(32000000);
+    gtk_widget_destroy(w);
+    show("Loaded");
+    g_file_set_contents("/home/you/loaded.txt", "", 0, NULL);
+    gtk_main();
+}
+"""
+X11 = """
+#include <X11/Xlib.h>
+#include <stdio.h>
+int main() { if (XOpenDisplay(0)) return 0; fprintf(stderr, "x11only: cannot open display: \\n"); return 1; }
+"""
+
+
+def shared_programs(d):
+    """Programs that use shared libraries, built as their makers would, with the compiler that made the libraries."""
+    tools = f"{OUT}/tools"
+    env = {**os.environ, "PATH": f"{tools}/gcc/bin:{os.environ['PATH']}"}
+    gcc = "x86_64-candor-linux-gnu-gcc"
+    flags = lambda *p: subprocess.run(["x86_64-candor-linux-gnu-pkg-config", "--cflags", "--libs", *p], env=env, check=True, capture_output=True, text=True).stdout.split()
+
+    def build(name, source, cc, *more, kind="c"):
+        text = f"{WORK}/{os.path.basename(name)}.{kind}"
+        with open(text, "w") as f:
+            f.write(source)
+        subprocess.run([cc, "-w", "-o", f"{d}/{name}", text, *more], check=True, env=env)
+
+    os.makedirs(f"{d}/lib")
+    build("lib/libbeside.so", "int from_beside() { return 41; }", gcc.replace("gcc", "g++"), "-shared", "-fPIC", "-Wl,-soname,libbeside.so", kind="cpp")
+    build("libGL.so.1", "int glBegin() { return 0; }", gcc, "-shared", "-fPIC", "-Wl,-soname,libGL.so.1")
+    build("shared-c", SHARED_C, gcc, "-lz")
+    build("shared-cpp", SHARED_CPP, gcc.replace("gcc", "g++"), f"-L{d}/lib", "-l:libbeside.so", "-Wl,-rpath,$ORIGIN/lib", kind="cpp")
+    build("window", GTK, gcc, *flags("gtk+-3.0"))
+    build("loading", LOADING, gcc, *flags("gtk+-3.0"))
+    build("game", "int glBegin(); int main() { return glBegin(); }", gcc, f"{d}/libGL.so.1")
+    build("x11only", X11, gcc, *flags("x11"))
+    os.remove(f"{d}/libGL.so.1")
+
+    # An AppImage: a small program, and behind it a filesystem with the real one.
+    app = f"{WORK}/app"
+    os.makedirs(f"{app}/bin")
+    shutil.copy(f"{d}/window", f"{app}/bin/")
+    with open(f"{app}/AppRun", "w") as f:
+        f.write('#!/bin/sh\necho "$APPIMAGE $APPDIR $0" > /home/you/appimage.txt\nexec "$APPDIR/bin/window" "$@"\n')
+    os.chmod(f"{app}/AppRun", 0o755)
+    subprocess.run(["mksquashfs", app, f"{WORK}/app.sqfs", "-root-owned", "-noappend", "-quiet", "-no-progress", "-comp", "zstd"], check=True, stdout=subprocess.DEVNULL)
+    with open(f"{WORK}/hello.c", "w") as f:
+        f.write(HELLO)
+    subprocess.run([f"{tools}/musl/bin/musl-gcc", "-static", "-o", f"{WORK}/front", f"{WORK}/hello.c"], check=True)
+    with open(f"{WORK}/front", "rb") as a, open(f"{WORK}/app.sqfs", "rb") as b, open(f"{d}/Drawing.AppImage", "wb") as f:
+        front = bytearray(a.read())
+        front[8:11] = b"AI\2"
+        f.write(front + b.read())
+    with open(f"{d}/Drawing.AppImage", "rb") as a, open(f"{d}/Broken.AppImage", "wb") as f:
+        b = bytearray(a.read())
+        b[len(front) + 4 : len(front) + 96] = bytes(92)
+        f.write(b)
+
+
+@test
+def programs_shared():
+    """Programs that count on shared libraries run, and those that lack one say which."""
+    d = f"{WORK}/shared"
+    os.mkdir(d)
+    shared_programs(d)
+    f = stick("stick")
+    subprocess.run(["mcopy", "-s", "-i", f, *glob.glob(f"{d}/*"), "::"], check=True)
+    home = "/home/you/Downloads"
+    with start() as v:
+        names = lambda: [a["name"] for a in v.state()["apps"]]
+
+        def go(name, folder=home):
+            v.sh(f"open {folder}/{name}")
+            assert wait(lambda: name in names(), 8), name
+            time.sleep(1.2)
+            v.keys("ret")
+
+        settings(v, zone="Europe/Paris")
+        plug(v, "s", f)
+        v.sh(f"cp -r /media/HOLIDAY/* {home}/; chown -R 1000:1000 {home}")
+        words = v.sh(f"cd {home}; what * 2>&1", 30)
+        for w in ("shared-c: Linux program, 64-bit, runs here", "shared-cpp: Linux program, 64-bit, runs here", "window: Linux program, 64-bit, runs here", "Drawing.AppImage: AppImage, runs here",
+                  "game: Linux program, 64-bit, cannot run here", "Missing: libGL.so.1", "3D graphics", "x11only: Linux program, 64-bit, may run here", "Wayland"):
+            assert w in words, f"{w}\n{words}"
+
+        for name, wanted in (("shared-c", "14:00 CEST"), ("shared-cpp", "n=42")):
+            go(name)
+            assert wait(lambda: v.sh(f"cat /home/you/{name}.txt; echo") == wanted, 10), v.sh(f"cat /home/you/{name}.txt; echo")
+            time.sleep(0.5)
+            v.keys("esc")
+
+        # one that opens a window, by itself and out of an AppImage, from the disk and from the stick
+        for name, folder in (("window", home), ("Drawing.AppImage", home), ("Drawing.AppImage", "/media/HOLIDAY")):
+            v.sh("rm -f /home/you/gtk.txt")
+            go(name, folder)
+            assert wait(lambda: any(a["name"] == name and a["front"] for a in v.state()["apps"]), 30)
+            time.sleep(6)
+            shot(v, f"shared-{name}")
+            v.type("typed here")
+            v.keys("ret")
+            assert wait(lambda: v.sh("cat /home/you/gtk.txt; echo") == "typed here", 10), f"{name} in {folder}"
+            assert wait(lambda: name not in names(), 10), f"{name} did not end"
+        file, folder, run = v.sh("cat /home/you/appimage.txt").split()
+        assert file == "/media/HOLIDAY/Drawing.AppImage" and folder.startswith("/run/images/program-") and run == f"{folder}/AppRun", (file, folder, run)
+        assert wait(lambda: v.sh("ls /run/images; grep squashfs /proc/mounts; cat /sys/block/loop*/loop/backing_file 2>/dev/null") == "", 8), "the AppImage is still open"
+
+        # nobody says that it is stuck while it loads, only when that takes very long, and not for longer than it does
+        go("loading")
+        stuck = lambda: "loading is not answering" in [f["title"] for f in v.state()["findings"]]
+        assert wait(lambda: v.sh("ls /home/you/loading.txt 2>/dev/null") != "", 40)
+        time.sleep(12)
+        assert not stuck(), "called stuck too soon"
+        assert wait(stuck, 15), "never called stuck"
+        assert wait(lambda: v.sh("ls /home/you/loaded.txt 2>/dev/null") != "", 25)
+        assert wait(lambda: not stuck(), 4), "still called stuck"
+        v.sh("for p in /sys/fs/cgroup/apps/program-*; do echo 1 > $p/cgroup.kill; done")
+
+        for name in ("game", "x11only", "Broken.AppImage"):
+            go(name)
+            time.sleep(1.5)
+            shot(v, f"shared-{name}")
+            v.keys("esc")
 
 
 # ---- sticks ----
@@ -609,7 +797,9 @@ class Air:
             self.there(f"udhcpd -S {t}.dhcp; dnsd -d -c {t}.dns -i {ip}.1")
 
     def gone(self, n):
-        self.there(f"kill $(cat /run/wifi-test/{n}.pid /run/wifi-test/{n}.dhcp.pid); pkill -f {n}.dns; ip addr flush dev wlan{n}")
+        pid = self.v.sh(f"cat /run/wifi-test/{n}.pid")
+        said = self.there(f"kill {pid} $(cat /run/wifi-test/{n}.dhcp.pid); ip addr flush dev wlan{n}; pkill -f {n}.dns")
+        assert wait(lambda: self.v.sh(f"ls -d /proc/{pid} 2>/dev/null") == "", 10), f"the test could not switch the router off: {pid} {said}"
 
     def __enter__(self):
         return self

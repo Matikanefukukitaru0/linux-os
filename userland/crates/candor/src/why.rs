@@ -67,7 +67,7 @@ pub fn what(args: &[String]) {
     }
     for file in args {
         let Some(p) = program::identify(file.as_ref()) else {
-            println!("{file}: not a program");
+            println!("{file}: {}", if std::fs::exists(file).unwrap_or(false) { "not a program" } else { "there is no such file" });
             continue;
         };
         let (runs, why) = match &p.answer {

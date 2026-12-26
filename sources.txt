@@ -5,6 +5,69 @@ busybox-1.37.0 3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4 
 e2fsprogs-1.47.2 08242e64ca0e8194d9c1caad49762b19209a06318199b63ce74ae4ef2d74e63c https://cdn.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.2/e2fsprogs-1.47.2.tar.xz
 grub-2.12 f3c97391f7c4eaa677a78e090c7e97e6dc47b16f655f04683ebd37bef7fe0faa https://ftp.gnu.org/gnu/grub/grub-2.12.tar.xz https://ftpmirror.gnu.org/gnu/grub/grub-2.12.tar.xz
 
+# Shared libraries for programs from elsewhere
+glibc-2.44 37f600f2bef3c5e8300147059568b2a2e40a7ad6ccc65ce942556d49429cc667 https://ftp.gnu.org/gnu/glibc/glibc-2.44.tar.xz https://ftpmirror.gnu.org/gnu/glibc/glibc-2.44.tar.xz
+gcc-16.2.0 e6738e29597f733270731aa90600f37ffdc045079dfc27ec7e8192cc81085c3e https://ftp.gnu.org/gnu/gcc/gcc-16.2.0/gcc-16.2.0.tar.xz https://ftpmirror.gnu.org/gnu/gcc/gcc-16.2.0/gcc-16.2.0.tar.xz
+gmp-6.3.0 a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898 https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz https://ftpmirror.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz
+mpfr-4.2.2 b67ba0383ef7e8a8563734e2e889ef5ec3c3b898a01d00fa0a6869ad81c6ce01 https://ftp.gnu.org/gnu/mpfr/mpfr-4.2.2.tar.xz https://ftpmirror.gnu.org/gnu/mpfr/mpfr-4.2.2.tar.xz
+mpc-1.4.1 91204cd32f164bd3b7c992d4a6a8ce6519511aadab30f78b6982d0bf8d73e931 https://ftp.gnu.org/gnu/mpc/mpc-1.4.1.tar.xz https://ftpmirror.gnu.org/gnu/mpc/mpc-1.4.1.tar.xz
+zlib-1.4 4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c https://zlib.net/zlib-1.4.tar.xz
+libffi-3.6.0 31ff1fe32deaebfbb388727f32677bb254bf2a41382c51464c0b1837c9ee9828 https://github.com/libffi/libffi/releases/download/v3.6.0/libffi-3.6.0.tar.gz
+pcre2-10.49 53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384 https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2
+expat-2.8.2 3ad89b8588e6644bd4e49981480d48b21289eebbcd4f0a1a4afb1c29f99b6ab4 https://github.com/libexpat/libexpat/releases/download/R_2_8_2/expat-2.8.2.tar.xz
+libpng-1.6.58 28eb403f51f0f7405249132cecfe82ea5c0ef97f1b32c5a65828814ae0d34775 https://sources.buildroot.net/libpng/libpng-1.6.58.tar.xz
+libjpeg-turbo-3.2.0 6f30092cef9fb839779646608f4ee14ae3cbac989c47fa05e841b0841f09878e https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.0/libjpeg-turbo-3.2.0.tar.gz
+util-linux-2.42.4 fbd62a100ab7bb8746ba0661255c3c48185b1e9021507c624da01fbc696330ec https://cdn.kernel.org/pub/linux/utils/util-linux/v2.42/util-linux-2.42.4.tar.xz
+glib-2.90.3 03210c169b2e5f122fd7e12070c7423f4fbf9139cecdeb9c6a11ef4d46773574 https://download.gnome.org/sources/glib/2.90/glib-2.90.3.tar.xz
+freetype-2.15.0 93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5 https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz
+harfbuzz-14.2.0 94017020f96d025bb66ae91574e4cf334bcad23e8175a8a40565b3721bc2eaff https://github.com/harfbuzz/harfbuzz/releases/download/14.2.0/harfbuzz-14.2.0.tar.xz
+fribidi-1.0.18 1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz
+fontconfig-2.18.4 95013637eff5f81d4871dd16cd098c273264c16d0f9f0b27cc43b81b2794bee3 https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.4/fontconfig-2.18.4.tar.xz
+wayland-1.26.0 64176eaa46e4969903e286f8e5ef8331affc17fdf03ac9b58381d2b23162b7a3 https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.26.0/downloads/wayland-1.26.0.tar.xz
+wayland-protocols-1.50 4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5 https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz
+libxkbcommon-xkbcommon-1.13.2 acc4d5f7c3cbba5f9f8d08d8bdbeede84ecede46792f47929aa9321873385528 https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.13.2.tar.gz
+xkeyboard-config-2.48 b77041324f0109f77161ee43743fe04baa485866af8460d31e476ad3f7648fd5 https://www.x.org/releases/individual/data/xkeyboard-config/xkeyboard-config-2.48.tar.xz
+xorgproto-2026.1 f9bfe4a9ed8c8ab9d2a3b0d49797f046052dadd06b7a8b45dbffaffb137e8290 https://www.x.org/releases/individual/proto/xorgproto-2026.1.tar.xz
+xcb-proto-1.17.0 2c1bacd2110f4799f74de6ebb714b94cf6f80fb112316b1219480fd22562148c https://www.x.org/releases/individual/proto/xcb-proto-1.17.0.tar.xz
+xtrans-1.6.0 faafea166bf2451a173d9d593352940ec6404145c5d1da5c213423ce4d359e92 https://www.x.org/releases/individual/lib/xtrans-1.6.0.tar.xz
+libXau-1.0.12 74d0e4dfa3d39ad8939e99bda37f5967aba528211076828464d2777d477fc0fb https://www.x.org/releases/individual/lib/libXau-1.0.12.tar.xz
+libxcb-1.17.0 599ebf9996710fea71622e6e184f3a8ad5b43d0e5fa8c4e407123c88a59a6d55 https://www.x.org/releases/individual/lib/libxcb-1.17.0.tar.xz
+libX11-1.8.14 bbc78c46217174655c2b32b138ad119f3ac15f50808b4d0b3a2677a4b1afc950 https://www.x.org/releases/individual/lib/libX11-1.8.14.tar.xz
+libXext-1.3.7 6c643c7035cdacf67afd68f25d01b90ef889d546c9fcd7c0adf7c2cf91e3a32d https://www.x.org/releases/individual/lib/libXext-1.3.7.tar.xz
+libXfixes-6.0.2 39f115d72d9c5f8111e4684164d3d68cc1fd21f9b27ff2401b08fddfc0f409ba https://www.x.org/releases/individual/lib/libXfixes-6.0.2.tar.xz
+libXrender-0.9.13 3fe88c609df6782e1e7af2e4de36b2563d70cd70ff7dcb1cda561ad64912bb64 https://www.x.org/releases/individual/lib/libXrender-0.9.13.tar.xz
+libXrandr-1.5.5 72b922c2e765434e9e9f0960148070bd4504b288263e2868a4ccce1b7cf2767a https://www.x.org/releases/individual/lib/libXrandr-1.5.5.tar.xz
+libXi-1.8.4 ddd6057b89a91903bc2f884d55c8467440906945e482c36547260dff28661afc https://www.x.org/releases/individual/lib/libXi-1.8.4.tar.xz
+libXcursor-1.2.3 fde9402dd4cfe79da71e2d96bb980afc5e6ff4f8a7d74c159e1966afb2b2c2c0 https://www.x.org/releases/individual/lib/libXcursor-1.2.3.tar.xz
+libXcomposite-0.4.7 8bdf310967f484503fa51714cf97bff0723d9b673e0eecbf92b3f97c060c8ccb https://www.x.org/releases/individual/lib/libXcomposite-0.4.7.tar.xz
+libXdamage-1.1.7 127067f521d3ee467b97bcb145aeba1078e2454d448e8748eb984d5b397bde24 https://www.x.org/releases/individual/lib/libXdamage-1.1.7.tar.xz
+libXinerama-1.1.6 d00fc1599c303dc5cbc122b8068bdc7405d6fcb19060f4597fc51bd3a8be51d7 https://www.x.org/releases/individual/lib/libXinerama-1.1.6.tar.xz
+libXtst-1.2.6 f94f0b37c07d80d877f3eda2c2405cc7e62aa9842f6310354aa349e3d66a4fe5 https://www.x.org/releases/individual/lib/libXtst-1.2.6.tar.xz
+libICE-1.1.2 974e4ed414225eb3c716985df9709f4da8d22a67a2890066bc6dfc89ad298625 https://www.x.org/releases/individual/lib/libICE-1.1.2.tar.xz
+libSM-1.2.6 be7c0abdb15cbfd29ac62573c1c82e877f9d4047ad15321e7ea97d1e43d835be https://www.x.org/releases/individual/lib/libSM-1.2.6.tar.xz
+pixman-0.46.4 a098c33924754ad43f981b740f6d576c70f9ed1006e12221b1845431ebce1239 https://www.cairographics.org/releases/pixman-0.46.4.tar.xz
+cairo-1.18.6 1c767308174337a74694da0f3ec069c271452163a1ef4540964c50c301f157d4 https://www.cairographics.org/releases/cairo-1.18.6.tar.xz
+pango-1.58.3 bab2411e28bfa926997be9846761ca67f6eb333f57d3bd6ef27fc576f9a38aac https://download.gnome.org/sources/pango/1.58/pango-1.58.3.tar.xz
+gdk-pixbuf-2.44.8 919f529512961a12e81cd4b4b466a48c3933469e7f9a310c6513cd4fb252ba3c https://download.gnome.org/sources/gdk-pixbuf/2.44/gdk-pixbuf-2.44.8.tar.xz
+libepoxy-1.5.10 072cda4b59dd098bba8c2363a6247299db1fa89411dc221c8b81b8ee8192e623 https://download.gnome.org/sources/libepoxy/1.5/libepoxy-1.5.10.tar.xz
+dbus-1.16.6 b22886548ec21a2a8347b47f32f0b97ec911c4cac86c421dc1e9ac52ed4d354a https://dbus.freedesktop.org/releases/dbus/dbus-1.16.6.tar.xz
+at-spi2-core-2.62.2 7ce81820ddf873b8d930177e0790f730f60d22d8e0acee9ba8f75d8202598de3 https://download.gnome.org/sources/at-spi2-core/2.62/at-spi2-core-2.62.2.tar.xz
+gtk-3.24.52 80931fa472a77b9a164f6740e3c0b444fac6770054632d35a7ff9d679e5e7b9f https://download.gnome.org/sources/gtk/3.24/gtk-3.24.52.tar.xz
+alsa-lib-1.2.16.1 f740db7f488255944ffd4428416ee3390a96742856916433df468c281436480e https://www.alsa-project.org/files/pub/lib/alsa-lib-1.2.16.1.tar.bz2
+nspr-4.41 c562b8ddfe93704b7dc077be013f01448fdc6c124b1821c0f10471a71cb2e9e6 https://archive.mozilla.org/pub/nspr/releases/v4.41/src/nspr-4.41.tar.gz
+nss-3.135 47d7eee0f01d71180545ab3f20b55bbfafca7420ae764b2e0ef3cf5fbf93f819 https://archive.mozilla.org/pub/security/nss/releases/NSS_3_135_RTM/src/nss-3.135.tar.gz
+cups-2.4.19 820984b12a67f98705785aae2dd1347fe0ac097828001d4583ff64574aed6389 https://github.com/OpenPrinting/cups/releases/download/v2.4.19/cups-2.4.19-source.tar.gz
+eudev-3.2.14 8da4319102f24abbf7fff5ce9c416af848df163b29590e666d334cc1927f006f https://github.com/eudev-project/eudev/releases/download/v3.2.14/eudev-3.2.14.tar.gz
+libdrm-2.4.134 ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95 https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz
+mesa-26.3.3 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025 https://archive.mesa3d.org/mesa-26.3.3.tar.xz
+
+bash-5.3 0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba https://ftp.gnu.org/gnu/bash/bash-5.3.tar.gz https://ftpmirror.gnu.org/gnu/bash/bash-5.3.tar.gz
+shared-mime-info-2.5.1 ea248ea157b7fa0165f4fe282c84919fa84c3f175553642f229c8f1ab7539128 https://gitlab.freedesktop.org/xdg/shared-mime-info/-/archive/2.5.1/shared-mime-info-2.5.1.tar.gz
+
+# Only needed to build those
+meson-1.13.0 9c689a80a73bd51d98868f463f3554a64e4def838a609c2bfd223f048b0c2d02 https://files.pythonhosted.org/packages/03/4f/0791ef3439e8fb4c23bd300c877ee5f44609b8e5f27013aab25c78293e34/meson-1.13.0.tar.gz
+gperf-3.3 fd87e0aba7e43ae054837afd6cd4db03a3f2693deb3619085e6ed9d8d9604ad8 https://ftp.gnu.org/gnu/gperf/gperf-3.3.tar.gz https://ftpmirror.gnu.org/gnu/gperf/gperf-3.3.tar.gz
+
 # Wi-Fi
 openssl-3.5.10 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03 https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz https://sources.buildroot.net/libopenssl/openssl-3.5.10.tar.gz
 libnl-3.12.0 fc51ca7196f1a3f5fdf6ffd3864b50f4f9c02333be28be4eeca057e103c0dd18 https://github.com/thom311/libnl/releases/download/libnl3_12_0/libnl-3.12.0.tar.gz https://sources.buildroot.net/libnl/libnl-3.12.0.tar.gz

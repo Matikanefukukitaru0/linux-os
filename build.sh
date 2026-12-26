@@ -5,17 +5,19 @@
 #   ./build.sh            everything, ending with out/candor.iso
 #   ./build.sh userland image iso       only these steps
 #
-# Steps: fetch kernel musl busybox e2fsprogs grub wifi userland image iso
+# Steps: fetch kernel musl busybox e2fsprogs grub wifi glibc gcc libraries userland image iso
 #        testtools (what tests/run.py needs for the Wi-Fi tests, not in the image)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 TOP=$PWD OUT=$PWD/out
 SRC=$OUT/src DL=$OUT/downloads PRE=$OUT/tools
+SYS=$PRE/system HOSTED=x86_64-candor-linux-gnu
 JOBS=${JOBS:-$(nproc)}
 # extra words for the kernel command line, for tests
 CMDLINE=${CANDOR_CMDLINE:-}
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1766600000}
 mkdir -p "$SRC" "$DL" "$PRE" "$OUT/logs"
+. tools/libraries.sh
 
 fetch() {
 	local name sum urls url
@@ -58,6 +60,42 @@ musl() {
 	make -s -j"$JOBS"
 	make -s install
 	make -s -C "$SRC"/linux-6*/ headers_install INSTALL_HDR_PATH="$PRE/musl"
+}
+
+# ---- shared libraries, for programs from elsewhere ----
+# Candor itself does not use them. What is built here goes to $SYS, which looks
+# like the root of a system; image() takes from it what programs need to run.
+
+glibc() {
+	rm -rf "$SYS" "$SRC/glibc-build" "$LIBS"
+	# the compiler finds lib64 only by way of lib, so that has to exist too
+	mkdir -p "$SYS"/lib "$SYS/usr/lib" "$SRC/glibc-build" && cd "$SRC/glibc-build"
+	make -s -C "$SRC"/linux-6*/ headers_install INSTALL_HDR_PATH="$SYS/usr"
+	"$(echo "$SRC"/glibc-2*/configure)" -q --prefix=/usr --libdir=/usr/lib64 libc_cv_slibdir=/usr/lib64 libc_cv_rtlddir=/lib64 \
+		--with-headers="$SYS/usr/include" --enable-kernel=6.1 --enable-stack-protector=strong --enable-bind-now \
+		--disable-werror --disable-nscd --disable-build-nscd --disable-profile --without-selinux \
+		CFLAGS="-O2 -g0" MAKEINFO=: > /dev/null
+	make -s -j"$JOBS"
+	make -s install DESTDIR="$SYS"
+}
+
+# The host's compiler could build the rest, but the libraries that come with a
+# compiler (for C++ above all) are needed from source too.
+gcc() {
+	local d
+	for d in gmp mpfr mpc; do ln -sfn "$(echo "$SRC"/$d-[0-9]*)" "$(echo "$SRC"/gcc-1*)/$d"; done
+	rm -rf "$SRC/gcc-build" "$PRE/gcc"
+	mkdir -p "$SRC/gcc-build" "$PRE/gcc/bin" && cd "$SRC/gcc-build"
+	for d in ar as ld nm objcopy objdump ranlib readelf strip; do ln -s "$(command -v $d)" "$PRE/gcc/bin/$HOSTED-$d"; done
+	PATH=$PRE/gcc/bin:$PATH "$(echo "$SRC"/gcc-1*/configure)" -q --target=$HOSTED --prefix="$PRE/gcc" --with-sysroot="$SYS" \
+		--enable-languages=c,c++ --disable-bootstrap --disable-multilib --disable-nls --disable-libsanitizer --disable-libssp \
+		--disable-libquadmath --disable-libvtv --disable-libitm --disable-gcov --disable-lto --enable-default-pie \
+		--enable-default-ssp --with-system-zlib=no CFLAGS="-O1 -g0" CXXFLAGS="-O1 -g0" \
+		CFLAGS_FOR_TARGET="-O2 -g0" CXXFLAGS_FOR_TARGET="-O2 -g0" MAKEINFO=: > /dev/null
+	PATH=$PRE/gcc/bin:$PATH make -s -j"$JOBS"
+	PATH=$PRE/gcc/bin:$PATH make -s install
+	cp -P "$PRE/gcc/$HOSTED"/lib64/{libgcc_s,libstdc++,libatomic,libgomp}.so* "$SYS/usr/lib64/"
+	rm -f "$SYS"/usr/lib64/*.py
 }
 
 busybox() {
@@ -156,7 +194,6 @@ image() {
 	install -m755 "$OUT/busybox" "$r/bin/busybox"
 	while read -r l; do ln -sf busybox "$r/bin/${l##*/}"; done < "$OUT/busybox.links"
 	install -m755 "$OUT/candor" "$r/bin/candor"
-	ln -s ../bin "$r/usr/bin" # where many scripts look for things
 	local a
 	for a in $("$OUT/candor" --list); do ln -sf candor "$r/bin/$a"; done
 	ln -sf ../bin/candor "$r/sbin/init"
@@ -165,10 +202,12 @@ image() {
 	install -m755 "$OUT/wpa_supplicant" "$r/sbin/"
 	ln -s ../bin/busybox "$r/sbin/modprobe" # where the kernel looks for it
 	drivers "$r"
+	shared "$r"
 	ln -sf /run/resolv.conf "$r/etc/resolv.conf"
 	ln -sf /proc/mounts "$r/etc/mtab"
 	ln -s ../bin "$r/usr/bin"; ln -s ../sbin "$r/usr/sbin"
 	licences "$r/usr/share/licences"
+	shared_licences "$r/usr/share/licences"
 
 	# The boot loader, ready for the installer to put on a disk.
 	local g=$PRE/grub b=$r/usr/lib/candor/boot
@@ -271,6 +310,8 @@ if [ $# = 0 ]; then
 	# these do not depend on each other
 	pids=(); for s in kernel busybox e2fsprogs grub wifi userland; do step $s & pids+=($!); done
 	for p in "${pids[@]}"; do wait "$p"; done
+	# and what programs from elsewhere need, one after the other
+	step glibc; step gcc; step libraries
 	step image; step iso
 else
 	for s in "$@"; do step "$s"; done

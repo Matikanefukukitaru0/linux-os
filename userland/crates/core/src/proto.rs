@@ -50,6 +50,8 @@ pub enum ToSteward {
     Sleep,
     Brightness(f32),
     Wifi(WifiAsk),
+    /// Open the AppImage that this app has open as this file.
+    OpenImage { fd: i32 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,6 +67,8 @@ pub enum FromSteward {
     /// Please close this app's windows politely.
     CloseWindows(String),
     ShowNetworks,
+    /// The folder where the image is open now, or why it is not.
+    Image(Result<String, String>),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -89,6 +93,9 @@ pub struct AppState {
     pub run: RunState,
     /// Its window is the one in use.
     pub front: bool,
+    /// Was opened a while ago, and has not shown a window yet.
+    #[serde(default)]
+    pub starting: bool,
     pub slowed: bool,
     /// Processor use, in cores.
     pub cpu: f32,

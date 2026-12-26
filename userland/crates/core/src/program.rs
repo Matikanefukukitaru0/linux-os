@@ -2,11 +2,13 @@
 //! since a name can say anything. What cannot run gets a reason.
 
 use crate::why::{self, Level};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, PartialEq)]
 pub struct Program {
@@ -33,17 +35,34 @@ pub enum Run {
     Itself,
     /// This reads it: a program and what comes before the file's name.
     With(Vec<String>),
+    /// An AppImage: it has to be opened first, and is then run from inside.
+    Image,
+    /// An AppImage that is open in this folder.
+    Inside(String),
 }
 
-const NO_LIBRARIES: &str = "It counts on shared libraries: parts that many programs have in common, and that its maker expects the system to bring. Candor does not have them.";
-const LOOK_FOR: &str = "If its maker offers a Linux version marked “static” or “musl”, that one brings everything with it and can run here.";
+const LOOK_FOR: &str = "If its maker offers it for Linux, as an AppImage or a “64-bit” or “x86_64” download, that one can probably run here.";
+const X11: &str = "It seems to be made for X11, the older way to show windows on Linux. Candor only has the newer one, Wayland, so it may say that it cannot find a display.";
+
+/// The libraries that Candor has.
+const LIBRARIES: &str = "/usr/lib64";
 
 /// What kind of program this file is, or `None` if it is not one.
 pub fn identify(path: &Path) -> Option<Program> {
     // anything else, such as a pipe, might keep us waiting for ever
+    let mut p = look(path)?;
+    if p.answer == Answer::Yes(Run::Itself) && only_x11(path) {
+        p.answer = Answer::Perhaps(Run::Itself, X11.into());
+    }
+    Some(p)
+}
+
+fn look(path: &Path) -> Option<Program> {
     let m = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
     let name = path.file_name()?.to_string_lossy().into_owned();
-    examine(&name, &mut File::open(path).ok()?, m.len(), &|p| Path::new(p).exists())
+    let real = std::fs::canonicalize(path).unwrap_or(path.into());
+    let around = Around { there: &|p| Path::new(p).exists(), load: &load, here: real.parent()?.to_string_lossy().into_owned() };
+    examine(&name, &mut File::open(path).ok()?, m.len(), &around)
 }
 
 /// A quick look for lists of files: an icon with its colour, and whether it
@@ -51,11 +70,11 @@ pub fn identify(path: &Path) -> Option<Program> {
 pub fn glance(path: &Path) -> Option<(&'static str, u32, bool)> {
     let grey = Some(("app-window", 0x8A93A3, false));
     match extension(&path.to_string_lossy()).as_str() {
-        "exe" | "msi" | "msix" | "bat" | "cmd" | "ps1" | "com" | "deb" | "rpm" | "flatpak" | "flatpakref" | "snap" | "apk" | "jar" | "appimage" | "dmg" => return grey,
+        "exe" | "msi" | "msix" | "bat" | "cmd" | "ps1" | "com" | "deb" | "rpm" | "flatpak" | "flatpakref" | "snap" | "apk" | "jar" | "dmg" => return grey,
         "txt" | "md" | "csv" | "log" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf" | "mp3" | "mp4" | "zip" | "gz" | "xz" | "html" | "json" | "part" => return None,
         _ => {}
     }
-    let p = identify(path)?;
+    let p = look(path)?;
     let icon = if p.text { "terminal" } else { "app-window" };
     Some(if matches!(p.answer, Answer::No(_)) { (icon, 0x8A93A3, false) } else { (icon, if p.text { 0x3E8E7E } else { 0x2B8A9E }, true) })
 }
@@ -86,7 +105,7 @@ fn no(kind: &str, why: &str) -> Option<Program> {
     Some(Program { kind: kind.into(), facts: vec![], text: false, answer: Answer::No(why.into()) })
 }
 
-fn examine(name: &str, f: &mut dyn Source, len: u64, there: &dyn Fn(&str) -> bool) -> Option<Program> {
+fn examine(name: &str, f: &mut dyn Source, len: u64, around: &Around) -> Option<Program> {
     let b = part(f, 0, 4096);
     let ext = extension(name);
     let system = |whose: &str| format!("Programs are made for one system, and speak its language. This one was made for {whose}, so Candor cannot run it. {LOOK_FOR}");
@@ -94,9 +113,9 @@ fn examine(name: &str, f: &mut dyn Source, len: u64, there: &dyn Fn(&str) -> boo
         format!("A package holds one program and relies on {whose} for the rest that it needs. Candor is not built from packages, so there is nothing it could be added to. {LOOK_FOR}")
     };
     match b.as_slice() {
-        [0x7F, b'E', b'L', b'F', ..] => return elf(&b, f, len, there),
+        [0x7F, b'E', b'L', b'F', ..] => return elf(&b, f, len, around),
         [b'M', b'Z', ..] => return windows(&b, f, &system("Windows")),
-        [b'#', b'!', ..] if !matches!(ext.as_str(), "txt" | "md") => return script(&b, there),
+        [b'#', b'!', ..] if !matches!(ext.as_str(), "txt" | "md") => return script(&b, around.there),
         [0xCF | 0xCE, 0xFA, 0xED, 0xFE, ..] => return no("Mac program", &system("the Mac")),
         // Java's files begin the same way, but have a larger number there
         [0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, n, ..] if *n < 45 => return no("Mac program", &system("the Mac")),
@@ -137,7 +156,7 @@ fn examine(name: &str, f: &mut dyn Source, len: u64, there: &dyn Fn(&str) -> boo
 
 // ---- Linux ----
 
-fn elf(b: &[u8], f: &mut dyn Source, len: u64, there: &dyn Fn(&str) -> bool) -> Option<Program> {
+fn elf(b: &[u8], f: &mut dyn Source, len: u64, around: &Around) -> Option<Program> {
     let wide = b.get(4) == Some(&2);
     let machine = if b.get(5) == Some(&2) { num(b, 19, 1) } else { num(b, 18, 2) };
     let bits = if wide { "64-bit" } else { "32-bit" };
@@ -156,78 +175,274 @@ fn elf(b: &[u8], f: &mut dyn Source, len: u64, there: &dyn Fn(&str) -> bool) -> 
     if let Some(who) = processor {
         p.kind = "Linux program for other processors".into();
         p.answer = Answer::No(format!(
-            "It was made for {who}. This PC's processor does not understand a word of it. The version you need is called “x86_64” or “amd64”, and has to be marked “static” or “musl” as well."
+            "It was made for {who}. This PC's processor does not understand a word of it. The version you need is called “x86_64” or “amd64”."
         ));
         return Some(p);
     }
 
-    // where its pieces are: (type, offset, address, size in the file)
-    let (at, size, n) = if wide { (num(b, 32, 8), num(b, 54, 2), num(b, 56, 2)) } else { (num(b, 28, 4), num(b, 42, 2), num(b, 44, 2)) };
-    let table = part(f, at, (size * n.min(256)) as usize);
-    let pieces: Vec<(u64, u64, u64, u64)> = table
-        .chunks_exact((size as usize).max(32))
-        .map(|h| if wide { (num(h, 0, 4), num(h, 8, 8), num(h, 16, 8), num(h, 32, 8)) } else { (num(h, 0, 4), num(h, 4, 4), num(h, 8, 4), num(h, 16, 4)) })
-        .collect();
-    let find = |kind| pieces.iter().find(|x| x.0 == kind);
-    let kind = num(b, 16, 2);
-
-    let whole = !(matches!(kind, 2 | 3) && pieces.is_empty()) && pieces.iter().all(|x| x.0 != 1 || x.1.saturating_add(x.3) <= len);
-    if !whole {
+    let e = Elf::read(b, f, len);
+    if !e.whole {
         p.answer = Answer::No("Part of it is missing. It was probably not copied or downloaded to the end. Try that once more.".into());
         return Some(p);
     }
-    if b.get(8..11) == Some(b"AI\x02") || b.get(8..11) == Some(b"AI\x01") {
+    if b.get(8..10) == Some(b"AI") && matches!(b.get(10), Some(1 | 2)) {
         p.kind = "AppImage".into();
-        p.answer = Answer::No(format!("It has most of what it needs packed inside, but not all: the most basic shared libraries still have to come from the system, and Candor does not have them. {LOOK_FOR}"));
+        p.answer = match image_at(f) {
+            Some(_) => Answer::Yes(Run::Image),
+            None => Answer::No("It is an AppImage, but packed in a way that Candor cannot open. Its maker may offer another one.".into()),
+        };
         return Some(p);
     }
-
-    // what it says about itself to whoever loads it
-    let (mut names, mut soname, mut flags, mut strings) = (vec![], false, 0, 0);
-    if let Some(d) = find(2) {
-        let w = if wide { 8 } else { 4 };
-        for e in part(f, d.1, d.3.min(1 << 16) as usize).chunks_exact(2 * w) {
-            match (num(e, 0, w), num(e, w, w)) {
-                (0, _) => break,
-                (1, v) => names.push(v),
-                (5, v) => strings = v,
-                (14, _) => soname = true,
-                (0x6FFF_FFFB, v) => flags = v,
-                _ => {}
-            }
-        }
-    }
-    let interpreter = find(3).map(|i| {
-        let s = part(f, i.1, i.3.min(4096) as usize);
-        String::from_utf8_lossy(&s).trim_end_matches('\0').to_string()
-    });
-    let entry = if wide { num(b, 24, 8) } else { num(b, 24, 4) };
-    let pie = flags & 0x0800_0000 != 0;
-    if !matches!(kind, 2 | 3) || kind == 3 && interpreter.is_none() && !pie && (soname || entry == 0) {
+    if !e.starts {
         p.kind = "part of a Linux program".into();
         p.answer = Answer::No("It is not a program, but a part that programs use. There is nothing in it to start.".into());
         return Some(p);
     }
-    if let Some(i) = interpreter.filter(|i| !there(i)) {
-        p.answer = Answer::No(format!("{NO_LIBRARIES} {LOOK_FOR}"));
-        // from its address in memory to its place in the file
-        let base = pieces.iter().find(|x| x.0 == 1 && (x.2..x.2.saturating_add(x.3)).contains(&strings)).map(|x| strings - x.2 + x.1);
-        let mut libraries: Vec<String> = base
-            .iter()
-            .flat_map(|base| names.iter().take(200).map(move |n| base.saturating_add(*n)))
-            .map(|at| part(f, at, 128))
-            .map(|s| String::from_utf8_lossy(s.split(|c| *c == 0).next().unwrap_or(&[])).into_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
-        // every such program wants these, so the others say more
-        libraries.sort_by_key(|l| ["libc.", "ld-", "libm.", "libdl.", "libpthread.", "librt.", "libgcc_s."].iter().any(|c| l.starts_with(c)));
-        p.facts.push(match libraries.as_slice() {
-            [] => format!("It asks for {i}"),
-            l if l.len() <= 4 => format!("It asks for {}", l.join(", ")),
-            l => format!("It asks for {} and {} more", l[..3].join(", "), l.len() - 3),
+    let Some(loader) = &e.loader else { return Some(p) };
+    if !(around.there)(loader) {
+        p.answer = Answer::No(if wide {
+            format!("It counts on a kind of system that Candor is not, and asks for “{loader}”. {LOOK_FOR}")
+        } else {
+            format!("It counts on shared libraries: parts that many programs have in common. Candor has them for 64-bit programs only, and this is an older, 32-bit one. {LOOK_FOR}")
         });
+        return Some(p);
+    }
+    let found = e.gather(around);
+    if !found.missing.is_empty() {
+        let (what, own) = lacking(&found.missing);
+        let look = if own { " If there is an AppImage of it, look for that: those bring more along." } else { "" };
+        p.answer = Answer::No(format!("{what}{look}"));
+        p.facts.push(format!("Missing: {}", list(&found.missing, 6)));
+    } else if let Some((library, version)) = found.newer {
+        p.answer = Answer::No(format!("It was made for a newer Linux than this version of Candor. An older version of it may run, and so may this one once you have a newer Candor."));
+        p.facts.push(format!("It asks {library} for {version}"));
     }
     Some(p)
+}
+
+/// "a, b, c and 4 more"
+fn list(all: &[String], most: usize) -> String {
+    match all {
+        l if l.len() <= most => l.join(", "),
+        l => format!("{} and {} more", l[..most - 1].join(", "), l.len() - most + 1),
+    }
+}
+
+/// What it means that these libraries are not there, and whether there is
+/// hope that another version of the program brings them itself.
+fn lacking(missing: &[String]) -> (String, bool) {
+    let any = |names: &[&str]| missing.iter().any(|m| names.iter().any(|n| m.starts_with(n)));
+    if any(&["libGL.", "libGLX", "libEGL", "libOpenGL", "libGLES", "libGLU", "libvulkan"]) {
+        return ("It needs 3D graphics, which Candor cannot offer yet.".into(), false);
+    }
+    let what = if any(&["libX11", "libxcb"]) {
+        "the ones for X11, the older way to show windows"
+    } else if any(&["libQt", "libKF"]) {
+        "the Qt toolkit"
+    } else if any(&["libwebkit", "libjavascriptcore"]) {
+        "a web browser as a building block"
+    } else if any(&["libgtk-4", "libadwaita"]) {
+        "GTK 4 (Candor has GTK 3)"
+    } else if any(&["libpulse", "libpipewire", "libjack"]) {
+        "a sound system (Candor has only the simplest one, ALSA)"
+    } else {
+        "the ones listed below"
+    };
+    (format!("It needs parts that neither it nor Candor brings: {what}."), true)
+}
+
+/// What a program finds around it.
+struct Around<'a> {
+    there: &'a dyn Fn(&str) -> bool,
+    /// What a library at this path is like.
+    load: &'a dyn Fn(&str) -> Option<Arc<Elf>>,
+    /// The folder it is in.
+    here: String,
+}
+
+/// Looks at a library. Ours are looked at once, as every program wants them.
+fn load(path: &str) -> Option<Arc<Elf>> {
+    static OURS: Mutex<BTreeMap<String, Option<Arc<Elf>>>> = Mutex::new(BTreeMap::new());
+    let look = || {
+        let len = std::fs::metadata(path).ok().filter(|m| m.is_file())?.len();
+        let mut f = File::open(path).ok()?;
+        let b = part(&mut f, 0, 4096);
+        b.starts_with(b"\x7FELF").then(|| Arc::new(Elf::read(&b, &mut f, len)))
+    };
+    if !path.starts_with(LIBRARIES) {
+        return look();
+    }
+    let mut ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+    ours.entry(path.to_string()).or_insert_with(look).clone()
+}
+
+/// What a Linux program or library says about itself to whoever loads it.
+#[derive(Default)]
+struct Elf {
+    wide: bool,
+    whole: bool,
+    /// It can be started, rather than only be used by others.
+    starts: bool,
+    loader: Option<String>,
+    needs: Vec<String>,
+    /// Where to look for those first, and whether that goes for theirs too.
+    folders: Vec<String>,
+    handed_down: bool,
+    /// Versions that it wants, of which library, and versions that it has.
+    wants: Vec<(String, String)>,
+    has: Vec<String>,
+}
+
+#[derive(Default)]
+struct Found {
+    missing: Vec<String>,
+    newer: Option<(String, String)>,
+    names: BTreeSet<String>,
+}
+
+impl Elf {
+    fn read(b: &[u8], f: &mut dyn Source, len: u64) -> Elf {
+        let wide = b.get(4) == Some(&2);
+        let mut e = Elf { wide, ..Default::default() };
+        // where its pieces are: (type, offset, address, size in the file)
+        let (at, size, n) = if wide { (num(b, 32, 8), num(b, 54, 2), num(b, 56, 2)) } else { (num(b, 28, 4), num(b, 42, 2), num(b, 44, 2)) };
+        let table = part(f, at, (size * n.min(256)) as usize);
+        let pieces: Vec<(u64, u64, u64, u64)> = table
+            .chunks_exact((size as usize).max(32))
+            .map(|h| if wide { (num(h, 0, 4), num(h, 8, 8), num(h, 16, 8), num(h, 32, 8)) } else { (num(h, 0, 4), num(h, 4, 4), num(h, 8, 4), num(h, 16, 4)) })
+            .collect();
+        let find = |kind| pieces.iter().find(|x| x.0 == kind);
+        let kind = num(b, 16, 2);
+        e.whole = !(matches!(kind, 2 | 3) && pieces.is_empty()) && pieces.iter().all(|x| x.0 != 1 || x.1.saturating_add(x.3) <= len);
+        if !e.whole {
+            return e;
+        }
+
+        let (mut needs, mut folders, mut soname, mut flags, mut strings) = (vec![], vec![], false, 0, 0);
+        let (mut wants, mut has) = ((0, 0), (0, 0));
+        if let Some(d) = find(2) {
+            let w = if wide { 8 } else { 4 };
+            for t in part(f, d.1, d.3.min(1 << 16) as usize).chunks_exact(2 * w) {
+                let v = num(t, w, w);
+                match num(t, 0, w) {
+                    0 => break,
+                    1 => needs.push(v),
+                    5 => strings = v,
+                    14 => soname = true,
+                    15 if folders.is_empty() => (folders, e.handed_down) = (vec![v], true),
+                    29 => (folders, e.handed_down) = (vec![v], false),
+                    0x6FFF_FFFB => flags = v,
+                    0x6FFF_FFFC => has.0 = v,
+                    0x6FFF_FFFD => has.1 = v,
+                    0x6FFF_FFFE => wants.0 = v,
+                    0x6FFF_FFFF => wants.1 = v,
+                    _ => {}
+                }
+            }
+        }
+        e.loader = find(3).map(|i| {
+            let s = part(f, i.1, i.3.min(4096) as usize);
+            String::from_utf8_lossy(&s).trim_end_matches('\0').to_string()
+        });
+        let entry = if wide { num(b, 24, 8) } else { num(b, 24, 4) };
+        let pie = flags & 0x0800_0000 != 0;
+        e.starts = kind == 2 || kind == 3 && (e.loader.is_some() || pie || !soname && entry != 0);
+
+        // from an address in memory to the place in the file
+        let place = |a: u64| pieces.iter().find(|x| x.0 == 1 && (x.2..x.2.saturating_add(x.3)).contains(&a)).map(|x| a - x.2 + x.1);
+        let Some(base) = place(strings) else { return e };
+        let mut text = |at: u64| {
+            let s = part(f, base.saturating_add(at), 512);
+            String::from_utf8_lossy(s.split(|c| *c == 0).next().unwrap_or(&[])).into_owned()
+        };
+        e.needs = needs.into_iter().take(300).map(&mut text).filter(|s| !s.is_empty()).collect();
+        e.folders = folders.into_iter().map(&mut text).flat_map(|s| s.split(':').map(String::from).collect::<Vec<_>>()).filter(|s| !s.is_empty()).collect();
+
+        // lists within a list, each entry saying how far it is to the next
+        if let Some(at) = place(wants.0).filter(|_| wants.1 > 0) {
+            let t = part(f, at, 1 << 16);
+            let mut o = 0;
+            for _ in 0..wants.1.min(200) {
+                let mut x = o + num(&t, o + 8, 4) as usize;
+                let library = num(&t, o + 4, 4);
+                for _ in 0..num(&t, o + 2, 2) {
+                    // some can be done without
+                    if num(&t, x + 4, 2) & 2 == 0 {
+                        e.wants.push((library.to_string(), num(&t, x + 8, 4).to_string()));
+                    }
+                    x += num(&t, x + 12, 4) as usize;
+                }
+                o += num(&t, o + 12, 4) as usize;
+            }
+        }
+        let mut names = vec![];
+        if let Some(at) = place(has.0).filter(|_| has.1 > 0) {
+            let t = part(f, at, 1 << 17);
+            let mut o = 0;
+            for _ in 0..has.1.min(2000) {
+                names.push(num(&t, o + num(&t, o + 12, 4) as usize, 4));
+                o += num(&t, o + 16, 4) as usize;
+            }
+        }
+        let mut text = |at: u64| {
+            let s = part(f, base.saturating_add(at), 128);
+            String::from_utf8_lossy(s.split(|c| *c == 0).next().unwrap_or(&[])).into_owned()
+        };
+        for (l, v) in &mut e.wants {
+            (*l, *v) = (text(l.parse().unwrap_or(0)), text(v.parse().unwrap_or(0)));
+        }
+        e.has = names.into_iter().map(text).collect();
+        e
+    }
+
+    /// Look for everything it needs, and what that needs, where the system
+    /// would look for it.
+    fn gather(&self, around: &Around) -> Found {
+        let expand = |folders: &[String], here: &str| folders.iter().map(|f| f.replace("${ORIGIN}", here).replace("$ORIGIN", here)).collect::<Vec<_>>();
+        let mut found = Found::default();
+        // (what is needed, folders to look in)
+        let mut open: VecDeque<(String, Vec<String>, Vec<String>)> = VecDeque::new();
+        let mut wants = self.wants.clone();
+        let mut has: BTreeMap<String, Arc<Elf>> = BTreeMap::new();
+        let own = expand(&self.folders, &around.here);
+        let down = if self.handed_down { own.clone() } else { vec![] };
+        open.extend(self.needs.iter().map(|n| (n.clone(), own.clone(), down.clone())));
+        while let Some((name, folders, down)) = open.pop_front() {
+            if found.names.len() > 1000 || !found.names.insert(name.clone()) {
+                continue;
+            }
+            let places = if name.contains('/') { vec![name.clone()] } else { folders.iter().map(|d| format!("{d}/{name}")).chain([format!("{LIBRARIES}/{name}"), format!("/lib64/{name}")]).collect() };
+            let Some((at, lib)) = places.into_iter().find_map(|p| (around.load)(&p).filter(|l| l.wide == self.wide).map(|l| (p, l))) else {
+                found.missing.push(name);
+                continue;
+            };
+            let here = at.rsplit_once('/').map_or("", |x| x.0);
+            let mut look = expand(&lib.folders, here);
+            let mut next = down.clone();
+            if lib.handed_down {
+                next.extend(look.clone());
+            }
+            look.extend(down);
+            open.extend(lib.needs.iter().map(|n| (n.clone(), look.clone(), next.clone())));
+            wants.extend(lib.wants.iter().cloned());
+            has.insert(name, lib);
+        }
+        found.newer = wants.into_iter().find(|(l, v)| has.get(l).is_some_and(|x| !x.has.is_empty() && !x.has.contains(v)));
+        found
+    }
+}
+
+/// Where in an AppImage its contents begin: right after the program that is
+/// at its front.
+pub fn image_at(f: &mut (impl Read + Seek + ?Sized)) -> Option<u64> {
+    let mut b = [0; 64];
+    f.seek(SeekFrom::Start(0)).ok()?;
+    f.read_exact(&mut b).ok()?;
+    let at = if b[4] == 2 { num(&b, 40, 8).checked_add(num(&b, 58, 2) * num(&b, 60, 2)) } else { Some(num(&b, 32, 4) + num(&b, 46, 2) * num(&b, 48, 2)) }?;
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut m = [0; 4];
+    f.read_exact(&mut m).ok()?;
+    (b.starts_with(b"\x7FELF") && &m == b"hsqs").then_some(at)
 }
 
 /// A script says in its first line what should read it.
@@ -264,10 +479,6 @@ fn script(b: &[u8], there: &dyn Fn(&str) -> bool) -> Option<Program> {
         _ if windows => Answer::No("Its lines end the way Windows ends them, with one sign too many for what should read it here. It needs to be saved with Linux line endings.".into()),
         (Some(p), _) => Answer::Yes(with(p)),
         (None, "sh" | "ash" | "dash") => Answer::Yes(with("/bin/sh".into())),
-        (None, "bash") => Answer::Perhaps(
-            with("/bin/sh".into()),
-            "It was written for Bash. Candor has a smaller shell that understands most of the same commands, but not all. If it stops halfway, that is probably why.".into(),
-        ),
         _ => Answer::No(format!("{language} programs need {language} to run them, and Candor does not have it. You can read this one in Notepad.")),
     };
     Some(Program { kind, facts: vec![], text: true, answer })
@@ -331,9 +542,57 @@ fn version_word(r: &[u8], key: &str) -> Option<String> {
 
 // ---- running it ----
 
-/// Whether a program may open a window of its own. Those that can do so have
-/// to look for the desktop by this name.
-pub fn knows_windows(path: &Path) -> bool {
+/// The libraries that a program uses, as far as it says so.
+fn uses(path: &Path) -> BTreeSet<String> {
+    let Some(e) = load(&path.to_string_lossy()) else { return BTreeSet::new() };
+    let real = std::fs::canonicalize(path).unwrap_or(path.into());
+    e.gather(&Around { there: &|_| true, load: &load, here: real.parent().unwrap_or(Path::new("/")).to_string_lossy().into_owned() }).names
+}
+
+const WAYLAND: [&str; 3] = ["libwayland-client.so.0", "libgtk-3.so.0", "libgdk-3.so.0"];
+
+fn only_x11(path: &Path) -> bool {
+    // Reading a big one to the end would take longer than anyone wants to wait
+    // for a question. If it is one of these, it says so when it gives up.
+    if std::fs::metadata(path).map_or(0, |m| m.len()) > 30 << 20 {
+        return false;
+    }
+    let u = uses(path);
+    ["libX11.so.6", "libxcb.so.1"].iter().any(|l| u.contains(*l)) && !WAYLAND.iter().any(|l| u.contains(*l)) && !mentions(path)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Windows {
+    No,
+    /// It can tell whether there is a desktop, as some text programs also do.
+    Maybe,
+    Yes,
+}
+
+/// Whether a program may open a window of its own.
+pub fn knows_windows(path: &Path, how: &Run) -> Windows {
+    match how {
+        Run::With(_) => return Windows::No,
+        Run::Image | Run::Inside(_) => return Windows::Yes,
+        Run::Itself => {}
+    }
+    let shows = |p: &Path| uses(p).iter().any(|l| WAYLAND.contains(&l.as_str()) || l == "libX11.so.6" || l == "libxcb.so.1");
+    // Many are only a small starter for a library that lies beside it.
+    let beside = || {
+        let Some(dir) = path.parent().and_then(|d| std::fs::read_dir(d).ok()) else { return false };
+        dir.flatten().take(500).map(|e| e.path()).filter(|p| extension(&p.to_string_lossy()) == "so").take(60).any(|p| shows(&p))
+    };
+    if shows(path) || load(&path.to_string_lossy()).is_some_and(|e| e.loader.is_some()) && beside() {
+        Windows::Yes
+    } else if mentions(path) {
+        Windows::Maybe
+    } else {
+        Windows::No
+    }
+}
+
+/// Those that open windows without help have to look for the desktop by this name.
+fn mentions(path: &Path) -> bool {
     let name = b"WAYLAND_DISPLAY";
     let Ok(mut f) = File::open(path) else { return false };
     let mut b = vec![0; 1 << 18];
@@ -381,7 +640,8 @@ pub fn command(path: &Path, run: &Run) -> Vec<String> {
     let file = path.to_string_lossy().into_owned();
     match run {
         Run::With(w) => w.iter().cloned().chain([file]).collect(),
-        Run::Itself => {
+        Run::Inside(dir) => vec![format!("{dir}/AppRun")],
+        Run::Itself | Run::Image => {
             if let Ok(m) = std::fs::metadata(path) {
                 let mode = m.permissions().mode();
                 if mode & 0o100 == 0 {
@@ -403,6 +663,26 @@ pub fn refused(errno: i32) -> &'static str {
         libc::EIO => "The disk it is on cannot be read.",
         _ => "It is damaged, or not a program after all.",
     }
+}
+
+/// What its last words mean, if they are known ones.
+pub fn hint(said: &str) -> Option<String> {
+    if let Some((_, l)) = said.split_once("error while loading shared libraries: ") {
+        let l = l.split(|c: char| c == ':' || c.is_whitespace()).next().unwrap_or(l).to_string();
+        return Some(format!("{} It asked for {l}.", lacking(std::slice::from_ref(&l)).0.replace(": the ones listed below", "")));
+    }
+    // Some go looking only once they run. That is what they stumbled over if it
+    // is among the last things they say.
+    let from = said.char_indices().rev().nth(400).map_or(0, |(i, _)| i);
+    if let Some((before, _)) = said[from..].rsplit_once(": cannot open shared object file") {
+        let l = before.rsplit(|c: char| c.is_whitespace() || "'\"`:(".contains(c)).next().unwrap_or("").to_string();
+        if l.contains(".so") {
+            return Some(format!("{} Shortly before the end it looked for {l}.", lacking(std::slice::from_ref(&l)).0.replace(": the ones listed below", "")));
+        }
+    }
+    let said = said.to_lowercase();
+    let display = ["cannot open display", "could not open display", "can't open display", "could not connect to display", "no display", "missing x server", "no x11 display", "x11 display variable"];
+    display.iter().any(|d| said.contains(d)).then(|| "It only knows X11, the older way to show windows on Linux. Candor has the newer one, Wayland.".into())
 }
 
 /// How it ended, in words, and how bad that is.
@@ -443,8 +723,14 @@ mod tests {
     use std::io::Cursor;
 
     fn look(name: &str, b: &[u8]) -> Option<Program> {
-        let there = |p: &str| ["/bin/sh", "/bin/awk"].contains(&p);
-        examine(name, &mut Cursor::new(b), b.len() as u64, &there)
+        beside(name, b, &[])
+    }
+
+    /// The same with libraries around it, by their full path.
+    fn beside(name: &str, b: &[u8], libraries: &[(&str, &[u8])]) -> Option<Program> {
+        let there = |p: &str| ["/bin/sh", "/bin/awk"].contains(&p) || p == "/lib64/ld-linux-x86-64.so.2" && !libraries.is_empty();
+        let load = |p: &str| libraries.iter().find(|l| l.0 == p).map(|l| Arc::new(Elf::read(l.1, &mut Cursor::new(l.1), l.1.len() as u64)));
+        examine(name, &mut Cursor::new(b), b.len() as u64, &Around { there: &there, load: &load, here: "/home/you/tool".into() })
     }
 
     fn why_not(p: Option<Program>) -> String {
@@ -487,18 +773,10 @@ mod tests {
         for (wide, machine) in [(true, 0x3E), (false, 3)] {
             let p = look("tool", &elf_file(2, machine, wide, &[(1, 0, 2048)])).unwrap();
             assert_eq!(p.answer, Answer::Yes(Run::Itself));
-            // one that asks for a loader and two libraries
-            let mut b = elf_file(3, machine, wide, &[(1, 0, 2048), (3, 1024, 28), (2, 1100, 128)]);
+            // one that counts on a loader that is not there
+            let mut b = elf_file(3, machine, wide, &[(1, 0, 2048), (3, 1024, 28)]);
             b[1024..1051].copy_from_slice(b"/lib64/ld-linux-x86-64.so.2");
-            let w = if wide { 8 } else { 4 };
-            for (i, (k, v)) in [(1, 1), (1, 11), (5, 1300)].into_iter().enumerate() {
-                put(&mut b, 1100 + i * 2 * w, k, w);
-                put(&mut b, 1100 + (i * 2 + 1) * w, v, w);
-            }
-            b[1301..1324].copy_from_slice(b"libc.so.6\0libgtk-3.so.0");
-            let p = look("tool", &b).unwrap();
-            assert_eq!(p.facts, ["It asks for libgtk-3.so.0, libc.so.6"]);
-            assert!(why_not(Some(p)).contains("shared libraries"));
+            assert!(why_not(look("tool", &b)).contains(if wide { "ld-linux" } else { "64-bit programs only" }));
         }
         assert!(why_not(look("tool", &elf_file(2, 0xB7, true, &[(1, 0, 2048)]))).contains("ARM"));
         assert!(why_not(look("tool", &elf_file(2, 0x3E, true, &[(1, 0, 9999)]))).contains("missing"));
@@ -506,6 +784,95 @@ mod tests {
         let mut image = elf_file(2, 0x3E, true, &[(1, 0, 2048)]);
         image[8..11].copy_from_slice(b"AI\x02");
         assert_eq!(look("x", &image).unwrap().kind, "AppImage");
+    }
+
+    /// A program or library with these entries for the loader: (tag, value).
+    /// A text as the value stands for its place among the strings.
+    fn dynamic(tags: &[(u64, &str)], wants: Option<(&str, &str)>, has: Option<&str>) -> Vec<u8> {
+        let mut b = elf_file(3, 0x3E, true, &[(1, 0, 2048), (3, 1024, 28), (2, 1100, 320)]);
+        b[1024..1051].copy_from_slice(b"/lib64/ld-linux-x86-64.so.2");
+        let mut end = 1501;
+        let mut text = |b: &mut Vec<u8>, t: &str| {
+            let at = end;
+            b[at..at + t.len()].copy_from_slice(t.as_bytes());
+            end += t.len() + 1;
+            at as u64 - 1500
+        };
+        let mut all = vec![(5, 1500)];
+        for (k, t) in tags {
+            all.push((*k, text(&mut b, t)));
+        }
+        if let Some((l, v)) = wants {
+            all.extend([(0x6FFF_FFFE, 1440), (0x6FFF_FFFF, 1)]);
+            let (l, v) = (text(&mut b, l), text(&mut b, v));
+            for (at, n, x) in [(2, 2, 1), (4, 4, l), (8, 4, 16), (24, 4, v)] {
+                put(&mut b, 1440 + at, x, n);
+            }
+        }
+        if let Some(v) = has {
+            all.extend([(0x6FFF_FFFC, 1472), (0x6FFF_FFFD, 1)]);
+            let v = text(&mut b, v);
+            put(&mut b, 1472 + 12, 20, 4);
+            put(&mut b, 1472 + 20, v, 4);
+        }
+        for (i, (k, v)) in all.into_iter().enumerate() {
+            put(&mut b, 1100 + i * 16, k, 8);
+            put(&mut b, 1108 + i * 16, v, 8);
+        }
+        b
+    }
+
+    #[test]
+    fn shared_libraries_are_looked_for_where_the_system_would() {
+        let libc = dynamic(&[(14, "libc.so.6")], None, Some("GLIBC_2.44"));
+        let ours: (&str, &[u8]) = ("/usr/lib64/libc.so.6", &libc);
+        let yes = Answer::Yes(Run::Itself);
+        assert_eq!(beside("x", &dynamic(&[(1, "libc.so.6")], None, None), &[ours]).unwrap().answer, yes);
+
+        // one that lies beside the program, and needs another itself
+        let own = dynamic(&[(1, "libdeep.so")], None, None);
+        let deep = dynamic(&[(1, "libc.so.6")], None, None);
+        let x = dynamic(&[(1, "libown.so"), (29, "$ORIGIN/lib")], None, None);
+        let p = beside("x", &x, &[ours, ("/home/you/tool/lib/libown.so", &own)]).unwrap();
+        assert_eq!(p.facts, ["Missing: libdeep.so"]);
+        // the newer kind of note about folders is not handed down, the older is
+        let both: [(&str, &[u8]); 3] = [ours, ("/home/you/tool/lib/libown.so", &own), ("/home/you/tool/lib/libdeep.so", &deep)];
+        assert!(matches!(beside("x", &x, &both).unwrap().answer, Answer::No(_)));
+        let x = dynamic(&[(1, "libown.so"), (15, "$ORIGIN/lib")], None, None);
+        assert_eq!(beside("x", &x, &both).unwrap().answer, yes);
+
+        let p = beside("x", &dynamic(&[(1, "libc.so.6"), (1, "libGL.so.1")], None, None), &[ours]);
+        assert!(why_not(p).contains("3D graphics"));
+        for (version, runs) in [("GLIBC_2.44", true), ("GLIBC_2.99", false)] {
+            let p = beside("x", &dynamic(&[(1, "libc.so.6")], Some(("libc.so.6", version)), None), &[ours]).unwrap();
+            assert_eq!(p.answer == yes, runs, "{version}");
+            assert_eq!(p.facts.len(), !runs as usize);
+        }
+    }
+
+    #[test]
+    fn appimages_are_opened() {
+        let mut b = elf_file(2, 0x3E, true, &[(1, 0, 2048)]);
+        b[8..11].copy_from_slice(b"AI\x02");
+        assert!(why_not(look("x", &b)).contains("packed in a way"));
+        put(&mut b, 40, 2048 - 64, 8);
+        put(&mut b, 58, 64, 2);
+        put(&mut b, 60, 1, 2);
+        b.extend(b"hsqs....");
+        let p = look("x", &b).unwrap();
+        assert_eq!((p.kind.as_str(), p.answer), ("AppImage", Answer::Yes(Run::Image)));
+    }
+
+    #[test]
+    fn known_last_words_are_explained() {
+        let h = hint("krita: error while loading shared libraries: libGL.so.1: cannot open shared object file: No such file").unwrap();
+        assert!(h.contains("3D graphics") && h.ends_with("libGL.so.1."), "{h}");
+        assert_eq!(hint("x: error while loading shared libraries: libfoo.so.3: cannot").unwrap(), "It needs parts that neither it nor Candor brings. It asked for libfoo.so.3.");
+        assert!(hint("Gtk-WARNING: cannot open display: ").unwrap().contains("X11"));
+        let h = hint("implib-gen: libEGL.so.1: failed to load library 'libEGL.so.1' via dlopen: libEGL.so.1: cannot open shared object file: No such file or directory\nIt: Assertion `0' failed.").unwrap();
+        assert!(h.contains("3D") && h.ends_with("it looked for libEGL.so.1."), "{h}");
+        assert_eq!(hint(&format!("cannot load libEGL.so.1: cannot open shared object file\n{}", "it goes on without. ".repeat(30))), None);
+        assert_eq!(hint("all is well"), None);
     }
 
     #[test]
@@ -525,7 +892,7 @@ mod tests {
         assert_eq!(run("#!/bin/sh\necho"), Answer::Yes(sh(&[])));
         assert_eq!(run("#! /usr/bin/env sh -e\necho"), Answer::Yes(sh(&["-e"])));
         assert_eq!(run("#!/usr/bin/awk -f\n"), Answer::Yes(Run::With(vec!["/bin/awk".into(), "-f".into()])));
-        assert!(matches!(run("#!/usr/bin/env bash\n"), Answer::Perhaps(r, _) if r == sh(&[])));
+        assert!(matches!(run("#!/usr/bin/env bash\n"), Answer::No(w) if w.contains("does not have it")));
         assert!(matches!(run("#!/usr/bin/env -S python3.11 -u\n"), Answer::No(w) if w.starts_with("Python programs")));
         assert!(matches!(run("#!/bin/sh\r\necho\r\n"), Answer::No(w) if w.contains("Windows")));
         assert_eq!(look("x.sh", b"echo hi\n").unwrap().answer, Answer::Yes(sh(&[])));
@@ -619,7 +986,7 @@ mod tests {
                 b[at..at + 15].copy_from_slice(b"WAYLAND_DISPLAY");
             }
             std::fs::write(&p, b).unwrap();
-            assert_eq!(knows_windows(&p), there, "{at}");
+            assert_eq!(knows_windows(&p, &Run::Itself) == Windows::Maybe, there, "{at}");
         }
         std::fs::remove_file(&p).unwrap();
     }

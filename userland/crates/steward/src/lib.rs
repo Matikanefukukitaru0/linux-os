@@ -5,6 +5,7 @@
 mod apps;
 mod diary;
 mod drives;
+mod images;
 mod install;
 mod measure;
 mod net;
@@ -42,6 +43,7 @@ pub enum Done {
     Reclaimed,
     Wifi(Box<candor_core::net::Wifi>),
     Reached { round: u32, reach: candor_core::net::Reach },
+    Image { app: String, folder: Result<String, String> },
 }
 
 /// How helper threads reach the main loop.
@@ -76,6 +78,7 @@ struct Steady {
 
 struct Steward {
     clients: Vec<Client>,
+    bell: Bell,
     apps: Apps,
     drives: Drives,
     meter: Meter,
@@ -114,6 +117,7 @@ pub fn run() -> ! {
 
     let mut s = Steward {
         clients: Vec::new(),
+        bell: bell.clone(),
         apps: Apps::adopt(bell.clone()),
         drives: Drives::new(bell.clone()),
         meter: Meter::new(),
@@ -354,6 +358,16 @@ impl Steward {
                     self.clients[i].link.send(&FromSteward::InstallEnd { error });
                 }
             }
+            ToSteward::OpenImage { fd } => {
+                let (pid, bell) = (sys::peer(self.clients[i].link.fd()), self.bell.clone());
+                if let Some(app) = self.clients[i].app.clone() {
+                    // it may lie on a slow stick
+                    std::thread::spawn(move || {
+                        let folder = images::open(pid, fd, &app);
+                        bell.ring(Done::Image { app, folder });
+                    });
+                }
+            }
             ToSteward::PowerOff => sys::ask_init(libc::SIGUSR1),
             ToSteward::Restart => sys::ask_init(libc::SIGUSR2),
             ToSteward::Sleep => {
@@ -407,6 +421,11 @@ impl Steward {
                 self.offer_networks();
             }
             Done::Reached { round, reach } => self.net.reached(round, reach),
+            Done::Image { app, folder } => {
+                for c in self.clients.iter_mut().filter(|c| c.app.as_ref() == Some(&app)) {
+                    c.link.send(&FromSteward::Image(folder.clone()));
+                }
+            }
         }
         self.show(true);
     }

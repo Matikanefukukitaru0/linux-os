@@ -39,7 +39,8 @@ One file means one copy in memory. An empty Notepad adds about 3 MB.
 | core | what they share: the reasoning behind "Why?", the protocol, keyboards, copying files | `userland/crates/core` |
 
 From others, built from source by `build.sh`: Linux 6.18 LTS, BusyBox, musl,
-e2fsprogs, GRUB and, for Wi-Fi, wpa_supplicant with OpenSSL and libnl. The firmware for
+e2fsprogs, GRUB and, for Wi-Fi, wpa_supplicant with OpenSSL and libnl. For programs from
+elsewhere, glibc and [about 50 shared libraries](#the-shared-libraries). The firmware for
 Wi-Fi cards comes ready-made from linux-firmware, as their makers publish it.
 
 The system is a single compressed, read-only file. It cannot be half updated or slowly
@@ -136,6 +137,13 @@ What to know about it:
 - What a file is, is read from its contents and not from its name (`core/src/program.rs`): which
   system and processor it was made for, whether it needs shared libraries and which, which
   interpreter a script asks for. Files, the desktop, Start, `open` and `what` all ask there.
+- For a program that uses shared libraries, Candor looks for each of them where the system's
+  loader would (the folders that the program names, then the system's own), and for what
+  those need in turn, and compares the versions asked for with those that are there. So
+  "Missing: libGL.so.1" is a finding, not a guess, and it is there before you start anything.
+- An AppImage is a small program with a filesystem behind it. The steward mounts that
+  filesystem, read-only and without any special rights for what is in it, for as long as the program
+  runs (`steward/src/images.rs`). Nothing is unpacked, and only what is used is read.
 - A "yes" is remembered on the file itself, together with its size and the time it was last
   changed. If either changes, you are asked again. Sticks have no room for such a note, so
   you are asked every time.
@@ -144,8 +152,41 @@ What to know about it:
   the diary tell about it, as with Candor's own apps.
 - Its window goes by its own title, but always with the sign for programs from elsewhere,
   even if it claims to be, say, Settings.
+- If a program ends because it found a library or a display missing, its last words are
+  translated, instead of only shown.
+- A window that does not answer for 3 seconds is said to be stuck. Big programs from elsewhere
+  often do not listen while they load, so in its first minute such a window has 20 seconds, and
+  every new picture in it counts as an answer.
 - Such a program has the same rights as any app here (see [Security](#security-plainly)). The question before
   the first run is the only hurdle.
+
+### The shared libraries
+
+Which ones, was decided by counting: `tools/library-survey.py` went through the downloads of 19
+popular programs (browsers, editors, chat, games, graphics) and listed what they expect
+from the system and do not bring along. What several of them want is there: glibc and the C++ runtime,
+GLib, GTK 3 with what it draws and writes with, the X11 and Wayland client libraries,
+fonts, NSS, CUPS, ALSA, D-Bus and udev as libraries, and a few small ones. With them come some
+things that programs look for: certificates (Mozilla's list), time zones, text encodings,
+the fonts, a list of file types, a keyboard, and Bash for their start scripts.
+
+`tools/libraries.sh` builds all of it from the makers' sources, with a compiler that `build.sh`
+builds first, so nothing is taken from the system that you build on. Candor's own apps use none of it. The
+libraries take room on the disk, but no memory until a program asks for them.
+
+Not there on purpose, for now: 3D graphics (OpenGL, Vulkan), a sound server, X11 itself,
+and libraries for 32-bit programs.
+
+What that comes to, tried with the makers' own downloads in the emulator:
+
+| Program | Result |
+|---|---|
+| Firefox, Visual Studio Code, Inkscape | work |
+| Google Chrome for Testing | works, also with a web page; the usual Chrome only comes as .deb or .rpm |
+| Deno | works |
+| GIMP | works; its first start is long, because it asks each of its plug-ins once |
+| Krita, Kdenlive, Telegram, Sublime Text | need 3D graphics, and Candor says so |
+| Zed | ends without a word, probably for lack of 3D graphics |
 
 ## What was measured
 
@@ -153,7 +194,7 @@ In QEMU without hardware help (a slow, emulated PC), by `tests/run.py`:
 
 | What | Result |
 |---|---|
-| Image | 71 MB, of which 46 MB firmware and 6 MB drivers for Wi-Fi |
+| Image | 95 MB, of which 46 MB firmware and 6 MB drivers for Wi-Fi, and 23 MB shared libraries and what belongs to them |
 | Memory in use at the desktop, on a PC with 256 MB | 26 to 32 MB |
 | From switching on to the desktop, installed on a disk | 9 to 10 s (BIOS), 13 to 15 s (UEFI) |
 | Processor use when idle | about 1 % of one emulated core |
@@ -210,5 +251,7 @@ anyone, so that the root shell is gone.
   apps. It could also mark another program as allowed. Only the Install app can ask for a disk to be erased.
 - Sticks are mounted so that programs on them cannot gain rights. Other systems'
   partitions are opened read-only.
+- The filesystem inside an AppImage is read by the kernel itself. A file made to exploit a mistake
+  there could gain more rights than a program should have, as a manipulated stick could anywhere.
 - What listens to the radio runs as a user of its own, with rights over the network but not over your files.
 - There is no login password, no disk encryption, no firewall. Nothing listens on the network.

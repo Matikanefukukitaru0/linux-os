@@ -175,7 +175,15 @@ impl Apps {
         let mut c = Command::new("/bin/candor");
         c.arg(app).args(args).current_dir(HOME).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
         c.env_clear().env("PATH", "/bin:/sbin").env("LANG", "C.UTF-8").env("HOME", HOME).env("USER", "you").env("SHELL", "/bin/sh");
-        c.env("XDG_RUNTIME_DIR", "/run/user").env("WAYLAND_DISPLAY", "wayland-0");
+        c.env("XDG_RUNTIME_DIR", "/run/user").env("WAYLAND_DISPLAY", "wayland-0").env("TZ", &self.settings.zone);
+        if matches!(app, "program" | "terminal") {
+            // what programs made for other systems ask about
+            c.env("XDG_SESSION_TYPE", "wayland").env("XDG_DATA_DIRS", "/usr/share").env("XDG_CONFIG_DIRS", "/etc/xdg");
+            c.env("ELECTRON_OZONE_PLATFORM_HINT", "wayland").env("NO_AT_BRIDGE", "1");
+            if self.settings.dark {
+                c.env("GTK_THEME", "Adwaita:dark");
+            }
+        }
         let procs = format!("{dir}/cgroup.procs");
         unsafe {
             c.pre_exec(move || {
@@ -253,7 +261,9 @@ impl Apps {
     pub fn end_starts(&mut self) {
         let mut news = false;
         for a in &mut self.list {
-            news |= a.starting.take_if(|t| t.elapsed() > Duration::from_secs(20)).is_some();
+            // large programs from elsewhere take their time on a small PC
+            let most = if a.app == "program" { 60 } else { 20 };
+            news |= a.starting.take_if(|t| t.elapsed() > Duration::from_secs(most)).is_some();
         }
         if news {
             let s = self.settings.clone();
@@ -450,6 +460,7 @@ impl Apps {
                 a.set("cgroup.kill", "1");
             }
         }
+        let before = self.list.len();
         self.list.retain(|a| {
             let gone = a.over.is_some() || !std::path::Path::new(&format!("/proc/{}", a.pid)).exists();
             let empty = read(&format!("{}/cgroup.events", a.dir())).contains("populated 0");
@@ -460,6 +471,9 @@ impl Apps {
             }
             true
         });
+        if self.list.len() != before {
+            crate::images::tidy(|id| self.exists(id));
+        }
     }
 
     /// A child ended. If it was an app: its name, how to open it again, and
@@ -487,6 +501,7 @@ impl Apps {
                 name: a.name.clone(),
                 run: a.run,
                 front: a.front,
+                starting: a.starting.is_some_and(|t| t.elapsed() > Duration::from_millis(900)),
                 slowed: a.slowed,
                 cpu: a.cpu(),
                 memory: a.memory.saturating_sub(a.packed),

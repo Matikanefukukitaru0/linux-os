@@ -5,8 +5,8 @@
 Candor is a Linux distribution made from scratch: its own desktop, its own system
 service, its own apps and installer, on top of the plain Linux kernel. It uses no
 other distribution's packages. It looks and works like Windows where that helps,
-fits on a 71 MB image (46 MB of that are the makers' files for Wi-Fi cards), and uses
-about 30 MB of memory at the desktop.
+fits on a 95 MB image (46 MB of that are the makers' files for Wi-Fi cards, and 23 MB
+libraries for programs you download), and uses about 30 MB of memory at the desktop.
 
 ![The Candor desktop](docs/desktop.png)
 
@@ -76,9 +76,15 @@ the same.
 ### And programs you download
 
 Double-click a program and it runs. The first time, Candor asks, and says what kind of
-program it is and what it could do. When it is over, you are told how it ended. If a file
-cannot run on this PC, you do not get "exec format error" or an empty window, but the reason,
-and which version of it to look for instead.
+program it is and what it could do. When it is over, you are told how it ended. Most Linux
+programs count on shared libraries, parts that they do not bring along. The usual ones are
+there, up to GTK 3, and AppImages open directly. Firefox, Visual Studio Code, Inkscape and GIMP
+run just as their makers offer them.
+
+![Visual Studio Code on Candor](docs/vscode.png)
+
+If a file cannot run on this PC, you do not get "exec format error" or an empty window, but the
+reason, down to the part that is missing, and which version of it to look for instead.
 
 ![A program that cannot run, explained](docs/program.png)
 
@@ -110,7 +116,7 @@ a screenshot.
 On Debian or Ubuntu, with [Rust](https://rustup.rs) installed:
 
 ```bash
-sudo apt install build-essential flex bison bc gawk python3 libelf-dev libssl-dev curl patch xz-utils bzip2 zstd cpio rsync xorriso erofs-utils mtools perl pkg-config kmod
+sudo apt install build-essential flex bison bc gawk python3 libelf-dev libssl-dev curl patch xz-utils bzip2 zstd cpio rsync xorriso erofs-utils mtools perl pkg-config kmod m4 ninja-build python3-packaging shared-mime-info
 ```
 
 ```bash
@@ -121,20 +127,24 @@ rustup target add x86_64-unknown-linux-musl
 ./build.sh
 ```
 
-This downloads the sources listed in `sources.txt` (about 700 MB, most of it firmware), checks them against their
-checksums, and ends with `out/candor.iso`. Single steps work too, for example
+This downloads the sources listed in `sources.txt` (about 1.2 GB, half of it firmware), checks them against their
+checksums, and ends with `out/candor.iso`. The first time takes a while, because it builds a compiler
+and about 50 libraries as well. Single steps work too, for example
 `./build.sh userland image iso`.
 
 ## What it cannot do
 
 This is a first version, and it would be odd for it to hide its limits.
 
-- **No web browser** yet. The desktop speaks Wayland, so apps can be built for it.
-- **Programs from elsewhere.** It runs programs that bring everything they need with
-  them (static Linux programs, 64 or 32 bit) and shell scripts. Other Linux programs, which are the
-  majority, Windows programs (.exe), packages (.deb, .rpm), AppImages and Python do not run.
-  Many static programs come packed as `.tar.gz`; Files cannot unpack those yet, but
-  `tar xf FILE` in the Terminal can.
+- **No web browser** comes with it yet. Firefox runs, but you have to bring it, for example on a
+  stick, and unpack it in the Terminal.
+- **Programs from elsewhere.** It runs Linux programs for 64-bit PCs, AppImages, scripts for
+  the shell and Bash, and 32-bit programs that bring everything with them. Not those that need 3D graphics
+  (OpenGL, Vulkan), such as Krita, Kdenlive, Telegram, Sublime Text and most games, and not those that only
+  know X11, the older way to show windows.
+  Windows programs (.exe), packages (.deb, .rpm) and Python do not run either.
+  Many programs come packed as `.tar.gz` or `.tar.xz`; Files cannot unpack those yet, but
+  `tar xf FILE` in the Terminal can. Emoji show up as little boxes.
 - **Wi-Fi** is there for most cards from Intel, Qualcomm Atheros, Realtek, MediaTek and
   Ralink and some from Broadcom and Marvell, but has only been tested with simulated radios so far. Not
   supported: many Broadcom cards in older laptops and Macs, company and university logins

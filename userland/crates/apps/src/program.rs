@@ -7,13 +7,14 @@
 
 use crate::terminal::Terminal;
 use candor_core::keys::Key;
-use candor_core::program::{self, Answer, Program, Run};
+use candor_core::program::{self, Answer, Program, Run, Windows};
 use candor_core::proto::{FromSteward, Link, ToSteward};
 use candor_core::words;
 use candor_ui::client::{run as window, App};
 use candor_ui::geom::rect;
 use candor_ui::text::{self, Font};
 use candor_ui::ui::{tile, Kind, Ui};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -182,16 +183,47 @@ fn capital(s: &str) -> String {
 // ---- running it ----
 
 fn start(path: &Path, how: &Run) {
-    let mut t = Terminal::program(path, how);
-    if *how == Run::Itself && program::knows_windows(path) && opens_windows(&mut t) {
+    let mut how = how.clone();
+    let mut _image = None;
+    if how == Run::Image {
+        // the steward may only open it while it is open here
+        _image = std::fs::File::open(path).ok();
+        how = match _image.as_ref().map_or(Err("It is gone.".into()), |f| open_image(f.as_raw_fd())) {
+            Ok(folder) => Run::Inside(folder),
+            Err(why) => {
+                let p = Program { kind: "AppImage".into(), facts: vec![], text: false, answer: Answer::No(why) };
+                return window(Ask::new(path.into(), Some(p)));
+            }
+        };
+    }
+    let mut t = Terminal::program(path, &how);
+    let windows = program::knows_windows(path, &how);
+    if windows != Windows::No && opens_windows(&mut t, windows) {
         t.leave_likewise();
     }
     window(t);
 }
 
+fn open_image(fd: i32) -> Result<String, String> {
+    let mut link = Link::connect().map_err(|e| format!("The steward does not answer: {e}"))?;
+    link.send(&ToSteward::OpenImage { fd });
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(60) && !link.closed {
+        let mut p = libc::pollfd { fd: link.fd(), events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut p, 1, 1000) };
+        link.flush();
+        for m in link.receive::<FromSteward>() {
+            if let FromSteward::Image(r) = m {
+                return r;
+            }
+        }
+    }
+    Err("It could not be opened: there was no answer.".into())
+}
+
 /// Wait and see whether it opens a window. If it does, this only returns when
 /// the program is over. False if it turns out to be a text program after all.
-fn opens_windows(t: &mut Terminal) -> bool {
+fn opens_windows(t: &mut Terminal, sure: Windows) -> bool {
     let me = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     let me = me.trim().rsplit('/').next().unwrap_or("").to_string();
     let Ok(mut link) = Link::connect() else { return false };
@@ -219,8 +251,11 @@ fn opens_windows(t: &mut Terminal) -> bool {
                 seen |= s.apps.iter().any(|a| a.id == me && a.front);
             }
         }
-        let waited = began.elapsed();
-        if !seen && (link.closed || t.spoke() && waited > Duration::from_secs(2) || waited > Duration::from_secs(12)) {
+        // Large programs take their time on a small PC, and many print
+        // something along the way. One that wants single keys is a text program.
+        let (talking, silent) = if sure == Windows::Yes { (45, 60) } else { (2, 12) };
+        let waited = began.elapsed().as_secs();
+        if !seen && (link.closed || t.wants_keys() || t.spoke() && waited >= talking || waited >= silent) {
             return false;
         }
     }

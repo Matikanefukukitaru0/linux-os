@@ -98,14 +98,16 @@ class VM:
 
     def sh(self, command, seconds=60):
         """Run a command in the root shell and return what it prints."""
+        if not self.n:
+            # The shell for people repeats what it is given, at times in the middle of
+            # the output. One whose output is no terminal keeps quiet.
+            self.ser.sendall(b"stty -echo; sh 2>&1 | cat\n")
         self.n += 1
         a, b = f"<<{self.n}:", f":{self.n}>>"
-        # the markers are split, so that the echo of the command does not match them
+        # the markers are split, in case that something repeats the command after all
         self.ser.sendall(f"echo '<''<{self.n}:'; {command}\necho ':{self.n}>''>'\n".encode())
         self.wait_for(a, seconds)
-        out = self.wait_for(b, seconds)
-        lines = out.replace("\r", "").split("\n")[1:]
-        return "\n".join(l for l in lines if f":{self.n}>''>" not in l).strip()
+        return self.wait_for(b, seconds).replace("\r", "").strip()
 
     def until(self, command, want, seconds=60, every=1):
         """Repeat a command until its output matches."""

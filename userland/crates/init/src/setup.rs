@@ -29,6 +29,8 @@ pub fn run() {
 
     std::fs::create_dir_all("/run/user").ok();
     chown("/run/user", USER);
+    // for nobody else, which some programs insist on
+    std::fs::set_permissions("/run/user", std::os::unix::fs::PermissionsExt::from_mode(0o700)).ok();
     std::fs::create_dir_all("/run/log").ok();
     unsafe {
         // the loopback interface, which many programs take for granted

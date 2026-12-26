@@ -127,9 +127,16 @@ pub struct Win {
     pub ping: Option<(u32, Instant)>,
     /// Since when it has not answered.
     pub silent: Option<Instant>,
+    born: Instant,
 }
 
 impl Win {
+    /// A big program from elsewhere that is still loading. Many do not listen
+    /// until they are done, and that is not being stuck.
+    fn loading(&self) -> bool {
+        self.born.elapsed().as_secs() < 60 && self.run_id.as_ref().is_some_and(|r| r.starts_with("program-"))
+    }
+
     pub fn new(xdg: xdg_surface::XdgSurface, top: xdg_toplevel::XdgToplevel, surf: ObjectId, pid: i32) -> Win {
         Win {
             id: 0,
@@ -152,6 +159,7 @@ impl Win {
             used: 0,
             ping: None,
             silent: None,
+            born: Instant::now(),
         }
     }
 
@@ -429,6 +437,10 @@ impl Desktop {
 
     pub fn remove_window(&mut self, id: u32) {
         self.hurt_window(id);
+        if self.win(id).is_some_and(|w| w.silent.is_some()) {
+            // what is not there any more need not answer
+            self.answered(id);
+        }
         self.wins.retain(|w| w.id != id);
         match self.grab {
             Grab::Move { id: g, .. } | Grab::Resize { id: g, .. } if g == id => self.grab = Grab::None,
@@ -668,6 +680,13 @@ impl Desktop {
         match role {
             Role::Window => {
                 let Some(w) = self.window_of(id) else { return };
+                let win = self.win_mut(w);
+                if attached && win.loading() && win.silent.is_none() {
+                    // it shows how far it is: a sign of life
+                    if let Some(p) = &mut win.ping {
+                        p.1 = Instant::now();
+                    }
+                }
                 if !self.win(w).unwrap().mapped {
                     if has {
                         self.map_window(w);
@@ -810,12 +829,21 @@ impl Desktop {
     pub fn pong(&mut self, serial: u32) {
         let Some(w) = self.wins.iter_mut().find(|w| w.ping.is_some_and(|p| p.0 == serial)) else { return };
         w.ping = None;
-        if w.silent.take().is_some() {
-            let (id, run) = (w.id, w.run_id.clone());
-            if let Some(app) = run {
-                self.tell(ToSteward::NotAnswering { app, seconds: 0.0 });
-            }
+        if w.silent.is_some() {
+            let id = w.id;
+            self.answered(id);
             self.hurt_window(id);
+        }
+    }
+
+    /// This window need not be waited for any longer. If it was the only one of
+    /// its app, take back that the app does not answer.
+    fn answered(&mut self, id: u32) {
+        let w = self.win_mut(id);
+        w.silent = None;
+        let Some(app) = w.run_id.clone() else { return };
+        if !self.wins.iter().any(|w| w.silent.is_some() && w.run_id.as_ref() == Some(&app)) {
+            self.tell(ToSteward::NotAnswering { app, seconds: 0.0 });
         }
     }
 
@@ -838,7 +866,7 @@ impl Desktop {
             }
             let Some((_, at)) = w.ping else { continue };
             let secs = at.elapsed().as_secs_f32();
-            if secs >= 3.0 {
+            if secs >= if w.loading() { 20.0 } else { 3.0 } {
                 let first = w.silent.is_none();
                 w.silent = Some(at);
                 if let Some(app) = w.run_id.clone() {

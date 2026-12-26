@@ -1,0 +1,22 @@
+Leaves out the library's own tests: only they need libxml2, and there is no switch for them.
+
+--- a/meson.build
++++ b/meson.build
+@@ -151,7 +151,7 @@
+   endif
+ endif
+ gmodule_dep = dependency('gmodule-2.0', version: gmodule_req_version)
+-libxml_dep = dependency('libxml-2.0', version: libxml_req_version)
++libxml_dep = dependency('libxml-2.0', version: libxml_req_version, required: false)
+ 
+ x11_deps = []
+ x11_dep = dependency('x11', required: get_option('x11'))
+@@ -222,7 +222,7 @@
+   subdir('registryd')
+   subdir('droute')
+   subdir('atk-adaptor')
+-  subdir('tests')
++  # subdir('tests')
+   if python.found()
+     subdir('python')
+   endif

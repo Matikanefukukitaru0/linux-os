@@ -1,0 +1,380 @@
+# The shared libraries that programs from elsewhere count on. Part of build.sh.
+#
+# Which ones: tools/library-survey.py asked 19 popular programs (docs/how-it-works.md).
+# All are built with our own compiler for our own glibc, into $SYS. Programs that
+# are needed along the way run there too, through small scripts in $LEND.
+
+LEND=$PRE/lend LIBS=$SRC/libraries
+
+libraries() {
+	mkdir -p "$LIBS/ready" "$LEND/pkgconfig"
+	export PATH=$LEND:$PRE/gcc/bin:$PATH CC=$HOSTED-gcc CXX=$HOSTED-g++ CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0" LDFLAGS="-Wl,-O1,--as-needed"
+	unset PKG_CONFIG_PATH PKG_CONFIG_LIBDIR
+	cat > "$PRE/gcc/bin/$HOSTED-pkg-config" <<-X
+		#!/bin/sh
+		PKG_CONFIG_SYSROOT_DIR=$SYS PKG_CONFIG_LIBDIR=$SYS/usr/lib64/pkgconfig:$SYS/usr/share/pkgconfig exec $(command -v pkg-config) "\$@"
+	X
+	cat > "$LEND/native-pkg-config" <<-X
+		#!/bin/sh
+		PKG_CONFIG_LIBDIR=$LEND/pkgconfig exec $(command -v pkg-config) "\$@"
+	X
+	chmod +x "$PRE/gcc/bin/$HOSTED-pkg-config" "$LEND/native-pkg-config"
+	cat > "$LIBS/cross.ini" <<-X
+		[binaries]
+		c = '$HOSTED-gcc'
+		cpp = '$HOSTED-g++'
+		ar = '$HOSTED-ar'
+		strip = '$HOSTED-strip'
+		pkg-config = '$HOSTED-pkg-config'
+		exe_wrapper = ['$SYS/lib64/ld-linux-x86-64.so.2', '--library-path', '$SYS/usr/lib64']
+		[host_machine]
+		system = 'linux'
+		cpu_family = 'x86_64'
+		cpu = 'x86_64'
+		endian = 'little'
+		[properties]
+		needs_exe_wrapper = true
+		ipc_rmid_deferred_release = true
+	X
+	printf "[binaries]\nc = 'gcc'\npkg-config = '%s'\n" "$LEND/native-pkg-config" > "$LIBS/native.ini"
+
+	local pids=() p bad=0
+	recipes
+	for p in "${pids[@]}"; do wait "$p" || bad=1; done
+	[ $bad = 0 ]
+}
+
+# lib NAME "WHAT IT NEEDS": builds it with the function make_NAME, once that is ready.
+lib() {
+	local name=$1 needs=$2 n
+	[ -e "$LIBS/ready/$name" ] && return
+	rm -f "$LIBS/ready/$name.failed"
+	(
+		for n in $needs; do
+			until [ -e "$LIBS/ready/$n" ]; do
+				[ -e "$LIBS/ready/$n.failed" ] && { touch "$LIBS/ready/$name.failed"; exit 1; }
+				sleep 0.3
+			done
+		done
+		t=$SECONDS
+		# not "if ( make )": bash then ignores failures inside
+		(set -e; "make_${name//[-+.]/_}") > "$OUT/logs/lib-$name.log" 2>&1 &
+		if wait $!; then
+			touch "$LIBS/ready/$name"; echo "$name: $((SECONDS - t)) s"
+		else
+			touch "$LIBS/ready/$name.failed"; echo "$name failed:"; tail -25 "$OUT/logs/lib-$name.log"; exit 1
+		fi
+	) &
+	pids+=($!)
+}
+
+src() { echo "$SRC/$1"-[0-9]*; }
+
+# a fresh folder to build in
+room() { rm -rf "${LIBS:?}/$1"; mkdir -p "$LIBS/$1"; cd "$LIBS/$1"; }
+
+conf() { # name, more options
+	local n=$1 s; s=$(src "$n"); shift; room "$n"
+	"$s/configure" -q --build=x86_64-pc-linux-gnu --host=$HOSTED --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc \
+		--localstatedir=/var --disable-static --enable-shared --disable-dependency-tracking "$@"
+	make -s -j"$JOBS"
+	make -s install DESTDIR="$SYS"
+	rm -f "$SYS"/usr/lib64/*.la
+}
+
+mes() { # name, more options
+	local n=$1 s; s=$(src "$n"); shift; room "$n"
+	env -u CC -u CXX python3 "$(src meson)/meson.py" setup . "$s" --cross-file "$LIBS/cross.ini" --native-file "$LIBS/native.ini" --prefix=/usr \
+		--libdir=lib64 --sysconfdir=/etc --localstatedir=/var --buildtype=plain -Db_ndebug=true --wrap-mode=nodownload "$@"
+	ninja -j"$JOBS"
+	DESTDIR=$SYS python3 "$(src meson)/meson.py" install --no-rebuild > /dev/null
+}
+
+lend() { # programs from there that are needed here
+	local p run
+	for p in "$@"; do
+		case $(head -c 2 "$SYS/usr/bin/$p") in
+		'#!') run="python3 $SYS/usr/bin/$p" ;;
+		*) run="$SYS/lib64/ld-linux-x86-64.so.2 --library-path $SYS/usr/lib64 $SYS/usr/bin/$p" ;;
+		esac
+		printf '#!/bin/sh\nexec %s "$@"\n' "$run" > "$LEND/$p"
+		chmod +x "$LEND/$p"
+	done
+}
+
+recipes() {
+	# the common ones
+	lib zlib ""
+	lib libffi ""
+	lib pcre2 ""
+	lib expat ""
+	lib libpng "zlib"
+	lib libjpeg-turbo ""
+	lib util-linux ""
+	lib glib "zlib libffi pcre2"
+	# text and pictures
+	lib gperf ""
+	lib freetype "zlib libpng"
+	lib harfbuzz "glib freetype"
+	lib fribidi ""
+	lib fontconfig "gperf freetype expat"
+	lib pixman ""
+	lib cairo "pixman fontconfig glib libpng libXrender libXext libxcb"
+	lib pango "fontconfig cairo harfbuzz fribidi"
+	lib gdk-pixbuf "glib libpng libjpeg-turbo"
+	# windows
+	lib wayland "expat libffi"
+	lib wayland-protocols "wayland"
+	lib libxkbcommon ""
+	lib xkeyboard-config ""
+	lib xorgproto ""
+	lib xcb-proto ""
+	lib xtrans ""
+	lib libXau "xorgproto"
+	lib libxcb "libXau xcb-proto"
+	lib libX11 "libxcb xtrans"
+	lib libXext "libX11"
+	lib libXfixes "libX11"
+	lib libXrender "libX11"
+	lib libXrandr "libXext libXrender"
+	lib libXi "libXext libXfixes"
+	lib libXcursor "libXrender libXfixes"
+	lib libXcomposite "libXfixes"
+	lib libXdamage "libXfixes"
+	lib libXinerama "libXext"
+	lib libXtst "libXi"
+	lib libICE "xorgproto xtrans"
+	lib libSM "libICE util-linux"
+	lib libepoxy "libX11"
+	# GTK, and what it brings along
+	lib dbus "expat"
+	lib at-spi2-core "glib dbus libXtst"
+	lib gtk "pango gdk-pixbuf at-spi2-core libepoxy wayland-protocols libxkbcommon libXrandr libXcursor libXcomposite libXdamage libXinerama"
+	# what browsers want on top
+	lib alsa-lib ""
+	lib nspr ""
+	lib nss "nspr zlib"
+	lib cups "zlib"
+	lib eudev "gperf"
+	lib libdrm ""
+	lib libgbm "libdrm"
+	# not a library, but many programs are started by a script for it
+	lib bash ""
+}
+
+make_zlib() {
+	room zlib; cp -r "$(src zlib)/." .
+	CHOST=$HOSTED ./configure --prefix=/usr --libdir=/usr/lib64
+	make -s -j"$JOBS"; make -s install DESTDIR="$SYS"; rm "$SYS/usr/lib64/libz.a"
+}
+make_libffi() { conf libffi --disable-docs --disable-multi-os-directory --disable-exec-static-tramp; }
+make_pcre2() { conf pcre2 --enable-jit --disable-pcre2test-libreadline; }
+make_expat() { conf expat --without-docbook --without-examples --without-tests; }
+make_libpng() { conf libpng; }
+make_libjpeg_turbo() {
+	room libjpeg-turbo
+	cmake "$(src libjpeg-turbo)" -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_SYSROOT="$SYS" -DCMAKE_BUILD_TYPE=None \
+		-DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib64 -DENABLE_STATIC=OFF -DWITH_TURBOJPEG=OFF -DWITH_JPEG8=ON -DWITH_SIMD=OFF > /dev/null
+	make -s -j"$JOBS"; make -s install DESTDIR="$SYS"
+}
+make_util_linux() { conf util-linux --disable-all-programs --enable-libuuid --disable-nls --without-python --without-systemd; }
+make_glib() {
+	mes glib -Dselinux=disabled -Dlibmount=disabled -Dman-pages=disabled -Ddtrace=disabled -Dsystemtap=disabled -Dsysprof=disabled \
+		-Dtests=false -Dnls=disabled -Dglib_debug=disabled -Dintrospection=disabled -Dlibelf=disabled
+	lend glib-compile-resources glib-compile-schemas glib-genmarshal glib-mkenums gdbus-codegen
+}
+make_gperf() { # runs here, not there
+	room gperf
+	CC=gcc CXX=g++ "$(src gperf)/configure" -q --prefix="$PRE/host"
+	make -s -j"$JOBS"; cp src/gperf "$LEND/"
+}
+make_freetype() { mes freetype -Dbrotli=disabled -Dbzip2=disabled -Dharfbuzz=disabled -Dpng=enabled -Dzlib=system -Dtests=disabled; }
+make_harfbuzz() {
+	mes harfbuzz -Dglib=enabled -Dgobject=disabled -Dcairo=disabled -Dicu=disabled -Dfreetype=enabled -Dtests=disabled -Dintrospection=disabled \
+		-Ddocs=disabled -Dutilities=disabled -Dbenchmark=disabled -Draster=disabled -Dvector=disabled -Dgpu=disabled
+}
+make_fribidi() { mes fribidi -Ddocs=false -Dbin=false -Dtests=false; }
+make_fontconfig() { mes fontconfig -Ddoc=disabled -Dnls=disabled -Dtests=disabled -Dcache-build=disabled -Dxml-backend=expat -Dcache-dir=/var/cache/fontconfig; }
+make_pixman() { mes pixman -Dtests=disabled -Ddemos=disabled -Dgtk=disabled -Dlibpng=disabled -Dopenmp=disabled; }
+make_cairo() { mes cairo -Dtests=disabled -Dgtk2-utils=disabled -Dspectre=disabled -Dsymbol-lookup=disabled -Dlzo=disabled -Dxlib=enabled -Dxcb=enabled; }
+make_pango() { mes pango -Dintrospection=disabled -Dbuild-testsuite=false -Dbuild-examples=false -Dsysprof=disabled -Dlibthai=disabled -Dxft=disabled; }
+make_gdk_pixbuf() {
+	mes gdk-pixbuf -Dglycin=disabled -Dtiff=disabled -Dothers=disabled -Dandroid=disabled -Dbuiltin_loaders=all -Dintrospection=disabled -Dman=false \
+		-Dtests=false -Dinstalled_tests=false -Dgio_sniffing=false -Dthumbnailer=disabled
+	lend gdk-pixbuf-pixdata
+}
+make_wayland() {
+	# First the program that turns descriptions into code, then the rest with its help.
+	local s v; s=$(src wayland) v=${s##*-}; room wayland
+	sed "s/@WAYLAND_VERSION@/$v/; s/@WAYLAND_VERSION_[A-Z]*@/0/" "$s/src/wayland-version.h.in" > wayland-version.h
+	$CC $CFLAGS -DHAVE_STRNDUP -o "$SYS/usr/bin/wayland-scanner" -I. -I"$s/src" "$s"/src/{scanner,wayland-util}.c -lexpat
+	lend wayland-scanner
+	printf 'wayland_scanner=%s\nName: wayland-scanner\nDescription: -\nVersion: %s\n' "$LEND/wayland-scanner" "$v" > "$LEND/pkgconfig/wayland-scanner.pc"
+	mes wayland -Dtests=false -Ddocumentation=false -Ddtd_validation=false
+}
+make_wayland_protocols() { mes wayland-protocols -Dtests=false; }
+make_libxkbcommon() {
+	ln -sfn "$(echo "$SRC"/libxkbcommon-xkbcommon-*)" "$SRC/libxkbcommon-1"
+	mes libxkbcommon -Denable-tools=false -Denable-x11=false -Denable-docs=false -Denable-wayland=false -Denable-xkbregistry=false -Denable-bash-completion=false
+}
+
+make_xkeyboard_config() { mes xkeyboard-config -Dcompat-rules=true -Dxorg-rules-symlinks=false -Dnls=false; }
+
+xorg() { local n=$1; shift; conf "$n" --disable-specs --without-xmlto --without-fop --disable-malloc0returnsnull "$@"; }
+make_xorgproto() { conf xorgproto; }
+make_xcb_proto() { conf xcb-proto; }
+make_xtrans() { xorg xtrans; }
+make_libXau() { xorg libXau; }
+make_libxcb() {
+	export XCBPROTO_XCBINCLUDEDIR=$SYS/usr/share/xcb XCBPROTO_XCBPYTHONDIR; XCBPROTO_XCBPYTHONDIR=$(dirname "$(find "$SYS/usr" -type d -name xcbgen | head -1)")
+	xorg libxcb --disable-devel-docs --without-doxygen
+}
+make_libX11() { xorg libX11 CC_FOR_BUILD=gcc CFLAGS_FOR_BUILD=-O1 LDFLAGS_FOR_BUILD= CPPFLAGS_FOR_BUILD=; }
+make_libXext() { xorg libXext; }
+make_libXfixes() { xorg libXfixes; }
+make_libXrender() { xorg libXrender; }
+make_libXrandr() { xorg libXrandr; }
+make_libXi() { xorg libXi; }
+make_libXcursor() { xorg libXcursor; }
+make_libXcomposite() { xorg libXcomposite; }
+make_libXdamage() { xorg libXdamage; }
+make_libXinerama() { xorg libXinerama; }
+make_libXtst() { xorg libXtst; }
+make_libICE() { xorg libICE; }
+make_libSM() { xorg libSM --with-libuuid; }
+make_libepoxy() {
+	# only descriptions of EGL, for programs that bring or find their own graphics driver
+	cp -r "$(src mesa)"/include/{EGL,KHR} "$SYS/usr/include/"
+	mes libepoxy -Dtests=false -Dglx=yes -Degl=yes -Dx11=true
+}
+
+make_dbus() { mes dbus -Dmessage_bus=false -Dtools=false -Dmodular_tests=disabled -Dinstalled_tests=false -Dsystemd=disabled -Dselinux=disabled -Dapparmor=disabled \
+	-Dlibaudit=disabled -Dx11_autolaunch=disabled -Ddoxygen_docs=disabled -Dducktype_docs=disabled -Dqt_help=disabled -Dxml_docs=disabled; }
+make_at_spi2_core() { mes at-spi2-core -Dintrospection=disabled -Ddocs=false -Duse_systemd=false -Dx11=enabled -Dgtk2_atk_adaptor=false -Ddbus_daemon=/usr/bin/dbus-daemon; }
+make_gtk() { mes gtk -Dintrospection=false -Ddemos=false -Dexamples=false -Dtests=false -Dman=false -Dgtk_doc=false -Dprint_backends=file -Dx11_backend=true -Dwayland_backend=true; }
+
+make_alsa_lib() { conf alsa-lib --disable-python --disable-topology --disable-ucm --without-debug; }
+make_nspr() {
+	room nspr; HOST_CC=gcc HOST_CFLAGS=-O1 HOST_LDFLAGS= "$(src nspr)/nspr/configure" --build=x86_64-pc-linux-gnu --host=$HOSTED --target=$HOSTED \
+		--prefix=/usr --libdir=/usr/lib64 --with-mozilla --with-pthreads --enable-64bit --enable-optimize --disable-debug
+	make -s -j"$JOBS"; make -s install DESTDIR="$SYS"; rm -f "$SYS"/usr/lib64/lib{nspr4,plc4,plds4}.a
+}
+make_nss() {
+	room nss; cp -r "$(src nss)/nss" .
+	make -s -j"$JOBS" -C nss all BUILD_OPT=1 USE_64=1 OS_TEST=x86_64 CROSS_COMPILE=1 NATIVE_CC=gcc CC=$HOSTED-gcc CCC=$HOSTED-g++ RANLIB=$HOSTED-ranlib \
+		NSPR_INCLUDE_DIR="$SYS/usr/include/nspr" NSPR_LIB_DIR="$SYS/usr/lib64" USE_SYSTEM_ZLIB=1 ZLIB_LIBS=-lz NSS_ENABLE_WERROR=0 NSS_DISABLE_GTESTS=1 XCFLAGS="-g0"
+	cp -L dist/*/lib/lib{nss3,nssutil3,smime3,ssl3,softokn3,freebl3,freeblpriv3,nssckbi}.so "$SYS/usr/lib64/"
+	cp -L dist/*/lib/libsqlite3.so "$SYS/usr/lib64/"
+}
+make_cups() {
+	room cups; cp -r "$(src cups)/." .
+	./configure --build=x86_64-pc-linux-gnu --host=$HOSTED --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc --localstatedir=/var --with-components=libcups \
+		--with-tls=no --disable-gssapi --disable-dbus --with-dnssd=no --without-systemd --disable-libusb --disable-static --with-dsoflags= --disable-debug
+	make -s -j"$JOBS" -C cups libcups.so.2; cp cups/libcups.so.2 "$SYS/usr/lib64/"
+}
+make_eudev() {
+	conf eudev --disable-programs --disable-blkid --disable-kmod --disable-selinux --disable-manpages --disable-hwdb --disable-introspection --with-rootlibdir=/usr/lib64
+}
+make_libdrm() { mes libdrm -Dintel=disabled -Dradeon=disabled -Damdgpu=disabled -Dnouveau=disabled -Dvmwgfx=disabled -Dcairo-tests=disabled -Dman-pages=disabled -Dvalgrind=disabled -Dtests=false; }
+make_libgbm() {
+	# Browsers do not start without it, but then manage without graphics drivers.
+	# So only the part that programs talk to, not the drivers behind it.
+	local m; m=$(src mesa); room libgbm
+	cat > loader.c <<-'X'
+		#include <dlfcn.h>
+		#include <stdio.h>
+		#include <stdlib.h>
+		#include "loader.h"
+		const char *os_get_option(const char *name) { return getenv(name); }
+		void *loader_open_driver_lib(const char *name, const char *suffix, const char **vars, const char *folder, bool warn)
+		{
+			char path[4096];
+			snprintf(path, sizeof path, "%s/%s%s.so", folder, name, suffix);
+			return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+		}
+	X
+	$CC $CFLAGS -shared -fPIC -fvisibility=hidden -o libgbm.so.1 -Wl,-soname,libgbm.so.1 -DDEFAULT_BACKENDS_PATH='"/usr/lib64/gbm"' \
+		-DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -DMAJOR_IN_SYSMACROS -DHAVE_STRUCT_TIMESPEC -DHAVE_PTHREAD -DHAVE_LIBDRM -D_GNU_SOURCE $($HOSTED-pkg-config --cflags libdrm) \
+		-I"$m"/include -I"$m"/src -I"$m"/src/loader -I"$m"/src/gbm/main -I"$m"/src/gallium/include "$m"/src/gbm/main/{gbm,backend}.c loader.c -ldrm
+	cp libgbm.so.1 "$SYS/usr/lib64/"
+}
+make_bash() {
+	conf bash --without-bash-malloc --disable-nls --without-installed-readline CC_FOR_BUILD=gcc CFLAGS_FOR_BUILD="-O1 -std=gnu17" bash_cv_termcap_lib=gnutermcap
+}
+
+# What programs need while they run, from $SYS into the image. Headers, static
+# libraries and tools stay behind.
+shared() {
+	local r=$1 l=$1/usr/lib64 f n d
+	local PATH=$PRE/gcc/bin:$PATH
+	mkdir -p "$l" "$r/lib64" "$r"/usr/share/{fonts,alsa,X11/locale,glib-2.0/schemas}
+	for f in "$SYS"/usr/lib64/*.so*; do
+		# some are notes for the compiler, not libraries
+		[ -f "$f" ] && [ ! -L "$f" ] && [ "$(head -c 4 "$f" | tail -c 3)" = ELF ] || continue
+		# known to programs by the name that it has inside
+		n=$($HOSTED-objdump -p "$f" | awk '$1 == "SONAME" { print $2 }')
+		n=${n:-${f##*/}}
+		case $n in
+		# for finding mistakes in programs, for other systems, or not asked for by anyone
+		libmemusage* | libpcprofile* | libc_malloc_debug* | libnss_compat* | libnss_db* | libnss_hesiod* | libnsl* | libthread_db*) continue ;;
+		libpcre2-16* | libpcre2-32* | libpcre2-posix* | libcairo-script* | libharfbuzz-subset* | libgirepository* | libhistory* | libreadline*) continue ;;
+		libxcb-composite* | libxcb-damage* | libxcb-dbe* | libxcb-dpms* | libxcb-record* | libxcb-res* | libxcb-screensaver* | libxcb-xf86dri* | libxcb-xv*) continue ;;
+		esac
+		$HOSTED-strip --strip-unneeded -o "$l/$n" "$f"
+		chmod 755 "$l/$n"
+	done
+	mv "$l/ld-linux-x86-64.so.2" "$r/lib64/" 2> /dev/null || $HOSTED-strip --strip-unneeded -o "$r/lib64/ld-linux-x86-64.so.2" "$SYS/lib64/ld-linux-x86-64.so.2"
+	chmod 755 "$r/lib64/ld-linux-x86-64.so.2"
+	# converting text from other encodings, except those of mainframes
+	mkdir -p "$l/gconv"
+	for f in "$SYS"/usr/lib64/gconv/*.so; do
+		case ${f##*/} in IBM* | EBCDIC* | CP1[01][0-9][0-9]*) continue ;; esac
+		$HOSTED-strip --strip-unneeded -o "$l/gconv/${f##*/}" "$f"
+	done
+	for d in gtk-3.0/3.0.0/printbackends; do
+		mkdir -p "$l/$d"; for f in "$SYS/usr/lib64/$d"/*.so; do $HOSTED-strip --strip-unneeded -o "$l/$d/${f##*/}" "$f"; done
+	done
+
+	$HOSTED-strip -o "$r/bin/bash" "$SYS/usr/bin/bash"; chmod 755 "$r/bin/bash"
+	cp -r "$SYS"/usr/share/alsa/{alsa.conf,cards,pcm} "$r/usr/share/alsa/"
+	cp -r "$SYS"/usr/share/X11/locale/{C,en_US.UTF-8,compose.dir,locale.alias,locale.dir} "$r/usr/share/X11/locale/"
+	# Programs get the keyboard from the desktop, but some make up their mind about a
+	# standard one before that. So the American one, without those of other countries.
+	d=$r/usr/share/X11/xkb; mkdir -p "$d/rules" "$d/symbols"
+	cp -r "$SYS"/usr/share/xkeyboard-config-2/{compat,keycodes,types} "$d/"
+	cp "$SYS"/usr/share/xkeyboard-config-2/rules/{evdev,base} "$d/rules/"
+	cp "$SYS"/usr/share/xkeyboard-config-2/symbols/{us,pc,????*} "$d/symbols/" 2> /dev/null || true # leaves out folders
+	# how to tell what is in a file, for programs that open pictures and documents
+	d=$OUT/mime; rm -rf "$d"; mkdir -p "$d/packages" "$r/usr/share/mime"
+	cp "$(src shared-mime-info)/data/freedesktop.org.xml.in" "$d/packages/freedesktop.org.xml"
+	update-mime-database "$d" > /dev/null 2>&1; cp "$d/mime.cache" "$r/usr/share/mime/"
+	# the language "C", with letters of all languages
+	mkdir -p "$l/locale"
+	I18NPATH=$SYS/usr/share/i18n "$SYS/lib64/ld-linux-x86-64.so.2" --library-path "$SYS/usr/lib64" "$SYS/usr/bin/localedef" --no-archive --prefix="$r" \
+		-i C -f UTF-8 C.UTF-8
+	mkdir -p "$r/usr/lib"; ln -s ../lib64/locale "$r/usr/lib/locale" # where programs with their own C library look
+	cp "$SYS"/usr/share/glib-2.0/schemas/*.xml "$r/usr/share/glib-2.0/schemas/"
+	"$LEND/glib-compile-schemas" "$r/usr/share/glib-2.0/schemas"
+	rm "$r"/usr/share/glib-2.0/schemas/*.xml
+	cp userland/assets/fonts/*.ttf "$r/usr/share/fonts/"
+	python3 -I tools/system-data.py "$r" "$SYS/usr/lib64/gconv" "$(src nss)/nss/lib/ckfw/builtins/certdata.txt" userland/assets/zones.tsv
+}
+
+# The licences of all of the above, by the names in sources.txt.
+shared_licences() {
+	local name rest n f found
+	while read -r name rest; do
+		case $name in '# Only needed to build'*) break ;; ''|'#'*) continue ;; esac
+		n=${name%-[0-9]*} found=
+		for f in "$SRC/$name"/{COPYING*,LICEN[SC]E*,COPYRIGHT*,NOTICE*} "$SRC/$name"/{nss/COPYING,nspr/LICENSE,docs/license.rst,docs/FTL.TXT,Documentation/licenses/COPYING.BSD-3-Clause}; do
+			[ -f "$f" ] || continue
+			{ echo "=== ${f#"$SRC/"}"; cat "$f"; echo; } >> "$1/$n.txt"; found=1
+		done
+		# these say it at the top of their source instead
+		for f in "$SRC/$name"/{xf86drm.c,src/gbm/main/gbm.c}; do
+			[ -f "$f" ] || continue
+			{ echo "=== ${f#"$SRC/"}"; sed '/^#include/Q' "$f"; } >> "$1/$n.txt"; found=1
+		done
+		[ $found ] || { echo "No licence found for $name" >&2; return 1; }
+	done < <(sed -n '/^# Shared libraries/,/^# Only needed to build/p' sources.txt | grep -v '^#')
+}

@@ -2,6 +2,7 @@
 """Tests Candor as a whole, on PCs inside QEMU. Build with a root shell first:
 
     CANDOR_CMDLINE="console=ttyS0 candor.serial" ./build.sh userland image iso
+    ./build.sh testtools         an access point for the Wi-Fi tests
     tests/run.py                 all tests, two at a time
     tests/run.py stick nap       only these
     tests/run.py -j1 --keep DIR  one at a time, screenshots kept in DIR
@@ -9,7 +10,7 @@
 Each test runs in a process of its own and takes about a minute at most, even
 without hardware help. Needs qemu-system-x86, ovmf, dosfstools, exfatprogs,
 mtools and e2fsprogs."""
-import json, os, re, subprocess, sys, tempfile, time
+import glob, json, os, re, shutil, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from vm import OUT, VM
@@ -105,6 +106,7 @@ def install(uefi):
             b.write(a.read())
     with start(memory=1024, uefi=uefi, vars_file=vf, disks=[d], usb_iso=uefi) as v:
         v.sh('echo "bring me along" > /home/you/Documents/note.txt; chown 1000:1000 /home/you/Documents/note.txt')
+        v.sh("""umask 077; echo '{"networks":[{"id":"486f6d65","lock":"Password","password":"correct horse"}]}' > /data/wifi.json""")
         v.open("install")
         shot(v, "install")
         v.click(845, 525)
@@ -123,6 +125,7 @@ def install(uefi):
         print(f"desktop {v.boot(100):.0f} s after switching on, from the new disk")
         assert v.sh("cat /home/you/Documents/note.txt") == "bring me along"
         assert "ext4" in v.sh("mount | grep /home")
+        assert "correct horse" in v.sh("cat /data/wifi.json") and v.sh("stat -c '%a %u' /data/wifi.json") == "600 0"
     return d
 
 
@@ -425,6 +428,248 @@ def hangs_and_crashes():
         time.sleep(1.5)
         shot(v, "crash")
         assert "memory that does not belong to it" in v.sh("why diary")
+
+
+class Air:
+    """Other Wi-Fi devices near the PC: radios that exist only in software, on
+    a network of their own, with a real hostapd running the router."""
+
+    def __init__(self, **k):
+        d = f"{WORK}/air"
+        os.makedirs(d)
+        ko = glob.glob(f"{OUT}/modules/lib/modules/*/kernel/drivers/net/wireless/virtual/mac80211_hwsim.ko")[0]
+        for f in (f"{OUT}/hostapd", f"{OUT}/iw", ko):
+            shutil.copy(f, d)
+        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", d, f"{d}.img", "24M"], check=True)
+        self.v = v = start(disks=[f"{d}.img"], cable=False, **k)
+        v.sh("mkdir -p /run/air /run/wifi-test; mount -o ro /dev/sda /run/air; modprobe mac80211")
+        v.sh("insmod /run/air/mac80211_hwsim.ko radios=3; unshare -n sleep 100000 & echo $! > /run/wifi-test/pid; sleep 1")
+        self.pid = v.sh("cat /run/wifi-test/pid")
+        for i in (1, 2):
+            v.sh(f"/run/air/iw phy phy{i} set netns {self.pid}")
+        self.there("ip link set lo up")
+
+    def there(self, cmd):
+        return self.v.sh(f"nsenter -t {self.pid} -n sh -c '{cmd}'")
+
+    def router(self, n, name, password=None, kind="WPA-PSK", dhcp=True, dns="", more=""):
+        """Put a router on the air, with radio 1 or 2."""
+        conf = f"interface=wlan{n}\ndriver=nl80211\nssid={name}\nhw_mode=g\nchannel={1 + 5 * (n - 1)}\n{more}\n"
+        if password:
+            conf += f"wpa=2\nwpa_key_mgmt={kind}\nrsn_pairwise=CCMP\n"
+            conf += f"sae_password={password}\nieee80211w=2\n" if kind == "SAE" else f"wpa_passphrase={password}\nieee80211w=1\n"
+        t, ip = f"/run/wifi-test/{n}", f"192.168.{50 + n}"
+        self.v.sh(f"cat > {t}.conf <<'X'\n{conf}X\ncat > {t}.dhcp <<'X'\nstart {ip}.100\nend {ip}.150\ninterface wlan{n}\n"
+                  f"option subnet 255.255.255.0\noption router {ip}.1\noption dns {ip}.1\nlease_file {t}.leases\npidfile {t}.dhcp.pid\nX\n"
+                  f"touch {t}.leases; echo '{dns or 'nobody 192.168.50.1'}' > {t}.dns")
+        self.there(f"/run/air/hostapd -B -P {t}.pid {t}.conf")
+        self.there(f"ip addr flush dev wlan{n}; ip addr add {ip}.1/24 dev wlan{n}")
+        if dhcp:
+            self.there(f"udhcpd -S {t}.dhcp; dnsd -d -c {t}.dns -i {ip}.1")
+
+    def gone(self, n):
+        self.there(f"kill $(cat /run/wifi-test/{n}.pid /run/wifi-test/{n}.dhcp.pid); pkill -f {n}.dns; ip addr flush dev wlan{n}")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *e):
+        return self.v.__exit__(*e)
+
+
+def said(v, what, seconds=30):
+    """Wait until the Wi-Fi state is like this."""
+    r = wait(lambda: (w := v.state()["wifi"]) and what(w) and w, seconds)
+    assert r, json.dumps(v.state()["wifi"]) + "\n" + v.sh("tail -40 /run/log/wifi.log; dmesg | tail -5")
+    return r
+
+
+def joined(name):
+    return lambda w: isinstance(w["join"], dict) and w["join"].get("Joined", {}).get("name") == name
+
+
+def reach(v, what, seconds=45):
+    got = wait(lambda: v.state()["reach"] == what, seconds)
+    assert got, f"{v.state()['reach']} instead of {what}\n" + v.sh("ip addr; ip route; cat /run/resolv.conf; cat /run/net/*; cat /proc/net/arp")
+
+
+@test
+def wifi_home():
+    """Joins a home network with the mouse, and says which part of the way to the internet is broken."""
+    with Air() as a:
+        v = a.v
+        a.router(1, "Home", "correct horse")
+        v.keys("meta_l", "n")
+        said(v, lambda w: [s["name"] for s in w["spots"]] == ["Home"])
+        time.sleep(0.6)
+        shot(v, "wifi-list")
+        v.click(1100, 632)
+        time.sleep(0.5)
+        v.type("wrong horse")
+        v.keys("ret")
+        said(v, lambda w: w["failed"] and w["failed"]["why"] == "WrongPassword")
+        time.sleep(0.5)
+        shot(v, "wifi-wrong")
+        v.keys("ctrl", "a")
+        v.type("correct horse")
+        v.keys("ret")
+        said(v, joined("Home"))
+        reach(v, "Online")
+        s = v.state()
+        assert s["wifi_address"].startswith("192.168.51."), s["wifi_address"]
+        time.sleep(0.5)
+        shot(v, "wifi-online")
+        # the password: on the disk for root alone, and nowhere else
+        assert v.sh("stat -c '%a %u' /data/wifi.json") == "600 0" and "correct horse" in v.sh("cat /data/wifi.json")
+        assert "correct horse" not in json.dumps(s) + v.sh("cat /run/log/* /run/wifi-steward/*; dmesg; for p in /proc/[0-9]*; do cat $p/cmdline; done")
+        # what listens to strangers has few rights
+        status = v.sh("cat /proc/$(pidof wpa_supplicant)/status")
+        assert re.search(r"Uid:\s+900\s+900\s+900", status) and re.search(r"CapEff:\s+0000000000003000", status), status
+        assert "NoNewPrivs:\t1" in status, status
+
+        a.there("pkill dnsd")
+        v.keys("esc")
+        v.keys("meta_l")
+        time.sleep(0.5)
+        v.type("wifi")
+        v.keys("ret")  # looking at it checks it
+        reach(v, "NoInternet")
+        time.sleep(2.5)
+        shot(v, "wifi-no-internet")
+        assert any("beyond the router" in f["title"] for f in v.state()["findings"])
+        a.there("ip addr flush dev wlan1")
+        reach(v, "NoRouter")
+
+        a.gone(1)
+        said(v, lambda w: w["join"] == "Idle")
+        assert v.state()["reach"] == "Unknown" and not v.sh("ip route")
+        a.router(1, "Home", "correct horse")
+        said(v, joined("Home"), 75)
+        reach(v, "Online")
+        print("came back by itself after the router did")
+
+
+@test
+def wifi_kinds():
+    """WPA3, open, hidden and sign-in networks; remembered and forgotten; off and on."""
+    with Air() as a:
+        v = a.v
+        a.router(1, "Garden", "longer password", "SAE")
+        a.router(2, "Hotel", dns="* 192.168.52.1", more="ignore_broadcast_ssid=1")
+        out = v.sh("echo 'the wrong password' | wifi join Garden")
+        assert "not the password" in out, out
+        out = v.sh("echo 'longer password' | wifi join Garden")
+        assert "Connected" in out, out + v.sh("cat /run/log/wifi.log")
+        reach(v, "Online")
+        assert "Garden" in v.sh("wifi")
+
+        assert "Hotel" not in json.dumps(v.state()["wifi"]["spots"]), "a hidden network is in the list"
+        # a mistake elsewhere: back to where we were, but still told about it
+        out = v.sh("echo 'some guess' | wifi join Hotel")
+        assert "not" in out, out
+        w = said(v, joined("Garden"))
+        assert w["failed"]["name"] == "Hotel", w
+
+        assert "Connected" in v.sh("echo | wifi join Hotel")
+        reach(v, "SignIn")
+        time.sleep(2.5)
+        v.keys("meta_l", "n")
+        time.sleep(1.5)
+        shot(v, "wifi-sign-in")
+        assert v.state()["wifi_address"].startswith("192.168.52."), "kept the address from the network before"
+
+        v.sh("wifi forget Hotel")
+        said(v, joined("Garden"), 60)
+        v.sh("wifi off")
+        said(v, lambda w: w["radio"] == "Off")
+        assert "pidof" not in v.sh("pidof wpa_supplicant") and "UP" not in v.sh("ip link show wlan0 | head -1").split(">")[0]
+        time.sleep(1)
+        shot(v, "wifi-off")
+        # as after switching the PC off and on
+        v.sh("pkill -f 'candor steward'")
+        v.until("why --json", "network|wifi", 20)
+        said(v, lambda w: w["radio"] == "Off")
+        v.sh("wifi on")
+        said(v, joined("Garden"), 60)
+        saved = v.sh("cat /data/wifi.json")
+        assert b"Garden".hex() in saved and b"Hotel".hex() not in saved, saved
+
+
+@test
+def wifi_trouble():
+    """A router that gives no address, and one whose password was changed."""
+    with Air() as a:
+        v = a.v
+        a.router(1, "Mute", "correct horse", dhcp=False)
+        assert "Connected" in v.sh("echo 'correct horse' | wifi join Mute")
+        reach(v, "NoAddress")
+        a.gone(1)
+        a.router(1, "Mute", "changed horse")
+        w = said(v, lambda w: w["failed"], 90)
+        assert w["failed"]["why"] == "WrongPassword" and w["failed"]["saved"], w
+        v.keys("meta_l", "n")
+        time.sleep(1.5)
+        shot(v, "wifi-changed")
+        v.type("changed horse")  # the cursor is already there
+        v.keys("ret")
+        said(v, joined("Mute"))
+
+
+# Cards that many PCs have, by the numbers they go by.
+CARDS = """
+iwl3945 8086:4222   iwl4965 8086:4229       iwlwifi 8086:0085       iwlwifi 8086:08B1       iwlwifi 8086:24FD
+iwlwifi 8086:2723   iwlwifi 8086:A0F0       iwlwifi 8086:51F0       iwlwifi 8086:272B       ath5k 168C:001C
+ath9k 168C:0032     ath9k 168C:0036         ath10k_pci 168C:003E    ath10k_pci 168C:0042    ath11k_pci 17CB:1103
+rtl8192ce 10EC:8176 rtl8188ee 10EC:8179     rtl8723be 10EC:B723     rtl8821ae 10EC:8821     rtw88_8822be 10EC:B822
+rtw88_8821ce 10EC:C821 rtw88_8822ce 10EC:C822 rtw89_8852be 10EC:B852 rtw89_8852ce 10EC:C852 mt7921e 14C3:7961
+mt7921e 14C3:0616   mt7925e 14C3:7925       rt2800pci 1814:3290     brcmfmac 14E4:43A3      bcma 14E4:4727
+mwifiex_pcie 11AB:2B38 ath12k 17CB:1107
+rtl8xxxu usb:0BDA:8179 rtl8187 usb:0BDA:8187 mt7601u usb:148F:7601 ath9k_htc usb:0CF3:9271 rt2800usb usb:148F:5370
+rtw88_8821cu usb:0BDA:C811 rtw88_8812au usb:0BDA:8812 mt76x2u usb:0E8D:7612 mt7921u usb:0E8D:7961 rt73usb usb:148F:2573
+r8723bs sdio:024C:B723 brcmfmac sdio:02D0:A9A6
+""".split()
+
+
+@test
+def wifi_cards():
+    """Finds the driver of common cards, and explains cards that cannot work."""
+    with start(cable=False) as v:
+        def alias(c):
+            bus, a, b = ("pci:" + c if c.count(":") == 1 else c).split(":")
+            return {"pci": f"pci:v0000{a}d0000{b}sv00001028sd00000010bc02sc80i00",
+                    "usb": f"usb:v{a}p{b}d0200dc00dsc00dp00icFFiscFFipFFin00",
+                    "sdio": f"sdio:c07v{a}d{b}"}[bus]
+        cards = list(zip(CARDS[::2], CARDS[1::2]))
+        for i in range(0, len(cards), 8):  # the shell takes 1 KB a line
+            v.sh("modprobe -q -a " + " ".join(alias(c) for _, c in cards[i:i + 8]))
+        loaded = v.sh("cut -d' ' -f1 /proc/modules").split()
+        missing = [f"{d} ({c})" for d, c in cards if d not in loaded]
+        assert not missing, f"no driver for {missing}"
+        print(f"{len(cards)} cards, {len(loaded)} modules, all load")
+        log = v.sh("dmesg")
+        assert not re.search("Unknown symbol|disagrees|BUG|Oops", log)
+        # this one is packed like all firmware, so it shows that the kernel can unpack it
+        assert "Loaded X.509 cert" in log and "regulatory.db" not in log, log
+        v.sh("wifi")
+        v.keys("meta_l", "n")
+        time.sleep(1)
+        shot(v, "wifi-no-card")
+        assert v.state()["wifi"]["radio"] == "NoCard"
+
+        def pretend(vendor, driver):
+            d = "/run/pretend/0000:03:00.0"
+            v.sh(f"umount /sys/bus/pci/devices 2>/dev/null; rm -rf /run/pretend; mkdir -p {d}; cd {d}; echo 0x028000 > class; echo 0x{vendor} > vendor; "
+                 f"echo 0x4331 > device; echo pci:none{vendor} > modalias; {f'ln -s /x/{driver} driver;' if driver else ''} cd /; "
+                 "mount --bind /run/pretend /sys/bus/pci/devices; echo add > /sys/class/net/lo/uevent")
+        why = lambda w: isinstance(w["radio"], dict) and w["radio"]["Unusable"]
+        pretend("14e4", None)
+        r = said(v, why, 10)["radio"]["Unusable"]
+        assert "Broadcom does not allow" in r and "14e4:4331" in r, r
+        time.sleep(0.6)
+        shot(v, "wifi-broadcom")
+        pretend("8086", "iwlwifi")
+        r = said(v, lambda w: why(w) and "Intel" in why(w), 25)["radio"]["Unusable"]
+        assert "did not start" in r and "driver iwlwifi" in r, r
 
 
 def place(v):

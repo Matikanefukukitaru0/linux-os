@@ -221,6 +221,7 @@ impl Meter {
             battery: self.battery.as_ref().map(|b| (b.percent, b.charging)),
             apps,
             own_work,
+            ..Default::default()
         }
     }
 }

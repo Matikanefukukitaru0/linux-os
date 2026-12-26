@@ -141,7 +141,8 @@ mod tests {
         for name in ALL {
             let m = mask(name, 24, 2.0);
             let ink = m.iter().filter(|a| **a > 128).count();
-            assert!(ink > 15, "{name} is blank ({ink})");
+            // the weakest signal is just a dot
+            assert!(ink > if name == &"wifi-zero" { 3 } else { 15 }, "{name} is blank ({ink})");
         }
     }
 }

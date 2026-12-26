@@ -4,3 +4,14 @@ musl-1.2.5 a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 http
 busybox-1.37.0 3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4 https://busybox.net/downloads/busybox-1.37.0.tar.bz2 https://sources.buildroot.net/busybox/busybox-1.37.0.tar.bz2
 e2fsprogs-1.47.2 08242e64ca0e8194d9c1caad49762b19209a06318199b63ce74ae4ef2d74e63c https://cdn.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.2/e2fsprogs-1.47.2.tar.xz
 grub-2.12 f3c97391f7c4eaa677a78e090c7e97e6dc47b16f655f04683ebd37bef7fe0faa https://ftp.gnu.org/gnu/grub/grub-2.12.tar.xz https://ftpmirror.gnu.org/gnu/grub/grub-2.12.tar.xz
+
+# Wi-Fi
+openssl-3.5.10 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03 https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz https://sources.buildroot.net/libopenssl/openssl-3.5.10.tar.gz
+libnl-3.12.0 fc51ca7196f1a3f5fdf6ffd3864b50f4f9c02333be28be4eeca057e103c0dd18 https://github.com/thom311/libnl/releases/download/libnl3_12_0/libnl-3.12.0.tar.gz https://sources.buildroot.net/libnl/libnl-3.12.0.tar.gz
+wpa_supplicant-2.12.2 69355cba5418b1beefbb0ab1dee8516ad863b19abab942b22535b6cd113012c5 https://w1.fi/releases/wpa_supplicant-2.12.2.tar.gz
+wireless-regdb-2026.09.03 b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d https://cdn.kernel.org/pub/software/network/wireless-regdb/wireless-regdb-2026.09.03.tar.xz
+linux-firmware-20261224 c87e3991a53c78308c1eaa96d2ccf546980593eb09831fdba0a100acde37500c https://cdn.kernel.org/pub/linux/kernel/firmware/linux-firmware-20261224.tar.xz
+
+# Only for the tests: the other end of a Wi-Fi connection
+hostapd-2.12.2 f5288647328d761c618929a5b3f012ab534bbaaff597975f4f53332126e31f44 https://w1.fi/releases/hostapd-2.12.2.tar.gz
+iw-6.17 7d182e498289ab39b257da6780d562e415377107f50358ee5b55b8cfe40b1e33 https://cdn.kernel.org/pub/software/network/iw/iw-6.17.tar.xz

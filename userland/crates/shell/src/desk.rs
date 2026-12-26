@@ -1189,7 +1189,7 @@ impl Desktop {
 
         let on = self.on.clone();
         // clicking elsewhere closes what had popped up
-        for id in [PanelId::Start, PanelId::Why, PanelId::Menu] {
+        for id in [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Menu] {
             let keep = on == Target::Panel(id) || (on == Target::Panel(PanelId::Bar) && id != PanelId::Menu);
             if self.panels[&id].open && !keep {
                 self.open_panel(id, false);
@@ -1378,7 +1378,7 @@ impl Desktop {
             return;
         }
         // panels that are being typed into
-        for id in [PanelId::Menu, PanelId::Start, PanelId::Why] {
+        for id in [PanelId::Menu, PanelId::Start, PanelId::Net, PanelId::Why] {
             if self.panels[&id].open {
                 if down {
                     if key == Key::Escape {
@@ -1421,6 +1421,7 @@ impl Desktop {
             match key {
                 Key::Char(' ') => self.next_layout(),
                 Key::Char('w') => self.toggle(PanelId::Why),
+                Key::Char('n') => self.toggle(PanelId::Net),
                 Key::Char('e') => self.launch("files", &[]),
                 Key::Char('i') => self.launch("settings", &[]),
                 Key::Char('r') | Key::Char('s') => self.open_panel(PanelId::Start, true),
@@ -1476,6 +1477,13 @@ impl Desktop {
                     self.state.brightness = Some(b);
                     self.tell(ToSteward::Brightness(b));
                 }
+                true
+            }
+            // the key with the aerial on laptops
+            Key::Other(238) | Key::Other(247) if !repeat => {
+                let on = self.state.wifi.radio == candor_core::net::Radio::Off;
+                self.tell(ToSteward::Wifi(candor_core::net::WifiAsk::Switch(on)));
+                self.open_panel(PanelId::Net, true);
                 true
             }
             Key::Other(116) if !repeat => {
@@ -1582,15 +1590,21 @@ impl Desktop {
                     }
                 }
                 let trying = self.state.trying != s.trying;
+                self.data.net.news(&self.state.wifi, &s.wifi);
                 self.state = *s;
                 self.panel_changed(PanelId::Bar);
+                self.panel_changed(PanelId::Net);
                 self.panel_changed(PanelId::Why);
                 if trying {
-                    self.panel_changed(PanelId::Icons);
+                    self.read_desktop_folder(); // "Install Candor" comes or goes
                 }
                 self.repoint();
             }
             FromSteward::Note(n) => self.toast(n),
+            FromSteward::ShowNetworks => {
+                self.open_panel(PanelId::Why, false);
+                self.open_panel(PanelId::Net, true);
+            }
             FromSteward::History(h) => {
                 self.data.history = h;
                 self.panel_changed(PanelId::Why);

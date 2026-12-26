@@ -1,6 +1,7 @@
 //! The conversation between the steward (which looks after the machine), the
 //! desktop and the apps: one JSON message per line over a Unix socket.
 
+use crate::net::{Reach, Wifi, WifiAsk};
 use crate::why::{Finding, Level};
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Read, Write};
@@ -25,6 +26,8 @@ pub enum Act {
     /// Let an app that was held for using too much memory carry on.
     AllowMemory(String),
     Open { app: String, args: Vec<String> },
+    /// Show the Wi-Fi networks.
+    ShowNetworks,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,6 +49,7 @@ pub enum ToSteward {
     Restart,
     Sleep,
     Brightness(f32),
+    Wifi(WifiAsk),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,6 +64,7 @@ pub enum FromSteward {
     InstallEnd { error: Option<String> },
     /// Please close this app's windows politely.
     CloseWindows(String),
+    ShowNetworks,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -131,7 +136,10 @@ pub struct State {
     pub disk_free: u64,
     pub temperature: Option<f32>,
     pub battery: Option<Battery>,
-    pub network: Network,
+    pub cable: Network,
+    pub wifi: Wifi,
+    pub wifi_address: Option<String>,
+    pub reach: Reach,
     /// None where the screen's brightness cannot be set.
     pub brightness: Option<f32>,
     /// Running from the stick or disc, with nothing kept after switching off.
@@ -145,6 +153,7 @@ pub struct Battery {
     pub minutes_left: Option<f32>,
 }
 
+/// The network at the end of a cable.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub enum Network {
     #[default]

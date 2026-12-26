@@ -7,6 +7,7 @@ use candor_core::proto::{Disk, FromSteward};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -228,6 +229,12 @@ fn work(disk: &str) -> Res<()> {
     plain(std::fs::create_dir_all(home), "making your home folder")?;
     sys::chown(home, crate::USER);
     plain(copy_tree(Path::new(crate::HOME), Path::new(home)), "copying your files")?;
+    if Path::new(crate::wifi::SAVED).exists() {
+        let to = "/run/install/data/wifi.json";
+        // empty and closed to others first: there are passwords in it
+        let secret = File::options().write(true).create(true).truncate(true).mode(0o600).open(to);
+        plain(secret.and_then(|mut f| std::io::copy(&mut File::open(crate::wifi::SAVED)?, &mut f)), "copying your Wi-Fi networks")?;
+    }
 
     step(0.95, "Making sure everything is on the disk");
     for d in ["/run/install/data", to] {

@@ -9,6 +9,7 @@ mod install;
 mod measure;
 mod net;
 mod sys;
+mod wifi;
 
 use apps::Apps;
 use candor_core::proto::{Act, Entry, FromSteward, Link, RunState, State, ToSteward};
@@ -39,6 +40,8 @@ pub enum Done {
     Mounted(Box<drives::Volume>),
     Synced { dev: String, began: Instant, ok: bool, leftover: u64 },
     Reclaimed,
+    Wifi(Box<candor_core::net::Wifi>),
+    Reached { round: u32, reach: candor_core::net::Reach },
 }
 
 /// How helper threads reach the main loop.
@@ -77,6 +80,10 @@ struct Steward {
     drives: Drives,
     meter: Meter,
     net: net::Net,
+    radio: wifi::Wifi,
+    wifi: candor_core::net::Wifi,
+    /// Pointed out that there are networks to choose from.
+    offered: bool,
     diary: Diary,
     install: Option<install::Running>,
     settings: Settings,
@@ -110,7 +117,10 @@ pub fn run() -> ! {
         apps: Apps::adopt(bell.clone()),
         drives: Drives::new(bell.clone()),
         meter: Meter::new(),
-        net: net::Net::default(),
+        net: net::Net::new(bell.clone()),
+        radio: wifi::Wifi::start(bell.clone()),
+        wifi: Default::default(),
+        offered: false,
         diary: Diary::open("/data/diary.jsonl"),
         install: None,
         settings: users_settings(),
@@ -305,7 +315,13 @@ impl Steward {
                 self.show(true);
             }
             ToSteward::NotAnswering { app, seconds } => self.apps.silent(&app, seconds),
+            ToSteward::Wifi(a) => {
+                self.net.check();
+                self.offered = true; // they found it
+                self.radio.ask(wifi::Ask::User(a));
+            }
             ToSteward::History => {
+                self.net.check();
                 let h = FromSteward::History(self.diary.spans.iter().cloned().collect());
                 self.clients[i].link.send(&h);
             }
@@ -357,6 +373,11 @@ impl Steward {
                     self.log(Level::Trouble, &format!("{app} could not be opened"), &e, true);
                 }
             }
+            Act::ShowNetworks => {
+                for c in self.clients.iter_mut().filter(|c| c.desktop) {
+                    c.link.send(&FromSteward::ShowNetworks);
+                }
+            }
             Act::Close(id) => {
                 self.apps.wake(&id);
                 for c in self.clients.iter_mut().filter(|c| c.desktop) {
@@ -380,6 +401,12 @@ impl Steward {
                 self.drives.synced(&dev, began, ok, leftover);
             }
             Done::Reclaimed => {}
+            Done::Wifi(w) => {
+                self.wifi = *w;
+                self.net.tick(self.wifi.joined().map(|j| j.0));
+                self.offer_networks();
+            }
+            Done::Reached { round, reach } => self.net.reached(round, reach),
         }
         self.show(true);
     }
@@ -387,6 +414,7 @@ impl Steward {
     fn reap(&mut self) {
         while let Some((pid, signal, code)) = sys::reap() {
             self.net.reaped(pid);
+            self.radio.ask(wifi::Ask::Ended(pid));
             if self.install.as_ref().is_some_and(|i| i.pid == pid) {
                 self.install_news();
                 if self.install.take().is_some_and(|i| !i.ended) {
@@ -409,6 +437,7 @@ impl Steward {
     fn hardware_changed(&mut self) {
         sys::hand_over_devices();
         self.net.look();
+        self.radio.ask(wifi::Ask::Look);
         for (name, files) in self.drives.scan() {
             let text = match files.as_slice() {
                 [] => "Something was still being written to it. Put it back in and check the last thing you changed.".to_string(),
@@ -420,6 +449,26 @@ impl Steward {
             self.log(Level::Trouble, &format!("{name} was pulled out too soon"), &text, true);
         }
         self.show(true);
+    }
+
+    /// On a PC that is not connected to anything yet, say where to do that.
+    fn offer_networks(&mut self) {
+        use candor_core::net::{Join, Radio};
+        let w = &self.wifi;
+        let lost = w.radio == Radio::On && w.join == Join::Idle && !w.spots.is_empty() && !w.spots.iter().any(|s| s.known);
+        if self.offered || !lost || wifi::any_saved() || matches!(self.net.cable(), candor_core::proto::Network::Connected { .. }) {
+            return;
+        }
+        self.offered = true;
+        let n = w.spots.len();
+        self.note(Entry {
+            time: clock::now(),
+            level: Level::Good,
+            title: "Not on the internet yet".into(),
+            text: format!("{} in range. You find them behind the Wi-Fi symbol next to the clock.", if n == 1 { "One Wi-Fi network is".into() } else { format!("{n} Wi-Fi networks are") }),
+            fix: Some(Fix { label: "Show networks".into(), act: Act::ShowNetworks }),
+            show: true,
+        });
     }
 
     fn install_news(&mut self) {
@@ -484,10 +533,13 @@ impl Steward {
             self.settings = users_settings();
             self.apps.weights(&self.settings);
         }
-        self.net.tick();
+        self.net.tick(self.wifi.joined().map(|j| j.0));
         self.meter.tick(&self.drives);
         self.apps.tick();
-        let snap = self.meter.snapshot(self.apps.samples(), self.install.is_some().then(|| "installing itself on a disk".to_string()));
+        let mut snap = self.meter.snapshot(self.apps.samples(), self.install.is_some().then(|| "installing itself on a disk".to_string()));
+        let (name, bars) = self.wifi.joined().map_or(("", None), |j| (j.1, Some(j.2)));
+        (snap.reach, snap.via) = self.net.reach(name);
+        snap.bars = bars.filter(|_| snap.via.contains(name));
         let found = why::explain(&snap);
 
         self.steady = settle(std::mem::take(&mut self.steady), found, |app| self.apps.exists(app));
@@ -520,7 +572,10 @@ impl Steward {
             disk_free: m.home.1,
             temperature: m.temperature,
             battery: m.battery.clone(),
-            network: self.net.state(),
+            cable: self.net.cable(),
+            wifi: self.wifi.clone(),
+            wifi_address: self.net.wifi_address(),
+            reach: self.net.reach("").0,
             brightness: m.brightness,
             trying: self.trying,
         }

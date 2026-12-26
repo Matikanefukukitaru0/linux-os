@@ -412,6 +412,16 @@ impl<'a> Ui<'a> {
         h
     }
 
+    /// A row that opens something, for the mouse and the keyboard.
+    pub fn row(&mut self, id: u64, r: Rect, selected: bool) -> Hit {
+        let h = self.press(id, r);
+        if h.hover && !selected {
+            self.cv.round_rect(r, 6, self.th.hover);
+        }
+        self.focus_ring(id, r.inset(3), 6);
+        h
+    }
+
     pub fn toggle(&mut self, r: Rect, name: &str, on: &mut bool) -> bool {
         let id = id_of((name, r.x, r.y));
         let sw = rect(r.right() - 44, r.y + (r.h - 24) / 2, 44, 24);
@@ -475,6 +485,16 @@ impl<'a> Ui<'a> {
 
     /// A box to type one line in.
     pub fn field(&mut self, name: &str, r: Rect, value: &mut String, hint: &str) -> Typed {
+        self.typing(name, r, value, hint, false)
+    }
+
+    /// The same for something that others should not read over your shoulder.
+    pub fn secret_field(&mut self, name: &str, r: Rect, value: &mut String, hint: &str, hide: bool) -> Typed {
+        self.typing(name, r, value, hint, hide)
+    }
+
+    fn typing(&mut self, name: &str, r: Rect, value: &mut String, hint: &str, hide: bool) -> Typed {
+        let seen = |v: &str| if hide { "•".repeat(v.chars().count()) } else { v.to_string() };
         let id = id_of(name);
         let hover = self.over(r);
         let mut out = Typed::default();
@@ -493,7 +513,7 @@ impl<'a> Ui<'a> {
         let at = |x: i32, scroll: f32, v: &str| -> usize {
             let mut pos = inner.x as f32 - scroll;
             for (i, c) in v.char_indices() {
-                let w = text::measure(Font::Ui, 14.0, c.encode_utf8(&mut [0; 4]));
+                let w = text::measure(Font::Ui, 14.0, &seen(c.encode_utf8(&mut [0; 4])));
                 if (x as f32) < pos + w / 2.0 {
                     return i;
                 }
@@ -520,6 +540,9 @@ impl<'a> Ui<'a> {
                 if self.edit(&mut e, value, &k, &mut out) {
                     self.ev = None;
                 }
+                if hide {
+                    self.mem.cmds.retain(|c| !matches!(c, Cmd::Copy(_)));
+                }
             }
             Some(Ev::Paste(s)) if focused && self.live => {
                 let s: String = s.chars().filter(|c| !c.is_control()).collect();
@@ -534,7 +557,7 @@ impl<'a> Ui<'a> {
         self.cv.round_rect(r, 6, th.card);
         self.cv.round_border(r, 6, if focused { 2.0 } else { 1.0 }, if focused { th.accent } else { th.line });
         // keep the caret in sight
-        let caret = text::measure(Font::Ui, 14.0, &value[..e.cursor]);
+        let caret = text::measure(Font::Ui, 14.0, &seen(&value[..e.cursor]));
         e.scroll = e.scroll.clamp((caret - inner.w as f32 + 2.0).max(0.0), caret);
         let (scroll, cursor, anchor) = (e.scroll, e.cursor, e.anchor);
         self.clipped(inner, |ui| {
@@ -542,15 +565,15 @@ impl<'a> Ui<'a> {
             let y = inner.y + (inner.h - text::line_height(14.0)) / 2;
             if focused && cursor != anchor {
                 let (a, b) = (cursor.min(anchor), cursor.max(anchor));
-                let xa = x + text::measure(Font::Ui, 14.0, &value[..a]);
-                let w = text::measure(Font::Ui, 14.0, &value[a..b]);
+                let xa = x + text::measure(Font::Ui, 14.0, &seen(&value[..a]));
+                let w = text::measure(Font::Ui, 14.0, &seen(&value[a..b]));
                 ui.cv.fill(rect(xa as i32, y, w.ceil() as i32, 20), th.soft);
             }
             let base = y + text::ascent(14.0) + 1;
             if value.is_empty() {
                 text::draw(&mut ui.cv, Font::Ui, 14.0, x, base, hint, th.dim);
             } else {
-                text::draw(&mut ui.cv, Font::Ui, 14.0, x, base, value, th.text);
+                text::draw(&mut ui.cv, Font::Ui, 14.0, x, base, &seen(value), th.text);
             }
             if focused {
                 ui.cv.fill(rect((x + caret) as i32, y, 1, 19), th.text);

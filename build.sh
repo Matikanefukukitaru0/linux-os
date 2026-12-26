@@ -5,7 +5,8 @@
 #   ./build.sh            everything, ending with out/candor.iso
 #   ./build.sh userland image iso       only these steps
 #
-# Steps: fetch kernel musl busybox e2fsprogs grub userland image iso
+# Steps: fetch kernel musl busybox e2fsprogs grub wifi userland image iso
+#        testtools (what tests/run.py needs for the Wi-Fi tests, not in the image)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 TOP=$PWD OUT=$PWD/out
@@ -39,12 +40,16 @@ fetch() {
 }
 
 kernel() {
-	cd "$SRC"/linux-*/
+	cd "$SRC"/linux-6*/
 	make -s x86_64_defconfig
+	make -s mod2yesconfig # what is not named in our own list is built in
 	./scripts/kconfig/merge_config.sh -m .config "$TOP/kernel/candor.config" > /dev/null
 	make -s olddefconfig
-	make -s -j"$JOBS" bzImage KBUILD_BUILD_USER=candor KBUILD_BUILD_HOST=candor KBUILD_BUILD_TIMESTAMP="@$SOURCE_DATE_EPOCH"
+	export KBUILD_BUILD_USER=candor KBUILD_BUILD_HOST=candor KBUILD_BUILD_TIMESTAMP="@$SOURCE_DATE_EPOCH"
+	make -s -j"$JOBS" bzImage modules
 	cp arch/x86/boot/bzImage "$OUT/linux"
+	rm -rf "$OUT/modules"
+	make -s modules_install INSTALL_MOD_PATH="$OUT/modules" INSTALL_MOD_STRIP=1
 }
 
 musl() {
@@ -52,7 +57,7 @@ musl() {
 	./configure --prefix="$PRE/musl" --disable-shared > /dev/null
 	make -s -j"$JOBS"
 	make -s install
-	make -s -C "$SRC"/linux-*/ headers_install INSTALL_HDR_PATH="$PRE/musl"
+	make -s -C "$SRC"/linux-6*/ headers_install INSTALL_HDR_PATH="$PRE/musl"
 }
 
 busybox() {
@@ -77,6 +82,48 @@ e2fsprogs() {
 	make -s -j"$JOBS" -C e2fsck e2fsck
 	strip -o "$OUT/mke2fs" misc/mke2fs
 	strip -o "$OUT/e2fsck" e2fsck/e2fsck
+}
+
+# What speaks to the other end of a Wi-Fi connection, and the cryptography it needs.
+wifi() {
+	local w=$PRE/wifi cc=$PRE/musl/bin/musl-gcc
+	export PKG_CONFIG_LIBDIR=$w/lib/pkgconfig PKG_CONFIG_PATH=
+	(
+		mkdir -p "$SRC/openssl-build" && cd "$SRC/openssl-build"
+		CC=$cc "$(echo "$SRC"/openssl-3*/Configure)" linux-x86_64 --prefix="$w" --libdir=lib -Os -ffunction-sections -fdata-sections \
+			no-shared no-tests no-apps no-docs no-async no-dso no-engine no-legacy no-module no-comp no-ssl3 no-tls no-dtls no-quic \
+			no-ui-console no-srp no-srtp no-ct no-cms no-ts no-ocsp no-sm2 no-sm3 no-sm4 no-idea no-seed no-camellia no-aria no-bf no-cast \
+			no-rc2 no-rmd160 no-whirlpool no-siphash no-ml-dsa no-ml-kem no-slh-dsa no-argon2 > /dev/null
+		make -s -j"$JOBS" build_libs
+		make -s install_dev
+	)
+	(
+		mkdir -p "$SRC/libnl-build" && cd "$SRC/libnl-build"
+		CC=$cc LDFLAGS=-static CFLAGS="-Os -ffunction-sections -fdata-sections" "$(echo "$SRC"/libnl-3*/configure)" -q --prefix="$w" \
+			--disable-shared --enable-static --disable-cli --disable-debug > /dev/null
+		make -s -j"$JOBS" && make -s install
+	)
+	cd "$SRC"/wpa_supplicant-*/wpa_supplicant
+	cp "$TOP/image/wpa_supplicant.config" .config
+	hostap wpa_supplicant wpa_supplicant
+}
+
+hostap() { # what to make, and where it goes
+	make -s -j"$JOBS" CC="$PRE/musl/bin/musl-gcc" PKG_CONFIG="pkg-config --static" LDFLAGS="-static -Wl,--gc-sections -L$PRE/wifi/lib" \
+		EXTRA_CFLAGS="-I$PRE/wifi/include -Os -ffunction-sections -fdata-sections" "$1"
+	strip -o "$OUT/$2" "$1"
+}
+
+testtools() {
+	export PKG_CONFIG_LIBDIR=$PRE/wifi/lib/pkgconfig PKG_CONFIG_PATH=
+	(
+		cd "$SRC"/hostapd-*/hostapd
+		cp "$TOP/tests/hostapd.config" .config
+		hostap hostapd hostapd
+	)
+	cd "$SRC"/iw-*/
+	make -s CC="$PRE/musl/bin/musl-gcc" PKG_CONFIG="pkg-config --static" LDFLAGS=-static
+	strip -o "$OUT/iw" iw
 }
 
 grub() {
@@ -114,6 +161,9 @@ image() {
 	ln -sf ../bin/candor "$r/sbin/init"
 	install -m755 "$OUT/mke2fs" "$OUT/e2fsck" "$r/sbin/"
 	install -m755 image/dhcp.sh "$r/usr/lib/candor/dhcp.sh"
+	install -m755 "$OUT/wpa_supplicant" "$r/sbin/"
+	ln -s ../bin/busybox "$r/sbin/modprobe" # where the kernel looks for it
+	drivers "$r"
 	ln -sf /run/resolv.conf "$r/etc/resolv.conf"
 	ln -sf /proc/mounts "$r/etc/mtab"
 	ln -s ../bin "$r/usr/bin"; ln -s ../sbin "$r/usr/sbin"
@@ -150,15 +200,37 @@ image() {
 	(cd "$m/candor" && sha256sum linux start.img system.img > sums)
 }
 
-# Everything in the image is free software; its licences travel with it.
+# Wi-Fi drivers, and the programs that they load into their cards.
+drivers() {
+	mkdir -p "$1/lib/firmware"
+	cp -r "$OUT/modules/lib/modules" "$1/lib/"
+	find "$1/lib/modules" \( -name "*hwsim*" -o -name build -o -name source \) -delete
+	find "$1/lib/modules" -name "*.ko" -print0 | xargs -0 -P"$JOBS" -n8 xz --check=crc32 --lzma2=dict=1MiB
+	local v; v=$(basename "$1"/lib/modules/*)
+	depmod -b "$1" "$v"
+	(cd "$1/lib/modules/$v" && rm -f modules.*.bin modules.builtin* modules.order modules.softdep modules.symbols modules.weakdep modules.devname)
+	python3 -I tools/pick-firmware.py "$OUT/modules" "$SRC"/linux-firmware-* "$OUT/firmware" "$1/usr/share/licences/firmware"
+	cp -r "$OUT/firmware/." "$1/lib/firmware/"
+	for v in regulatory.db regulatory.db.p7s; do
+		xz --check=crc32 --lzma2=dict=1MiB -c "$SRC"/wireless-regdb-*/$v > "$1/lib/firmware/$v.xz"
+	done
+}
+
+# Everything that runs on the PC is free software. The programs for Wi-Fi cards
+# run on the cards; their makers allow handing them out, but keep the source.
+# All licences travel with the image.
 licences() {
 	mkdir -p "$1"
-	cp "$SRC"/linux-*/COPYING "$1/linux.txt"
-	cp "$SRC"/linux-*/LICENSES/preferred/GPL-2.0 "$1/GPL-2.0.txt"
+	cp "$SRC"/linux-6*/COPYING "$1/linux.txt"
+	cp "$SRC"/linux-6*/LICENSES/preferred/GPL-2.0 "$1/GPL-2.0.txt"
 	cp "$SRC"/busybox-*/LICENSE "$1/busybox.txt"
 	cp "$SRC"/musl-*/COPYRIGHT "$1/musl.txt"
 	cp "$SRC"/e2fsprogs-*.*/NOTICE "$1/e2fsprogs.txt"
 	cp "$SRC"/grub-2*/COPYING "$1/grub.txt"
+	cp "$SRC"/openssl-3*/LICENSE.txt "$1/openssl.txt"
+	cp "$SRC"/libnl-3*/COPYING "$1/libnl.txt"
+	cp "$SRC"/wpa_supplicant-*/COPYING "$1/wpa_supplicant.txt"
+	cp "$SRC"/wireless-regdb-*/LICENSE "$1/wireless-regdb.txt"
 	cp userland/assets/fonts/OFL-atkinson.txt "$1/font-atkinson.txt"
 	cp userland/assets/fonts/OFL-noto.txt "$1/font-noto.txt"
 	cp userland/assets/icons/LICENSE "$1/icons-lucide.txt"
@@ -196,7 +268,7 @@ if [ $# = 0 ]; then
 	step fetch
 	step musl
 	# these do not depend on each other
-	pids=(); for s in kernel busybox e2fsprogs grub userland; do step $s & pids+=($!); done
+	pids=(); for s in kernel busybox e2fsprogs grub wifi userland; do step $s & pids+=($!); done
 	for p in "${pids[@]}"; do wait "$p"; done
 	step image; step iso
 else

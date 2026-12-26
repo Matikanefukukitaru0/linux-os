@@ -2,7 +2,8 @@
 //! menu, the Why panel, notices, desktop icons and small menus.
 
 use crate::desk::{Desktop, BAR};
-use candor_core::proto::{Act, DriveState, Entry, Network, RunState, Span, ToSteward};
+use candor_core::net::WifiAsk;
+use candor_core::proto::{Act, DriveState, Entry, RunState, Span, ToSteward};
 use candor_core::settings::home;
 use candor_core::why::Level;
 use candor_core::{apps, calc, clock, words};
@@ -19,13 +20,15 @@ pub enum PanelId {
     Bar,
     Start,
     Why,
+    Net,
     Toasts,
     Menu,
     Icons,
 }
 
 impl PanelId {
-    pub const TOP_DOWN: [PanelId; 6] = [PanelId::Menu, PanelId::Toasts, PanelId::Why, PanelId::Start, PanelId::Bar, PanelId::Icons];
+    pub const TOP_DOWN: [PanelId; 7] =
+        [PanelId::Menu, PanelId::Toasts, PanelId::Why, PanelId::Net, PanelId::Start, PanelId::Bar, PanelId::Icons];
 }
 
 #[derive(Default)]
@@ -71,6 +74,7 @@ pub struct Data {
     pub new_wallpaper: bool,
     icons: Vec<Icon>,
     icon_chosen: Option<usize>,
+    pub net: crate::networks::View,
     /// Height the Why panel's contents asked for.
     want: i32,
 }
@@ -144,10 +148,19 @@ impl Desktop {
                 let h = self.data.want.clamp(200, room.h - 16);
                 rect(self.w - 468.min(self.w - 8), room.h - h - 8, 460.min(self.w - 16), h)
             }
+            PanelId::Net => {
+                let h = self.data.net.want.clamp(120, room.h - 16);
+                rect(self.w - 408.min(self.w - 8), room.h - h - 8, 400.min(self.w - 16), h)
+            }
             PanelId::Toasts => {
                 let h: i32 = self.data.toasts.iter().map(|t| toast_height(&t.0) + 10).sum();
                 // beside the "Why?" panel rather than over it, if there is room
-                let beside = if self.panels[&PanelId::Why].open && self.w >= 880 { 468 } else { 0 };
+                let beside = match () {
+                    _ if self.w < 880 => 0,
+                    _ if self.panels[&PanelId::Why].open => 468,
+                    _ if self.panels[&PanelId::Net].open => 408,
+                    _ => 0,
+                };
                 rect(self.w - 398 - beside, room.h - h - 2, 390, h)
             }
             PanelId::Menu => {
@@ -182,10 +195,17 @@ impl Desktop {
                         self.data.want = 460;
                     }
                 }
+                PanelId::Net => {
+                    self.data.net = crate::networks::View::new(&self.state);
+                    self.tell(ToSteward::Wifi(WifiAsk::Watch(true)));
+                }
                 _ => {}
             }
         } else if id == PanelId::Start {
             self.data.power = false;
+        } else if id == PanelId::Net && self.panels[&id].open {
+            self.data.net = Default::default(); // there may be a password in it
+            self.tell(ToSteward::Wifi(WifiAsk::Watch(false)));
         }
         let p = &self.panels[&id];
         let old = p.r;
@@ -206,7 +226,7 @@ impl Desktop {
         if id != PanelId::Bar {
             self.panel_changed(PanelId::Bar);
         }
-        if id == PanelId::Why && self.panels[&PanelId::Toasts].open {
+        if matches!(id, PanelId::Why | PanelId::Net) && self.panels[&PanelId::Toasts].open {
             self.open_panel(PanelId::Toasts, true); // make way, or come back
         }
         self.repoint();
@@ -269,6 +289,7 @@ impl Desktop {
             PanelId::Bar => self.bar(ui, out),
             PanelId::Start => self.start(ui, d, out),
             PanelId::Why => self.why(ui, d, out),
+            PanelId::Net => crate::networks::draw(&self.state, ui, &mut d.net, out),
             PanelId::Toasts => self.toasts(ui, d, out),
             PanelId::Menu => self.menu(ui, d, out),
             PanelId::Icons => self.icons(ui, d, out),
@@ -310,15 +331,11 @@ impl Desktop {
             ui.icon(a.cut_left(26), ic, 18, if b.percent <= 10.0 && !b.charging { bar::TROUBLE } else { bar::DIM });
             ui.text(a, &label, Font::Ui, 12.5, bar::DIM, Align::Left);
         }
-        let net = match self.state.network {
-            Network::Connected { .. } | Network::Connecting => Some("ethernet-port"),
-            Network::NoCable => Some("unplug"),
-            Network::NoAdapter => None,
-        };
-        if let Some(ic) = net {
-            let on = matches!(self.state.network, Network::Connected { .. });
-            ui.icon(r.cut_right(30), ic, 17, if on { bar::DIM } else { scale(bar::DIM, 130) });
+        let b = r.cut_right(36).inset2(2, 7);
+        if bar_button(ui, "net", b, self.panels.get(&PanelId::Net).is_some_and(|p| p.open)).click {
+            out.push(Do::Toggle(PanelId::Net));
         }
+        crate::networks::symbol(&self.state, ui, b);
         if self.settings.layouts.len() > 1 {
             let k = r.cut_right(38).inset2(2, 7);
             if bar_button(ui, "layout", k, false).click {
@@ -533,6 +550,7 @@ impl Desktop {
 
         enum Hit<'a> {
             App(&'a apps::AppInfo),
+            Networks,
             File(&'a Path),
             Sum(String),
         }
@@ -542,6 +560,9 @@ impl Desktop {
         }
         hits.extend(apps::search(&d.query).into_iter().map(Hit::App));
         let q = d.query.trim().to_lowercase();
+        if ["wi-fi", "wifi", "internet", "network", "wireless"].iter().any(|w| w.starts_with(&q)) {
+            hits.push(Hit::Networks);
+        }
         hits.extend(
             d.found
                 .iter()
@@ -574,6 +595,10 @@ impl Desktop {
                         app_tile(&mut ui.cv, pic, a.id);
                         (a.name.to_string(), a.about.to_string())
                     }
+                    Hit::Networks => {
+                        tile(&mut ui.cv, pic, "wifi", 0x3E6FB5);
+                        ("Wi-Fi and internet".into(), "Join a network, or see why there is no internet".into())
+                    }
                     Hit::File(p) => {
                         let dir = p.is_dir();
                         tile(&mut ui.cv, pic, if dir { "folder" } else { "file-text" }, if dir { 0xE0A02B } else { 0x5B86B5 });
@@ -590,8 +615,12 @@ impl Desktop {
             }
         });
         if let Some(h) = go.and_then(|g| hits.get(g)) {
+            if matches!(h, Hit::Networks) {
+                out.push(Do::Hide(PanelId::Start));
+            }
             out.push(match h {
                 Hit::App(a) => open(a.id, &[]),
+                Hit::Networks => Do::Toggle(PanelId::Net),
                 Hit::File(p) if p.is_dir() => open("files", &[&p.to_string_lossy()]),
                 Hit::File(p) => open(apps::for_file(&p.to_string_lossy()), &[&p.to_string_lossy()]),
                 Hit::Sum(_) => open("calculator", &[&d.query]),
@@ -607,7 +636,7 @@ impl Desktop {
         ui.cv.round_rect(full, 12, th.back);
         ui.cv.round_border(full, 12, 1.0, th.line);
         let s = &self.state;
-        ui.scroll("why", full.inset2(0, 1), d.want, |ui, a| {
+        ui.scroll("why", full.inset2(0, 1), d.want - 2, |ui, a| {
             let mut r = a.inset2(16, 0);
             r.h = 4000;
             let top = r.y;

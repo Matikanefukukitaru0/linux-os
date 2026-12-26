@@ -135,6 +135,7 @@ version = "0.1.0"
 dependencies = [
  "candor-core",
  "libc",
+ "serde",
  "serde_json",
 ]
 

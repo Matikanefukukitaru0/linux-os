@@ -4,6 +4,7 @@
 mod cursor;
 mod desk;
 mod input;
+mod networks;
 mod out;
 mod paint;
 mod panels;

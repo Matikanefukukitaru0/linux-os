@@ -182,10 +182,59 @@ pub fn address(name: &str) -> Option<String> {
     }
 }
 
+/// Make the kernel ask again for this neighbour's hardware address.
+pub fn forget_neighbour(who: std::net::Ipv4Addr, adapter: &str) {
+    unsafe {
+        let s = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        let mut r: libc::arpreq = std::mem::zeroed();
+        let a: *mut libc::sockaddr_in = (&raw mut r.arp_pa).cast();
+        (*a).sin_family = libc::AF_INET as _;
+        (*a).sin_addr.s_addr = u32::from(who).to_be();
+        for (d, s) in r.arp_dev.iter_mut().zip(adapter.bytes().take(15)) {
+            *d = s as _;
+        }
+        libc::ioctl(s, 0x8953 /* SIOCDARP */, &r);
+        libc::close(s);
+    }
+}
+
 unsafe fn request(name: &str) -> libc::ifreq {
     let mut r: libc::ifreq = std::mem::zeroed();
     for (d, s) in r.ifr_name.iter_mut().zip(name.bytes().take(15)) {
         *d = s as _;
     }
     r
+}
+
+pub const CAP_NET_ADMIN: u32 = 12;
+pub const CAP_NET_RAW: u32 = 13;
+
+/// End this process when the steward ends. For between fork and exec.
+pub fn die_with_parent() -> std::io::Result<()> {
+    match unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Become another user who may do nothing special but these few things, and
+/// can never gain more. For between fork and exec.
+pub fn become_with(user: u32, caps: &[u32]) -> std::io::Result<()> {
+    let ok = |r: libc::c_long| if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+    let bits = caps.iter().fold(0u32, |b, c| b | 1 << c);
+    let head: [u32; 2] = [0x2008_0522, 0]; // version 3, this process
+    let sets: [u32; 6] = [bits, bits, bits, 0, 0, 0];
+    unsafe {
+        ok(libc::prctl(libc::PR_SET_KEEPCAPS, 1) as _)?;
+        ok(libc::setgroups(0, std::ptr::null()) as _)?;
+        ok(libc::setgid(user) as _)?;
+        ok(libc::setuid(user) as _)?;
+        ok(libc::syscall(libc::SYS_capset, head.as_ptr(), sets.as_ptr()))?;
+        for c in caps {
+            ok(libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE, *c as libc::c_ulong, 0, 0) as _)?;
+        }
+        ok(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as _)?;
+    }
+    // changing the user forgets this, so it comes last
+    die_with_parent()
 }

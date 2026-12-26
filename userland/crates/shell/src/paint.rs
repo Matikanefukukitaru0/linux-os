@@ -69,7 +69,7 @@ impl Desktop {
                 self.surface(cv, &p.surf, x, y);
             }
         }
-        for (id, shade) in [(PanelId::Bar, 0), (PanelId::Start, 110), (PanelId::Why, 110), (PanelId::Toasts, 0), (PanelId::Menu, 90)] {
+        for (id, shade) in [(PanelId::Bar, 0), (PanelId::Start, 110), (PanelId::Why, 110), (PanelId::Net, 110), (PanelId::Toasts, 0), (PanelId::Menu, 90)] {
             self.panel(cv, id, shade);
         }
         self.switcher(cv);

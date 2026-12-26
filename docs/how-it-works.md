@@ -39,7 +39,8 @@ One file means one copy in memory. An empty Notepad adds about 3 MB.
 | core | what they share: the reasoning behind "Why?", the protocol, keyboards, copying files | `userland/crates/core` |
 
 From others, built from source by `build.sh`: Linux 6.18 LTS, BusyBox, musl,
-e2fsprogs and GRUB.
+e2fsprogs, GRUB and, for Wi-Fi, wpa_supplicant with OpenSSL and libnl. The firmware for
+Wi-Fi cards comes ready-made from linux-firmware, as their makers publish it.
 
 The system is a single compressed, read-only file. It cannot be half updated or slowly
 fall apart, and a power cut cannot damage it. Your files live on a partition of their own.
@@ -98,13 +99,45 @@ Other visible ones have 200, and the rest 30.
 The same goes for the disk (BFQ). Weights only matter when there is competition, so
 nothing is wasted.
 
+## Wi-Fi and the internet
+
+Everything else is built into the kernel, but Wi-Fi drivers are modules, so that a PC only spends
+memory on its own card. `tools/pick-firmware.py` picks the firmware that these drivers ask for.
+
+Speaking to a radio means reading what strangers send. The program that does so,
+wpa_supplicant, runs as a user of its own. Beyond an ordinary user's rights it can change network
+settings and send raw network packets, no more. The steward tells it what to do. If a card cannot work, the steward says why, with the card's number.
+
+After joining, and when you open the panel, the steward checks how far this PC gets:
+
+1. It asks the network's own name server for a made-up name ending in `.example`, which
+   is reserved and cannot exist. "No such name" means that the internet answers.
+   An address means that the network wants you to sign in first.
+2. No answer? Then it asks two of the internet's root name servers. If they answer, only the
+   network's name server is broken.
+3. No answer either? Then it checks whether the router is there at all.
+
+There is no "connectivity check" page at some company that gets opened each time. The
+question goes to the name server that hears every name you look up anyway.
+
+What to know about it:
+
+- Saved passwords are in `/data/wifi.json`. Only root can read it, but the disk is not
+  encrypted: whoever takes out the disk can read them. They are never in a log.
+- The channels and power are those allowed everywhere, unless the router names its
+  country. Some channels that your country allows may therefore not be used.
+- It has been tested with the kernel's simulated radios, which behave like a real network
+  from the driver upwards: WPA2, WPA3, open and hidden networks, wrong and changed passwords, no address, no
+  internet, a silent router, sign-in pages. For 44 common cards the test checks that their driver is
+  found and loads. Whether each card then works, only the card can tell.
+
 ## What was measured
 
 In QEMU without hardware help (a slow, emulated PC), by `tests/run.py`:
 
 | What | Result |
 |---|---|
-| Image | 20 MB |
+| Image | 71 MB, of which 46 MB firmware and 6 MB drivers for Wi-Fi |
 | Memory in use at the desktop, on a PC with 256 MB | 26 to 32 MB |
 | From switching on to the desktop, installed on a disk | 9 to 10 s (BIOS), 13 to 15 s (UEFI) |
 | Processor use when idle | about 1 % of one emulated core |
@@ -139,12 +172,17 @@ CANDOR_CMDLINE="console=ttyS0 candor.serial" ./build.sh userland image iso
 ```
 
 ```bash
+./build.sh testtools
+```
+
+```bash
 tests/run.py
 ```
 
 The first runs the unit tests. The second builds an image with a root shell on
-the serial port, which `tests/run.py` needs: it starts virtual PCs and uses them with a mouse
-and a keyboard, pulls sticks out in the middle of a copy, cuts the power, and checks the
+the serial port, which `tests/run.py` needs, and the third the access point for its Wi-Fi
+tests. `tests/run.py` starts virtual PCs and uses them with a mouse and a keyboard, pulls
+sticks out in the middle of a copy, switches routers off, cuts the power, and checks the
 filesystems afterwards. Run `./build.sh image iso` again before giving the image to
 anyone, so that the root shell is gone.
 
@@ -156,4 +194,5 @@ anyone, so that the root shell is gone.
   apps. Only the Install app can ask for a disk to be erased.
 - Sticks are mounted so that programs on them cannot gain rights. Other systems'
   partitions are opened read-only.
-- There is no password, no encryption, no firewall. Nothing listens on the network.
+- What listens to the radio runs as a user of its own, with rights over the network but not over your files.
+- There is no login password, no disk encryption, no firewall. Nothing listens on the network.

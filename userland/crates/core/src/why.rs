@@ -7,6 +7,7 @@
 //!  * never claim what was not measured - every finding carries its evidence;
 //!  * always name who, and offer something to do about it.
 
+use crate::net::Reach;
 use crate::proto::{Act, RunState};
 use crate::words;
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,11 @@ pub struct Snapshot {
     pub home_free: u64,
     pub battery: Option<(f32, bool)>,
     pub apps: Vec<AppSample>,
+    /// How far the way to the internet goes, and by which way, in words.
+    pub reach: Reach,
+    pub via: String,
+    /// The Wi-Fi signal, 1 to 4, if that is the way.
+    pub bars: Option<u8>,
     /// Set while Candor itself is copying, checking or updating something.
     pub own_work: Option<String>,
 }
@@ -129,9 +135,39 @@ pub fn explain(s: &Snapshot) -> Vec<Finding> {
     disk(s, &mut out);
     space(s, &mut out);
     battery(s, &mut out);
+    network(s, &mut out);
     // stable: within a level, the order above is the order of importance
     out.sort_by_key(|f| std::cmp::Reverse(f.level));
     out
+}
+
+fn network(s: &Snapshot, out: &mut Vec<Finding>) {
+    let Some((title, text)) = s.reach.words(&s.via) else { return };
+    let mut facts = vec![format!(
+        "{}, {}",
+        if s.reach == Reach::NoAddress { "No address given" } else { "Address given" },
+        match s.reach {
+            Reach::NoAddress => "asked for 20 seconds",
+            Reach::NoRouter => "no answer from the router",
+            Reach::NoInternet => "router answers, nothing beyond it does",
+            Reach::NoNames => "internet answers, name lookups fail",
+            _ => "a name that does not exist was “found” inside this network",
+        }
+    )];
+    let mut fixes = vec![];
+    if let Some(b) = s.bars {
+        facts.push(format!("Wi-Fi signal: {b} of 4 bars"));
+        fixes.push(fix("Show networks", Act::ShowNetworks));
+    }
+    out.push(Finding {
+        key: "network".into(),
+        level: Level::Busy,
+        short: if s.reach == Reach::SignIn { "Sign-in needed" } else { "No internet" }.into(),
+        title: title.into(),
+        text,
+        facts,
+        fixes,
+    });
 }
 
 fn held(s: &Snapshot, a: &AppSample, out: &mut Vec<Finding>) {

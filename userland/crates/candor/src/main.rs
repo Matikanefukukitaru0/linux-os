@@ -2,6 +2,7 @@
 //! means sharing one copy in memory, which matters on a PC with little of it.
 
 mod why;
+mod wifi;
 
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
@@ -16,8 +17,9 @@ fn main() {
         "install-worker" => candor_steward::install_worker(args.first().map_or("", |a| a)),
         "desktop" => candor_shell::run(&args),
         // the names it goes by, for building the system image
-        "--list" => candor_core::apps::APPS.iter().map(|a| a.id).chain(["why", "open"]).for_each(|a| println!("{a}")),
+        "--list" => candor_core::apps::APPS.iter().map(|a| a.id).chain(["why", "open", "wifi"]).for_each(|a| println!("{a}")),
         "why" => why::run(&args),
+        "wifi" => wifi::run(&args),
         "open" => why::open(&args),
         app if candor_apps::run(app, &args) => {}
         _ => {

@@ -5,7 +5,8 @@
 Candor is a Linux distribution made from scratch: its own desktop, its own system
 service, its own apps and installer, on top of the plain Linux kernel. It uses no
 other distribution's packages. It looks and works like Windows where that helps,
-fits on a 20 MB image, and uses about 30 MB of memory at the desktop.
+fits on a 71 MB image (46 MB of that are the makers' files for Wi-Fi cards), and uses
+about 30 MB of memory at the desktop.
 
 ![The Candor desktop](docs/desktop.png)
 
@@ -61,7 +62,18 @@ When memory runs out, Linux first grinds to a halt and then kills something.
 The app in the window you are using gets first call on the processor and the disk. This follows
 your clicks, with nothing to set up. (Settings > Speed turns it off.)
 
-Try all of this safely with **Troublemaker**, an app in the Start menu that
+### And the internet
+
+"Connected, no internet" is often all you are told. Candor finds out how far it gets,
+from this PC to the Wi-Fi, the router and the internet, and says which part is broken
+and what usually helps. A wrong password is called a wrong password.
+
+![A network without internet, explained](docs/internet.png)
+
+Click the network symbol in the taskbar, or press Windows+N. In a terminal, `wifi` does
+the same.
+
+Try the four above safely with **Troublemaker**, an app in the Start menu that
 misbehaves on purpose.
 
 ## Try it
@@ -79,7 +91,7 @@ that disk first. Until then your files are kept in memory only, and gone when yo
 switch off.
 
 Good to know: Windows key opens Start and you can type at once, Windows+arrow
-snaps, Windows+E opens Files, Windows+W asks why, Alt+Tab switches, Print takes
+snaps, Windows+E opens Files, Windows+N shows networks, Windows+W asks why, Alt+Tab switches, Print takes
 a screenshot.
 
 ## Build it
@@ -87,7 +99,7 @@ a screenshot.
 On Debian or Ubuntu, with [Rust](https://rustup.rs) installed:
 
 ```bash
-sudo apt install build-essential flex bison bc gawk python3 libelf-dev libssl-dev curl patch xz-utils bzip2 zstd cpio rsync xorriso erofs-utils mtools
+sudo apt install build-essential flex bison bc gawk python3 libelf-dev libssl-dev curl patch xz-utils bzip2 zstd cpio rsync xorriso erofs-utils mtools perl pkg-config kmod
 ```
 
 ```bash
@@ -98,7 +110,7 @@ rustup target add x86_64-unknown-linux-musl
 ./build.sh
 ```
 
-This downloads the sources listed in `sources.txt`, checks them against their
+This downloads the sources listed in `sources.txt` (about 700 MB, most of it firmware), checks them against their
 checksums, and ends with `out/candor.iso`. Single steps work too, for example
 `./build.sh userland image iso`.
 
@@ -106,9 +118,15 @@ checksums, and ends with `out/candor.iso`. Single steps work too, for example
 
 This is a first version, and it would be odd for it to hide its limits.
 
-- **No web browser.** Nor any other outside app: programs for other distributions
-  do not run on it yet. The desktop speaks Wayland, so they can be built for it.
-- **No Wi-Fi.** Wired networks and USB network adapters work by themselves.
+- **No web browser** yet. The desktop speaks Wayland, so apps can be built for it.
+- **Programs from elsewhere.** It runs programs that bring everything they need with
+  them (static Linux programs, 64 or 32 bit) and shell scripts, from the Terminal. Other
+  Linux programs, Windows programs (.exe), packages (.deb, .rpm), AppImages and Python do not run.
+- **Wi-Fi** is there for most cards from Intel, Qualcomm Atheros, Realtek, MediaTek and
+  Ralink and some from Broadcom and Marvell, but has only been tested with simulated radios so far. Not
+  supported: many Broadcom cards in older laptops and Macs, company and university logins
+  (802.1X), and WEP. Networks with a sign-in page are recognised, but signing in
+  needs a browser.
 - **No sound controls**, and no app that plays sound or video.
 - **AMD and Nvidia graphics** use the plain picture the firmware sets up, at one
   resolution and without sleep. Intel graphics have a real driver.
@@ -124,4 +142,6 @@ and the sources for the problems above.
 ## Licence
 
 GPL-3.0-or-later, except the kernel patch (GPL-2.0, as the kernel). Fonts and
-icons have their own free licences, in `userland/assets`.
+icons have their own free licences, in `userland/assets`. The files that Wi-Fi cards
+need (firmware) are their makers' and mostly not free software: they may be passed on, but come
+without source code. Their licences are in the image, in `/usr/share/licences/firmware`.

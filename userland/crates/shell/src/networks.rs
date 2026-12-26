@@ -163,6 +163,7 @@ pub fn draw(s: &State, ui: &mut Ui, v: &mut View, out: &mut Vec<Do>) {
     let full = ui.full();
     ui.cv.round_rect(full, 12, th.back);
     ui.cv.round_border(full, 12, 1.0, th.line);
+    let mut go = None;
     let mut tell = |a: WifiAsk| out.push(Do::Tell(ToSteward::Wifi(a)));
     let wifi = &s.wifi;
     ui.scroll("networks", full.inset2(0, 1), v.want - 2, |ui, a| {
@@ -196,10 +197,15 @@ pub fn draw(s: &State, ui: &mut Ui, v: &mut View, out: &mut Vec<Do>) {
         };
         if let Some((title, text)) = s.reach.words(&via).filter(|_| !via.is_empty()) {
             let h = text::wrap(Font::Ui, 13.5, &text, (r.w - 28) as f32).len() as i32 * text::line_height(13.5);
-            let c = r.cut_top(h + 46);
+            let sign_in = s.reach == candor_core::net::Reach::SignIn;
+            let c = r.cut_top(h + 46 + if sign_in { 42 } else { 0 });
             ui.cv.round_rect(c, 10, th.busy_soft);
             ui.text(rect(c.x + 14, c.y + 10, c.w - 28, 20), title, Font::Bold, 14.5, th.text, Align::Left);
             ui.para(rect(c.x + 14, c.y + 34, c.w - 28, h), &text, 13.5, th.text);
+            let label = "Open the sign-in page";
+            if sign_in && ui.button(rect(c.x + 14, c.bottom() - 44, Ui::button_width(label), 32), label, Kind::Main) {
+                go = Some(Do::Launch("browser".into(), vec![candor_core::net::SIGN_IN.into()]));
+            }
             r.cut_top(12);
         }
 
@@ -228,6 +234,10 @@ pub fn draw(s: &State, ui: &mut Ui, v: &mut View, out: &mut Vec<Do>) {
         r.cut_top(8);
         v.want = r.y - top + 2;
     });
+    if let Some(go) = go {
+        out.push(Do::Hide(PanelId::Net));
+        out.push(go);
+    }
     if ui.key().is_some_and(|k| k.key == candor_core::keys::Key::Escape) {
         out.push(Do::Hide(PanelId::Net));
     }

@@ -6,7 +6,7 @@ use candor_core::keys::Key;
 use candor_core::proto::{Act, Drive, DriveState, FromSteward, Link, State, ToSteward};
 use candor_core::settings::{home, Settings};
 use candor_core::program::{self, Answer as CanRun};
-use candor_core::{apps, clock, words};
+use candor_core::{apps, clock, packed, words};
 use candor_ui::canvas::rgb;
 use candor_ui::client::App;
 use candor_ui::geom::{rect, Rect};
@@ -53,6 +53,8 @@ struct Running {
 enum Box_ {
     Delete(Vec<PathBuf>),
     EmptyBin,
+    /// A packed file, what is known about it, and whether it can be unpacked.
+    Unpack(PathBuf, String, bool),
     Say(&'static str, String),
     About(String, Vec<(String, String)>),
 }
@@ -88,6 +90,8 @@ pub struct Files {
     bell: RawFd,
     settings: Settings,
     typed: (String, std::time::Instant),
+    /// Go into this folder once it has been unpacked.
+    follow: Option<PathBuf>,
 }
 
 const ROW: i32 = 32;
@@ -115,6 +119,7 @@ impl Files {
             bell: unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) },
             settings: Settings::load(),
             typed: (String::new(), std::time::Instant::now()),
+            follow: None,
         };
         if let Some(l) = &mut f.link {
             l.send(&ToSteward::Watch);
@@ -122,6 +127,16 @@ impl Files {
         let to = match args.first().map(String::as_str) {
             Some("pc:") => Place::Pc,
             Some("recycle:") => Place::Bin,
+            // a file: show where it is, and what can be done with it
+            Some(p) if Path::new(p).is_file() => {
+                let p = PathBuf::from(p);
+                f.show(Place::Dir(p.parent().unwrap_or(Path::new("/")).into()));
+                f.picked = [p.file_name().unwrap_or_default().to_string_lossy().into_owned()].into();
+                if packed::kind(&p).is_some() {
+                    f.ask_unpack(&p);
+                }
+                return f;
+            }
             Some(p) => Place::Dir(p.into()),
             None => Place::Dir(home()),
         };
@@ -237,8 +252,29 @@ impl Files {
             self.boxed = Some(trouble("Put it back first, then you can open it.".into()));
             return;
         }
-        let app = apps::for_file(path);
-        launch(&mut self.link, app, &[path.to_string_lossy().into_owned()]);
+        let (app, args) = apps::opener(path);
+        if app == "files" {
+            return self.ask_unpack(path);
+        }
+        launch(&mut self.link, &app, &args);
+    }
+
+    /// Programs inside a packed file do not find what lies next to them, and
+    /// what is changed in there is easily lost. So there is no looking around
+    /// in it: it is unpacked first, and that is said.
+    fn ask_unpack(&mut self, p: &Path) {
+        let (mut text, mut can) = ("Its contents are put next to it, in a folder of their own.".to_string(), true);
+        match packed::kind(p) {
+            Some(packed::Kind::Zip) => match packed::look(p) {
+                Ok(c) if c.locked => (text, can) = ("It is locked with a password. Candor cannot open those yet.".into(), false),
+                Ok(c) => text = format!("It holds {}, {} in all. They are put next to it, in a folder of their own.", if c.files == 1 { "one file".into() } else { format!("{} files", c.files) }, words::size(c.bytes)),
+                Err(e) => (text, can) = (e, false),
+            },
+            Some(packed::Kind::One(_)) => text = format!("It holds one file, “{}”, which is put next to it.", packed::bare(p)),
+            Some(packed::Kind::Other(what)) => (text, can) = (format!("This is a {what}. Candor cannot unpack those yet, only .zip, .tar, .gz, .xz, .bz2 and .zst."), false),
+            _ => {}
+        }
+        self.boxed = Some(Box_::Unpack(p.into(), text, can));
     }
 
     fn start(&mut self, title: String, job: Job) {
@@ -248,6 +284,7 @@ impl Files {
         let bell = self.bell;
         let to = match &job {
             Job::Copy { to, .. } | Job::Move { to, .. } => Some(to.clone()),
+            Job::Unpack(p) => p.parent().map(Path::to_path_buf),
             _ => None,
         };
         let w = Work {
@@ -688,6 +725,8 @@ impl Files {
             (_, true) => vec![
                 if one && self.list.iter().any(|i| self.picked.contains(&i.name) && i.program.is_some_and(|p| p.2)) {
                     (entry("play", "Run", "Enter", true), 4)
+                } else if one && self.chosen().first().is_some_and(|p| packed::kind(p).is_some()) {
+                    (entry("file-archive", "Unpack", "Enter", true), 4)
                 } else {
                     (entry("folder-open", "Open", "Enter", one), 4)
                 },
@@ -836,6 +875,25 @@ impl Files {
                     self.start("Emptying the Recycle Bin".into(), Job::Delete(v));
                 }
             }
+            Box_::Unpack(p, text, can) => ui.dialog(460, 200, |ui, mut r| {
+                let h = r.cut_top(28);
+                let n = p.file_name().unwrap_or_default().to_string_lossy();
+                ui.heading(h, &if *can { format!("Unpack “{n}”?") } else { format!("“{n}” cannot be unpacked") });
+                r.cut_top(6);
+                ui.para(r, text, 14.0, ui.th.text);
+                let mut f = r.cut_bottom(34);
+                if *can {
+                    let b = f.cut_right(Ui::button_width("Unpack"));
+                    f.cut_right(8);
+                    if ui.button(b, "Unpack", Kind::Main) || ui.shortcut(Key::Enter, false, false) {
+                        answer = Some(true);
+                    }
+                }
+                let b = f.cut_right(90);
+                if ui.button(b, if *can { "Cancel" } else { "OK" }, if *can { Kind::Normal } else { Kind::Main }) || ui.shortcut(Key::Escape, false, false) {
+                    answer = Some(false);
+                }
+            }),
             Box_::Say(title, t) => ui.dialog(430, 200, |ui, mut r| {
                 let h = r.cut_top(28);
                 ui.heading(h, title);
@@ -863,8 +921,10 @@ impl Files {
                 }
             }),
         }
-        if answer.is_none() {
-            self.boxed = Some(b);
+        match (answer, b) {
+            (None, b) => self.boxed = Some(b),
+            (Some(true), Box_::Unpack(p, ..)) => self.start(format!("Unpacking {}", things(std::slice::from_ref(&p))), Job::Unpack(p)),
+            _ => {}
         }
     }
 
@@ -961,6 +1021,14 @@ impl Files {
                 match n {
                     News::Progress(p) => run.p = p,
                     News::Clash { name } => run.clash = Some(name),
+                    News::Made(p, left_out) => {
+                        self.follow = Some(p);
+                        if let Some(first) = left_out.first() {
+                            let which = if left_out.len() == 1 { format!("“{first}” was") } else { format!("“{first}” and {} more were", left_out.len() - 1) };
+                            let why = format!("{which} left out, because the name leads out of the folder. That is a mistake of whoever packed it, or an attempt to harm you. The rest is here.");
+                            self.boxed = Some(Box_::Say("Not everything was unpacked".into(), why));
+                        }
+                    }
                     News::End(e) => ended.push((i, e)),
                 }
             }
@@ -975,16 +1043,29 @@ impl Files {
             let run = self.runs.remove(i);
             match e {
                 Err(t) => self.boxed = Some(trouble(t)),
+                Ok(()) if run.stop.load(Relaxed) && run.title.starts_with("Unpacking") => self.done = Some("Stopped. Nothing was unpacked.".into()),
                 Ok(()) if run.stop.load(Relaxed) => self.done = Some("Stopped. What was already copied is complete.".into()),
                 Ok(()) => {
                     let stick = run.to.as_ref().and_then(|t| self.drive_of(t)).map(|d| d.name.clone());
-                    let what = run.title.replace("Copying ", "").replace("Moving ", "");
+                    let what = run.title.replace("Copying ", "").replace("Moving ", "").replace("Unpacking ", "");
                     if let Some(d) = stick {
                         self.done = Some(format!("Done. “{d}” has confirmed it has everything: {what}"));
                     }
                 }
             }
             self.read();
+            if let Some(p) = self.follow.take() {
+                // go in, unless they went elsewhere meanwhile
+                if self.dir().as_deref() == p.parent() {
+                    if p.is_dir() {
+                        let said = self.done.take();
+                        self.go(Place::Dir(p));
+                        self.done = said;
+                    } else {
+                        self.picked = [p.file_name().unwrap_or_default().to_string_lossy().into_owned()].into();
+                    }
+                }
+            }
         }
         any
     }

@@ -1,6 +1,6 @@
 //! The apps that come with Candor.
 
-use crate::program;
+use crate::{installed, packed, program};
 use std::path::Path;
 
 pub struct AppInfo {
@@ -15,6 +15,7 @@ pub struct AppInfo {
 
 pub const APPS: &[AppInfo] = &[
     AppInfo { id: "files", name: "Files", about: "Your folders, disks and USB sticks", icon: "folder", color: 0xE0A02B, words: "explorer this pc computer documents downloads browse" },
+    AppInfo { id: "browser", name: "Get Firefox", about: "A web browser, straight from the people who make it", icon: "globe", color: 0x3559C7, words: "internet web browser online website google chrome edge explorer www http" },
     AppInfo { id: "notepad", name: "Notepad", about: "Write things down. It keeps drafts by itself", icon: "notebook-pen", color: 0x2F7FC1, words: "text editor write note word" },
     AppInfo { id: "pictures", name: "Pictures", about: "Look at photos and images", icon: "image", color: 0x8A5BC7, words: "photo image viewer png jpg" },
     AppInfo { id: "paint", name: "Paint", about: "Draw", icon: "brush", color: 0xD0577E, words: "draw picture mspaint sketch" },
@@ -40,11 +41,34 @@ pub fn for_file(path: &Path) -> &'static str {
     if program::identify(path).is_some() {
         return PROGRAM.id;
     }
+    if packed::kind(path).is_some() {
+        return "files";
+    }
     let name = path.to_string_lossy();
     let ext = name.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "png" | "jpg" | "jpeg" => "pictures",
+        // what every browser shows
+        "html" | "htm" | "xhtml" | "pdf" | "svg" | "webp" | "gif" | "avif" | "mp4" | "webm" => "browser",
         _ => "notepad",
+    }
+}
+
+/// What to start, and with what, to open a file.
+pub fn opener(path: &Path) -> (String, Vec<String>) {
+    let what = path.to_string_lossy().into_owned();
+    match for_file(path) {
+        "browser" => web(&what),
+        app => (app.into(), vec![what]),
+    }
+}
+
+/// The same for a page on the internet. Without a browser, that is the app
+/// that gets one.
+pub fn web(what: &str) -> (String, Vec<String>) {
+    match installed::browser() {
+        Some(b) => (PROGRAM.id.into(), b.args(Some(what))),
+        None => ("browser".into(), vec![what.into()]),
     }
 }
 

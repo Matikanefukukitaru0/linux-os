@@ -181,7 +181,8 @@ grub() {
 
 userland() {
 	cd "$TOP/userland"
-	cargo build --release --target x86_64-unknown-linux-musl -p candor
+	# the ciphers for fetching things from the internet are in C
+	CC_x86_64_unknown_linux_musl="$PRE/musl/bin/musl-gcc" cargo build --release --target x86_64-unknown-linux-musl -p candor
 	cp target/x86_64-unknown-linux-musl/release/candor "$OUT/candor"
 	python3 "$TOP/tools/crate-licences.py" > "$OUT/crates.txt"
 }
@@ -205,6 +206,7 @@ image() {
 	shared "$r"
 	ln -sf /run/resolv.conf "$r/etc/resolv.conf"
 	ln -sf /proc/mounts "$r/etc/mtab"
+	ln -sf /run/machine-id "$r/etc/machine-id"
 	ln -s ../bin "$r/usr/bin"; ln -s ../sbin "$r/usr/sbin"
 	licences "$r/usr/share/licences"
 	shared_licences "$r/usr/share/licences"

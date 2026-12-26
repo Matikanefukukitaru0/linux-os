@@ -35,8 +35,8 @@ One file means one copy in memory. An empty Notepad adds about 3 MB.
 | steward | starts apps, measures, explains, decides who naps, looks after sticks, installs | `userland/crates/steward` |
 | desktop | Wayland compositor, taskbar, Start menu, windows; draws with the processor only | `userland/crates/shell` |
 | toolkit | drawing, text, buttons, for the desktop and the apps | `userland/crates/ui` |
-| apps | Files, Notepad, Pictures, Paint, Calculator, Terminal, Task Manager, Settings, Minesweeper, Install, Troublemaker, and the one that runs programs from elsewhere | `userland/crates/apps` |
-| core | what they share: the reasoning behind "Why?", the protocol, keyboards, copying files | `userland/crates/core` |
+| apps | Files, Notepad, Pictures, Paint, Calculator, Terminal, Task Manager, Settings, Minesweeper, Get Firefox, Install, Troublemaker, and the one that runs programs from elsewhere | `userland/crates/apps` |
+| core | what they share: the reasoning behind "Why?", the protocol, keyboards, copying and unpacking files | `userland/crates/core` |
 
 From others, built from source by `build.sh`: Linux 6.18 LTS, BusyBox, musl,
 e2fsprogs, GRUB and, for Wi-Fi, wpa_supplicant with OpenSSL and libnl. For programs from
@@ -150,6 +150,9 @@ What to know about it:
 - A small app, `program`, runs the file in a terminal of its own and waits for its end. A
   program that opens windows is shown without that terminal, and if it crashes, "Why?" and
   the diary tell about it, as with Candor's own apps.
+- Some programs replace themselves, as Firefox does after an update, and some only start the real one. Linux
+  ends everything in a terminal together with the program it was opened for. So `program` holds on to the terminal
+  for as long as anything started in it has a window or is busy.
 - Its window goes by its own title, but always with the sign for programs from elsewhere,
   even if it claims to be, say, Settings.
 - If a program ends because it found a library or a display missing, its last words are
@@ -160,13 +163,36 @@ What to know about it:
 - Such a program has the same rights as any app here (see [Security](#security-plainly)). The question before
   the first run is the only hurdle.
 
+### Firefox
+
+"Get Firefox" (`apps/src/browser.rs`) asks Mozilla's server which version is the newest, fetches the list of checksums
+(SHA-512) and then Firefox itself. All of it comes over https, checked against the usual list of
+authorities, without a proxy, and with nothing in the request that tells you or Candor apart.
+
+- It is unpacked while it arrives, into a hidden folder. That saves the room for the packed file. Only if
+  the checksum fits does it get its name and a place in the Start menu. If not, or if you press Stop, nothing is left.
+- If the connection breaks, it asks for the rest only.
+- If the PC's clock is wrong, no certificate is valid. Candor then sets the clock over the internet and tries again.
+- It lies in `Programs/Firefox` in your own files, so Firefox can update itself, as it does on
+  other systems (tried with the step from 162.0.1 to 162.0.2). Candor changes nothing in it.
+- Its place in the Start menu is a `.desktop` file, the usual way on Linux. Programs from elsewhere that
+  write one appear there too, with their own picture (`core/src/installed.rs`).
+
+Links and web pages open in it from anywhere: Files, the desktop, `open ADDRESS`, and other programs, which
+ask for `xdg-open` or go through GLib. The other way round, what you open from Firefox's list of downloads
+goes to Candor's apps.
+
+A second copy of Firefox hands its page to the first one over D-Bus, a message service between
+programs. Candor's own apps do not use it. So the steward starts it with the first program from elsewhere, for
+that user only, and stops it 20 seconds after the last one (`steward/src/bus.rs`).
+
 ### The shared libraries
 
 Which ones, was decided by counting: `tools/library-survey.py` went through the downloads of 19
 popular programs (browsers, editors, chat, games, graphics) and listed what they expect
 from the system and do not bring along. What several of them want is there: glibc and the C++ runtime,
 GLib, GTK 3 with what it draws and writes with, the X11 and Wayland client libraries,
-fonts, NSS, CUPS, ALSA, D-Bus and udev as libraries, and a few small ones. With them come some
+fonts, NSS, CUPS, ALSA and udev as libraries, D-Bus, and a few small ones. With them come some
 things that programs look for: certificates (Mozilla's list), time zones, text encodings,
 the fonts, a list of file types, a keyboard, and Bash for their start scripts.
 
@@ -194,7 +220,7 @@ In QEMU without hardware help (a slow, emulated PC), by `tests/run.py`:
 
 | What | Result |
 |---|---|
-| Image | 95 MB, of which 46 MB firmware and 6 MB drivers for Wi-Fi, and 23 MB shared libraries and what belongs to them |
+| Image | 97 MB, of which 46 MB firmware and 6 MB drivers for Wi-Fi, and 23 MB shared libraries and what belongs to them |
 | Memory in use at the desktop, on a PC with 256 MB | 26 to 32 MB |
 | From switching on to the desktop, installed on a disk | 9 to 10 s (BIOS), 13 to 15 s (UEFI) |
 | Processor use when idle | about 1 % of one emulated core |
@@ -251,6 +277,8 @@ anyone, so that the root shell is gone.
   apps. It could also mark another program as allowed. Only the Install app can ask for a disk to be erased.
 - Sticks are mounted so that programs on them cannot gain rights. Other systems'
   partitions are opened read-only.
+- Names in a packed file that lead out of the folder are left out, and you are told. Nothing in it can
+  overwrite a file that was there before.
 - The filesystem inside an AppImage is read by the kernel itself. A file made to exploit a mistake
   there could gain more rights than a program should have, as a manipulated stick could anywhere.
 - What listens to the radio runs as a user of its own, with rights over the network but not over your files.

@@ -8,8 +8,9 @@
 use crate::terminal::Terminal;
 use candor_core::keys::Key;
 use candor_core::program::{self, Answer, Program, Run, Windows};
-use candor_core::proto::{FromSteward, Link, ToSteward};
-use candor_core::words;
+use candor_core::proto::{Act, FromSteward, Link, ToSteward};
+use candor_core::settings::home;
+use candor_core::{installed, words};
 use candor_ui::client::{run as window, App};
 use candor_ui::geom::rect;
 use candor_ui::text::{self, Font};
@@ -24,9 +25,15 @@ pub fn run(args: &[String]) {
     let Some(path) = args.get(go as usize).map(PathBuf::from) else { return };
     let known = program::identify(&path);
     match known.as_ref().map(|p| &p.answer) {
-        Some(Answer::Yes(r) | Answer::Perhaps(r, _)) if go || program::approved(&path) => start(&path, r),
+        Some(Answer::Yes(r) | Answer::Perhaps(r, _)) if go || trusted(&path) => start(&path, r, args.get(go as usize + 1..).unwrap_or(&[])),
         _ => window(Ask::new(path, known)),
     }
+}
+
+/// Has there been a yes to this one? Whatever is in the Start menu was put
+/// there by something that got one, and renews itself without asking again.
+fn trusted(path: &Path) -> bool {
+    program::approved(path) || installed::of_file(&home(), path).is_some()
 }
 
 fn name_of(path: &Path) -> String {
@@ -182,7 +189,8 @@ fn capital(s: &str) -> String {
 
 // ---- running it ----
 
-fn start(path: &Path, how: &Run) {
+fn start(path: &Path, how: &Run, more: &[String]) {
+    wait_for_bus();
     let mut how = how.clone();
     let mut _image = None;
     if how == Run::Image {
@@ -196,12 +204,54 @@ fn start(path: &Path, how: &Run) {
             }
         };
     }
-    let mut t = Terminal::program(path, &how);
+    let mut t = Terminal::program(path, &how, more);
     let windows = program::knows_windows(path, &how);
-    if windows != Windows::No && opens_windows(&mut t, windows) {
-        t.leave_likewise();
+    if windows != Windows::No {
+        if opens_windows(&mut t, windows) {
+            t.leave_likewise();
+        }
+        if t.over() && show_first_copy(path) {
+            return;
+        }
     }
     window(t);
+}
+
+/// The message bus is started together with the first program that may use it.
+fn wait_for_bus() {
+    let Some(at) = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().and_then(|a| a.strip_prefix("unix:path=").map(PathBuf::from)) else { return };
+    let began = Instant::now();
+    while std::os::unix::net::UnixStream::connect(&at).is_err() && began.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Some programs only run once: a second copy tells the first one what it was
+/// asked to do, and leaves. Then the first one is what the user wants to see.
+fn show_first_copy(path: &Path) -> bool {
+    let Ok(mut link) = Link::connect() else { return false };
+    link.send(&ToSteward::Watch);
+    let me = own_id();
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(3) && !link.closed {
+        for m in link.receive::<FromSteward>() {
+            if let FromSteward::State(s) = m {
+                let first = s.apps.iter().find(|a| a.id != me && a.file.as_deref().map(Path::new) == Some(path));
+                if let Some(a) = first.filter(|a| !a.starting) {
+                    link.send(&ToSteward::Do(Act::Show(a.id.clone())));
+                }
+                return first.is_some();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// What the steward calls this app.
+fn own_id() -> String {
+    let me = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    me.trim().rsplit('/').next().unwrap_or("").to_string()
 }
 
 fn open_image(fd: i32) -> Result<String, String> {
@@ -222,42 +272,76 @@ fn open_image(fd: i32) -> Result<String, String> {
 }
 
 /// Wait and see whether it opens a window. If it does, this only returns when
-/// the program is over. False if it turns out to be a text program after all.
+/// it is over, and with it whatever it started that has a window or is busy.
+/// False if it turns out to be a text program after all.
 fn opens_windows(t: &mut Terminal, sure: Windows) -> bool {
-    let me = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let me = me.trim().rsplit('/').next().unwrap_or("").to_string();
-    let Ok(mut link) = Link::connect() else { return false };
-    link.send(&ToSteward::Watch);
+    t.stay(true);
+    let seen = watch(t, sure);
+    t.stay(false);
+    seen
+}
+
+fn watch(t: &mut Terminal, sure: Windows) -> bool {
+    let me = own_id();
+    let connect = || {
+        let mut l = Link::connect().ok()?;
+        l.send(&ToSteward::Watch);
+        Some(l)
+    };
+    let mut link = connect();
     let began = Instant::now();
     let mut seen = false;
-    while !t.over() {
+    // when anything last happened after the program itself had ended
+    let mut busy: Option<Instant> = None;
+    loop {
+        let over = t.over();
+        if over && !t.left_something() {
+            return seen;
+        }
         // once it has a window, only its end is of interest
-        let news = (!seen).then(|| (link.fd(), link.wants_write()));
+        if seen && !over {
+            link = None;
+        } else if link.is_none() {
+            link = connect();
+        }
+        let news = link.iter().map(|l| (l.fd(), l.wants_write()));
         let mut fds: Vec<libc::pollfd> = t
             .fds()
             .into_iter()
             .chain(news)
             .map(|(fd, out)| libc::pollfd { fd, events: libc::POLLIN | if out { libc::POLLOUT } else { 0 }, revents: 0 })
             .collect();
-        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, if seen { -1 } else { 200 }) };
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, if seen && !over { -1 } else { 200 }) };
         t.ready();
-        if seen {
-            continue;
-        }
-        link.flush();
-        for m in link.receive::<FromSteward>() {
-            if let FromSteward::State(s) = m {
-                // we have no window, so a window in front has to be its own
-                seen |= s.apps.iter().any(|a| a.id == me && a.front);
+        let Some(l) = &mut link else {
+            if over || !seen {
+                return seen; // the steward is gone, and so are we soon
             }
+            continue;
+        };
+        l.flush();
+        if l.closed {
+            return seen;
+        }
+        for m in l.receive::<FromSteward>() {
+            if let FromSteward::State(s) = m {
+                // we have no window, so any window has to be its own
+                let Some(a) = s.apps.iter().find(|a| a.id == me) else { continue };
+                seen |= a.open;
+                if a.open || a.cpu > 0.02 || a.disk > 0.0 {
+                    busy = None;
+                }
+            }
+        }
+        if t.over() && busy.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(10) {
+            return seen; // some helper that was never told to go
         }
         // Large programs take their time on a small PC, and many print
         // something along the way. One that wants single keys is a text program.
         let (talking, silent) = if sure == Windows::Yes { (45, 60) } else { (2, 12) };
         let waited = began.elapsed().as_secs();
-        if !seen && (link.closed || t.wants_keys() || t.spoke() && waited >= talking || waited >= silent) {
+        if !seen && (t.wants_keys() || t.spoke() && waited >= talking || waited >= silent) {
             return false;
         }
     }
-    seen
 }

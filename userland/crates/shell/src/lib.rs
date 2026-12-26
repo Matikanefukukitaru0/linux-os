@@ -76,7 +76,7 @@ pub fn run(args: &[String]) {
     let mut fb = vec![0u32; (w * h) as usize];
     let mut paper = wallpaper::make(&desk.settings.wallpaper, w, h);
     let settings = watch_settings();
-    let folder = watch_desktop_folder();
+    let folder = watch_folders();
     let mut waiting: VecDeque<String> = VecDeque::new();
     let mut pause: Option<Instant> = None;
     let mut inbox = Vec::new();
@@ -157,6 +157,7 @@ pub fn run(args: &[String]) {
         if ready(folder) {
             drain(folder);
             desk.read_desktop_folder();
+            desk.read_installed();
         }
 
         if orders {
@@ -305,13 +306,13 @@ fn order(d: &mut Desktop, line: &str) {
     }
 }
 
-fn watch_desktop_folder() -> i32 {
-    let dir = home().join("Desktop");
-    let _ = std::fs::create_dir_all(&dir);
-    unsafe {
-        let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+/// What is on the desktop, and what programs there are in the Start menu.
+fn watch_folders() -> i32 {
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    for dir in [home().join("Desktop"), candor_core::installed::folder()] {
+        let _ = std::fs::create_dir_all(&dir);
         let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
-        libc::inotify_add_watch(fd, c.as_ptr(), libc::IN_CREATE | libc::IN_CLOSE_WRITE | libc::IN_DELETE | libc::IN_MOVE | libc::IN_ONLYDIR);
-        fd
+        unsafe { libc::inotify_add_watch(fd, c.as_ptr(), libc::IN_CREATE | libc::IN_CLOSE_WRITE | libc::IN_DELETE | libc::IN_MOVE | libc::IN_ONLYDIR) };
     }
+    fd
 }

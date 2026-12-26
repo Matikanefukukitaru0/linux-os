@@ -155,7 +155,7 @@ impl Desktop {
         let old = cv.push_clip(bar);
         cv.round_rect(rect(bar.x, bar.y, bar.w, bar.h + 20), round, if front { th.title } else { th.title_idle });
         let ink = if front { th.text } else { scale(th.dim, 210) };
-        app_tile(cv, rect(bar.x + 9, bar.y + 7, 20, 20), &w.app_id);
+        app_tile(cv, rect(bar.x + 9, bar.y + 7, 20, 20), self.sign(w));
         words_in(cv, rect(bar.x + 38, bar.y, bar.w - 38 - 146, TITLE), &w.title, Font::Bold, 13.5, ink);
         let max = w.place == Place::Max;
         for (i, (part, ic)) in [(Part::Close, "x"), (Part::Max, if max { "copy" } else { "square" }), (Part::Min, "minus")].iter().enumerate() {
@@ -195,7 +195,7 @@ impl Desktop {
                 cv.round_rect(c, 10, th.soft);
                 cv.round_border(c, 10, 2.0, th.accent);
             }
-            app_tile(cv, rect(c.x + 8, c.y + 8, 20, 20), &w.app_id);
+            app_tile(cv, rect(c.x + 8, c.y + 8, 20, 20), self.sign(w));
             words_in(cv, rect(c.x + 34, c.y + 6, c.w - 42, 24), &w.title, Font::Ui, 13.0, th.text);
             if let Some(s) = self.surfs.get(&w.surf).filter(|s| !s.px.is_empty()) {
                 let a = rect(c.x + 8, c.y + 34, c.w - 16, c.h - 42);

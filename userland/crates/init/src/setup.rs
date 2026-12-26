@@ -31,6 +31,11 @@ pub fn run() {
     chown("/run/user", USER);
     // for nobody else, which some programs insist on
     std::fs::set_permissions("/run/user", std::os::unix::fs::PermissionsExt::from_mode(0o700)).ok();
+    // Some programs want a number that tells this PC from others. It is a new
+    // one each time, so that nobody can recognise the PC by it.
+    if let Ok(id) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") {
+        std::fs::write("/run/machine-id", id.replace('-', "")).ok();
+    }
     std::fs::create_dir_all("/run/log").ok();
     unsafe {
         // the loopback interface, which many programs take for granted
@@ -98,7 +103,7 @@ fn home() {
     std::fs::create_dir_all("/data/home/you").ok();
     let _ = mount("/data/home", "/home", "", libc::MS_BIND, "");
     chown(HOME, USER);
-    for d in ["Desktop", "Documents", "Downloads", "Pictures", ".config", ".config/candor"] {
+    for d in ["Desktop", "Documents", "Downloads", "Pictures", ".config", ".config/candor", ".local", ".local/share", ".local/share/applications"] {
         let p = format!("{HOME}/{d}");
         if std::fs::create_dir(&p).is_ok() {
             chown(&p, USER);

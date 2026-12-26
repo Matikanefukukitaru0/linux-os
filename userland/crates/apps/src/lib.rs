@@ -1,6 +1,8 @@
 //! The apps that come with Candor. Each runs as a process of its own.
 
+mod browser;
 mod calculator;
+mod fetch;
 mod files;
 mod install;
 mod mines;
@@ -19,6 +21,8 @@ use candor_ui::client::run as window;
 /// Run the app called `name`. False if there is none.
 pub fn run(name: &str, args: &[String]) -> bool {
     match name {
+        "browser" if browser::Browser::passed_on(args) => {}
+        "browser" => window(browser::Browser::new(args)),
         "calculator" => window(calculator::Calculator::new(args)),
         "files" => window(files::Files::new(args)),
         "install" => window(install::Install::new()),

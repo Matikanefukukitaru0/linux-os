@@ -10,9 +10,10 @@
 Each test runs in a process of its own and takes about a minute at most, even
 without hardware help. Needs qemu-system-x86, ovmf, dosfstools, exfatprogs,
 mtools and e2fsprogs."""
-import glob, json, os, re, shutil, subprocess, sys, tempfile, time
+import glob, json, os, re, shutil, subprocess, sys, tempfile, time, zipfile, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mozilla import HOSTS, VERSION, Mozilla
 from vm import OUT, VM
 
 ISO = os.environ.get("ISO", f"{OUT}/candor.iso")
@@ -556,6 +557,184 @@ def programs_shared():
             v.keys("esc")
 
 
+FOX = """
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <gtk/gtk.h>
+/* a second copy hands over what it was given, as the real one does */
+static void got(GApplication *a, GFile **f, int n, const char *hint) {
+    FILE *o = fopen("/home/you/fox.txt", "a");
+    for (int i = 0; i < n; i++) {
+        const char *u = g_file_get_uri(f[i]);
+        GError *e = 0;
+        fprintf(o, "%s\\n", u);
+        fflush(o);
+        if (g_str_has_suffix(u, "/crash")) abort();
+        /* as after an update: it goes, and only then a new one comes */
+        if (g_str_has_suffix(u, "/restart")) {
+            if (fork()) _exit(0);
+            closefrom(3);
+            sleep(1);
+            execl("/home/you/Programs/Firefox/firefox", "firefox", NULL);
+        }
+        /* as when a download is clicked */
+        if (g_str_has_suffix(u, "/some.zip") && !g_app_info_launch_default_for_uri("file:///home/you/Downloads/some.zip", 0, &e)) fprintf(o, "%s\\n", e->message);
+    }
+    fclose(o);
+    g_application_activate(a);
+}
+static void shown(GApplication *a) {
+    if (gtk_application_get_windows(GTK_APPLICATION(a))) return;
+    GtkWidget *w = gtk_application_window_new(GTK_APPLICATION(a));
+    gtk_window_set_title(GTK_WINDOW(w), "A page - Fox");
+    gtk_window_set_default_size(GTK_WINDOW(w), 700, 450);
+    gtk_widget_show_all(w);
+}
+int main(int n, char **v) {
+    g_set_prgname("firefox");
+    GtkApplication *a = gtk_application_new("org.example.fox", G_APPLICATION_HANDLES_OPEN);
+    g_signal_connect(a, "open", G_CALLBACK(got), 0);
+    g_signal_connect(a, "activate", G_CALLBACK(shown), 0);
+    return g_application_run(G_APPLICATION(a), n, v);
+}
+"""
+
+
+def firefox():
+    """What Mozilla would send: a small program with the real one's name, packed the same way."""
+    d = f"{WORK}/fox"
+    icons = f"{d}/firefox/browser/chrome/icons/default"
+    os.makedirs(icons)
+    env = {**os.environ, "PATH": f"{OUT}/tools/gcc/bin:{os.environ['PATH']}"}
+    flags = subprocess.run(["x86_64-candor-linux-gnu-pkg-config", "--cflags", "--libs", "gtk+-3.0"], env=env, check=True, capture_output=True, text=True).stdout.split()
+    with open(f"{WORK}/fox.c", "w") as f:
+        f.write(FOX)
+    subprocess.run(["x86_64-candor-linux-gnu-gcc", "-w", "-o", f"{d}/firefox/firefox", f"{WORK}/fox.c", *flags], check=True, env=env)
+    # an orange square
+    line = b"\0" + b"\xff\x80\x20" * 128
+    part = lambda kind, b: len(b).to_bytes(4, "big") + kind + b + zlib.crc32(kind + b).to_bytes(4, "big")
+    with open(f"{icons}/default128.png", "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", bytes([0, 0, 0, 128, 0, 0, 0, 128, 8, 2, 0, 0, 0])) + part(b"IDAT", zlib.compress(line * 128)) + part(b"IEND", b""))
+    # large enough for the way it arrives to matter
+    with open(f"{d}/firefox/omni.ja", "wb") as f:
+        f.write(os.urandom(6 << 20))
+    return subprocess.run(["tar", "-C", d, "-cJ", "firefox"], check=True, capture_output=True).stdout
+
+
+@test
+def browser():
+    """Gets a browser from a stand-in for Mozilla, whatever goes wrong; links, downloads and packed files; removes it."""
+    os.mkdir(f"{WORK}/mozilla")
+    m = Mozilla(f"{WORK}/mozilla", firefox())
+    home = "/home/you"
+    with start(net=m.net) as v:
+        names = lambda: [a["name"] for a in v.state()["apps"]]
+        there = lambda: v.sh(f"ls {home}/Programs 2>/dev/null; ls -A {home}/Programs/.f* 2>/dev/null")
+        main = lambda: v.click(840, 522)  # the button at the bottom right
+        fetched = lambda: [a[2] for a in m.asked if a[1].endswith(".tar.xz")]
+        gone = lambda: wait(lambda: not v.app("browser"), 5)
+
+        # a stranger in place of Mozilla
+        v.sh(f"(cat /etc/hosts; for h in {' '.join(HOSTS)}; do echo 10.0.2.100 $h; done) > /run/hosts; mount --bind /run/hosts /etc/hosts")
+        v.sh("open http://example.org/some/page")
+        assert wait(lambda: v.app("browser"), 5)
+        time.sleep(1.2)
+        shot(v, "browser-offer")
+        main()
+        time.sleep(2.5)
+        shot(v, "browser-stranger")
+        assert not m.asked and not there(), (m.asked, there())
+
+        # Mozilla itself, but with the wrong file
+        with open(f"{WORK}/mozilla/ca.pem") as f:
+            v.sh(f"cat > /run/ca.pem <<'X'\n{f.read()}\nX\nchmod 644 /run/ca.pem; mount --bind /run/ca.pem /etc/ssl/certs/ca-certificates.crt")
+        right, m.sum = m.sum, "0" * 128
+        main()
+        assert wait(fetched, 15), m.asked
+        assert wait(lambda: not there(), 20), there()
+        time.sleep(0.5)
+        shot(v, "browser-wrong-file")
+        m.sum = right
+        assert "Firefox" not in v.sh(f"ls {home}/.local/share/applications")
+
+        # with a connection that breaks three times
+        m.asked.clear()
+        m.cut, m.cuts = 1_500_000, 3
+        main()
+        assert wait(lambda: "firefox.desktop" in v.sh(f"ls {home}/.local/share/applications"), 40), (m.asked, there())
+        ranges = fetched()
+        assert len(ranges) == 4 and ranges[0] is None and all(ranges[1:]), ranges
+        assert there() == "Firefox", there()
+        assert v.sh(f"stat -c %U {home}/Programs/Firefox/firefox") == "you"
+        assert all("you" not in (a[3] or "") and "Candor" not in (a[3] or "") for a in m.asked), m.asked
+
+        # it shows the page they came for, by itself
+        assert wait(lambda: v.sh(f"cat {home}/fox.txt 2>/dev/null") == "http://example.org/some/page", 25)
+        assert wait(lambda: any(a["name"] == "Firefox" and a["front"] for a in v.state()["apps"]), 10), v.state()["apps"]
+        assert gone(), "the window that fetched it is still there"
+        time.sleep(1)
+        shot(v, "browser-page")
+
+        # large and small again, it leaves nothing behind on the desktop
+        spots = lambda: [v.pixel(x, y) for x, y in ((1340, 20), (1340, 400), (700, 700))]
+        was = spots()
+        v.keys("meta_l", "up")
+        assert wait(lambda: not set(was) & set(spots()), 8), "it does not fill the screen"
+        time.sleep(1)
+        v.keys("meta_l", "down")
+        assert wait(lambda: spots() == was, 8), (v.shot(f"{OUT}/failed.png"), was, spots())
+
+        # further pages go to the copy that runs, wherever they come from
+        v.keys("meta_l", "d")
+        v.sh(f"echo '<p>hello' > '{home}/Documents/a page.html'; chown 1000:1000 {home}/Documents/*; open '{home}/Documents/a page.html'; xdg-open https://example.org/two")
+        want = {"http://example.org/some/page", f"file://{home}/Documents/a%20page.html", "https://example.org/two"}
+        assert wait(lambda: set(v.sh(f"cat {home}/fox.txt").split()) == want, 25), v.sh(f"cat {home}/fox.txt")
+        assert wait(lambda: names() == ["Firefox"] and v.state()["apps"][0]["front"], 10), v.state()["apps"]
+
+        # it may replace itself, as it does after an update, and is still the same app
+        v.sh("open https://example.org/restart")
+        assert wait(lambda: "/restart" in v.sh(f"cat {home}/fox.txt") and not v.state()["apps"][0]["open"], 15), v.state()["apps"]
+        assert wait(lambda: names() == ["Firefox"] and v.state()["apps"][0]["front"], 15), v.state()["apps"]
+        time.sleep(4)
+        assert names() == ["Firefox"], "it was ended together with the copy it replaced"
+
+        # a download is opened from inside it: Files offers to unpack it
+        with zipfile.ZipFile(f"{WORK}/some.zip", "w") as z:
+            z.writestr("Holiday/a.txt", "hello")
+            z.writestr("Holiday/deep/b.txt", "there")
+            z.writestr("../../outside.txt", "no")
+        with open(f"{WORK}/some.zip", "rb") as f:
+            octal = "".join(f"\\{b:03o}" for b in f.read())
+        v.sh(f"printf '{octal}' > {home}/Downloads/some.zip; chown 1000:1000 {home}/Downloads/*; open https://example.org/some.zip")
+        assert wait(lambda: v.app("files"), 15), v.sh(f"cat {home}/fox.txt")
+        time.sleep(1)
+        shot(v, "browser-unpack")
+        v.keys("ret")
+        time.sleep(1.5)
+        shot(v, "browser-unpacked")
+        inside = v.sh(f"cd {home}/Downloads; find . -type f | sort; ls {home}/*.txt /*.txt 2>/dev/null").split("\n")
+        assert inside == ["./Holiday/a.txt", "./Holiday/deep/b.txt", "./some.zip", f"{home}/fox.txt"], inside
+        v.keys("ret")
+        v.keys("alt", "f4")
+
+        # a crash of the copy that replaced the first is told like any other
+        v.sh("open https://example.org/crash")
+        assert wait(lambda: not names(), 15), names()
+        assert "Firefox stopped working" in v.sh("why diary"), v.sh("why diary")
+
+        # and out it goes, with everything that leads to it
+        v.sh("open browser --remove")
+        assert wait(lambda: v.app("browser"), 5)
+        time.sleep(1.2)
+        shot(v, "browser-remove")
+        main()
+        assert wait(lambda: "Firefox" not in v.sh(f"ls -R {home} | grep -i firefox; echo"), 8), v.sh(f"ls -R {home}")
+        assert "firefox" not in v.sh(f"cat {home}/.config/mimeapps.list")
+        # nothing for programs from elsewhere is left running
+        assert wait(lambda: not v.sh("pidof dbus-daemon"), 30), "the message bus still runs"
+
+
 # ---- sticks ----
 
 def changes(kind):
@@ -907,6 +1086,12 @@ def wifi_kinds():
         v.keys("meta_l", "n")
         time.sleep(1.5)
         shot(v, "wifi-sign-in")
+        # its page is one click away, and without a browser it says how to get one
+        v.click(1070, 523)
+        assert wait(lambda: v.app("browser"), 8), v.shot(f"{OUT}/sign-in.png")
+        time.sleep(1)
+        shot(v, "wifi-sign-in-page")
+        v.keys("alt", "f4")
         assert v.state()["wifi_address"].startswith("192.168.52."), "kept the address from the network before"
 
         v.sh("wifi forget Hotel")

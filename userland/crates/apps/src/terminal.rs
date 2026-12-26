@@ -442,22 +442,64 @@ struct Once {
     name: String,
     path: PathBuf,
     how: Run,
-    /// Tells when it is over, which its output does not.
+    /// What else is on its command line.
+    more: Vec<String>,
+    /// Tells how it ended, which its output does not.
     watch: RawFd,
+    /// Tells when nothing that it started is left either.
+    rest: RawFd,
+    /// Stay with what it started after its own end.
+    stay: bool,
     spoke: bool,
     /// How it ended: signal and code, in words, and how bad that is.
     end: Option<(Option<i32>, i32, String, Level)>,
 }
 
+/// Stand between a terminal and the program in it. Linux tells everything in a
+/// terminal to end as soon as the program that opened it does. But some
+/// programs start themselves anew, for example after an update, and others only
+/// start the real one. So this holds on to the terminal until all are gone.
+/// Returns in the process that is to become the program, or false if there is no
+/// room for it. For between fork and exec.
+unsafe fn hold(end: RawFd) -> bool {
+    let keys = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+    unsafe {
+        keys.iter().for_each(|s| _ = libc::signal(*s, libc::SIG_IGN));
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
+        let program = libc::fork();
+        if program < 0 {
+            return false;
+        }
+        if program == 0 {
+            keys.iter().for_each(|s| _ = libc::signal(*s, libc::SIG_DFL));
+            return true;
+        }
+        libc::dup2(end, 3);
+        libc::syscall(libc::SYS_close_range, 4, u32::MAX, 0);
+        let mut over = false;
+        loop {
+            let mut s = 0i32;
+            let pid = libc::waitpid(-1, &mut s, 0);
+            over |= pid == program;
+            if over && pid > 0 {
+                libc::write(3, (&raw const s).cast(), 4);
+            } else if pid < 0 && *libc::__errno_location() == libc::ECHILD {
+                libc::_exit(0);
+            }
+        }
+    }
+}
+
 impl Terminal {
     pub fn new(args: &[String]) -> Self {
         let dir = args.first().cloned().unwrap_or(home().to_string_lossy().into_owned());
-        Self::start("/bin/sh", &["-sh".into()], &dir, &[]).0
+        Self::start("/bin/sh", &["-sh".into()], &dir, &[], None).0
     }
 
     /// Run a program in the folder that it is in.
-    pub fn program(path: &Path, how: &Run) -> Self {
-        let args = program::command(path, how);
+    pub fn program(path: &Path, how: &Run, more: &[String]) -> Self {
+        let mut args = program::command(path, how);
+        args.extend(more.iter().cloned());
         let dir = path.parent().unwrap_or(Path::new("/")).to_string_lossy().into_owned();
         let mut env = vec![];
         if let Run::Inside(folder) = how {
@@ -465,19 +507,23 @@ impl Terminal {
             let file = path.to_string_lossy().into_owned();
             env = vec![("APPIMAGE", file.clone()), ("ARGV0", file), ("APPDIR", folder.clone()), ("OWD", dir.clone())];
         }
-        let (mut t, errno) = Self::start(&args[0], &args, &dir, &env);
+        let mut end_of = [-1; 2];
+        unsafe { libc::pipe2(end_of.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        let (mut t, errno) = Self::start(&args[0], &args, &dir, &env, Some(end_of[1]));
+        unsafe { libc::close(end_of[1]) };
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let watch = unsafe { libc::syscall(libc::SYS_pidfd_open, t.pid, 0) } as RawFd;
+        let rest = unsafe { libc::syscall(libc::SYS_pidfd_open, t.pid, 0) } as RawFd;
         let end = (errno != 0).then(|| (None, 127, format!("“{name}” could not be started. {}", program::refused(errno)), Level::Trouble));
         if errno != 0 {
             unsafe { libc::waitpid(t.pid, std::ptr::null_mut(), 0) };
         }
-        t.once = Some(Once { name, path: path.into(), how: how.clone(), watch, spoke: false, end });
+        t.once = Some(Once { name, path: path.into(), how: how.clone(), more: more.to_vec(), watch: end_of[0], rest, stay: false, spoke: false, end });
         t
     }
 
-    /// Also returns why the program could not be started, or 0.
-    fn start(file: &str, args: &[String], dir: &str, more: &[(&str, String)]) -> (Self, i32) {
+    /// Also returns why the program could not be started, or 0. With `end`,
+    /// that is where to write how it ended, see `hold`.
+    fn start(file: &str, args: &[String], dir: &str, more: &[(&str, String)], end: Option<RawFd>) -> (Self, i32) {
         let c = |s: &str| CString::new(s).unwrap_or_default();
         let mut fd = -1;
         let size = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
@@ -498,8 +544,10 @@ impl Terminal {
         let pid = unsafe {
             let pid = libc::forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null_mut(), &raw const size as *mut _);
             if pid == 0 {
-                libc::chdir(dir.as_ptr());
-                libc::execve(file.as_ptr(), args.as_ptr(), env.as_ptr());
+                if end.is_none_or(|end| hold(end)) {
+                    libc::chdir(dir.as_ptr());
+                    libc::execve(file.as_ptr(), args.as_ptr(), env.as_ptr());
+                }
                 let e = *libc::__errno_location();
                 libc::write(trouble[1], (&raw const e).cast(), 4);
                 libc::_exit(127);
@@ -540,11 +588,32 @@ impl Terminal {
         l[l.len().saturating_sub(12)..].iter().map(|l| if l.ends_with(' ') { format!("{} ", l.trim_end()) } else { l.clone() }).collect()
     }
 
+    /// What it started may crash long after its own end.
+    fn collect_rest(&mut self) {
+        let Some(o) = self.once.as_mut().filter(|o| o.stay) else { return };
+        let Some((None, 0, ..)) = o.end else { return };
+        let mut s = 0i32;
+        while unsafe { libc::read(o.watch, (&raw mut s).cast(), 4) } == 4 {
+            let signal = libc::WIFSIGNALED(s).then(|| libc::WTERMSIG(s));
+            if matches!(signal, Some(libc::SIGSEGV | libc::SIGBUS | libc::SIGABRT | libc::SIGTRAP | libc::SIGILL | libc::SIGFPE)) {
+                let (text, level) = program::ended(&o.name, &o.path, signal, 0, !o.spoke);
+                o.end = Some((signal, 0, text, level));
+                return;
+            }
+        }
+    }
+
     fn collect(&mut self) {
         let Some(o) = self.once.as_mut().filter(|o| o.end.is_none()) else { return };
-        let mut s = 0;
-        if unsafe { libc::waitpid(self.pid, &mut s, libc::WNOHANG) } != self.pid {
-            return;
+        let mut s = 0i32;
+        match unsafe { libc::read(o.watch, (&raw mut s).cast(), 4) } {
+            4 => {}
+            // whoever should have said it has been ended itself
+            0 => _ = unsafe { libc::waitpid(self.pid, &mut s, 0) },
+            _ => return,
+        }
+        if !o.stay {
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
         }
         let signal = libc::WIFSIGNALED(s).then(|| libc::WTERMSIG(s));
         let code = libc::WEXITSTATUS(s);
@@ -558,6 +627,25 @@ impl Terminal {
         if let Some(o) = &mut self.once {
             o.end = Some((signal, code, text, level));
         }
+    }
+
+    /// Whether to stay with what it started once it has ended itself. If not,
+    /// all of that is told that the terminal is gone, as when one is closed.
+    pub fn stay(&mut self, stay: bool) {
+        let over = self.over();
+        if let Some(o) = &mut self.once {
+            o.stay = stay;
+            if over && !stay {
+                unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// It ended, but something that it started has not.
+    pub fn left_something(&self) -> bool {
+        let Some(Once { end: Some(_), rest, .. }) = &self.once else { return false };
+        let mut p = libc::pollfd { fd: *rest, events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut p, 1, 0) == 0 }
     }
 
     /// End the way the program did, for the steward to see and explain.
@@ -581,7 +669,7 @@ impl Terminal {
     /// The strip that says how the program ended.
     fn verdict(&mut self, ui: &mut Ui, r: Rect) {
         let th = ui.th;
-        let Some(Once { path, how, end: Some((_, _, text, level)), .. }) = &self.once else { return };
+        let Some(Once { path, how, more, end: Some((_, _, text, level)), .. }) = &self.once else { return };
         let fine = *level == Level::Good;
         ui.cv.fill(r, if fine { th.back } else { th.level_soft(*level) });
         let mut r = r.inset2(12, 10);
@@ -608,12 +696,13 @@ impl Terminal {
         r.cut_top(((34 - lines * text::line_height(14.0)) / 2).max(0));
         ui.para(r, text, 14.0, th.text);
         if again {
-            let (path, how) = (path.clone(), how.clone());
+            let (path, how, more) = (path.clone(), how.clone(), more.clone());
             let (w, h) = (self.g.w, self.g.h);
-            for fd in [self.fd, self.once.as_ref().map_or(-1, |o| o.watch)] {
+            let (watch, rest) = self.once.as_ref().map_or((-1, -1), |o| (o.watch, o.rest));
+            for fd in [self.fd, watch, rest] {
                 unsafe { libc::close(fd) };
             }
-            *self = Terminal::program(&path, &how);
+            *self = Terminal::program(&path, &how, &more);
             self.g.resize(w, h);
             self.tell_size();
         }
@@ -731,7 +820,7 @@ impl App for Terminal {
     }
     fn fds(&self) -> Vec<(RawFd, bool)> {
         let mut v = if self.ended { vec![] } else { vec![(self.fd, !self.out.is_empty())] };
-        v.extend(self.once.iter().filter(|o| o.end.is_none()).map(|o| (o.watch, false)));
+        v.extend(self.once.iter().filter(|o| o.end.is_none() || o.stay).map(|o| (if o.end.is_none() { o.watch } else { o.rest }, false)));
         v
     }
     fn ready(&mut self) -> bool {
@@ -762,6 +851,8 @@ impl App for Terminal {
         if !self.over() {
             self.collect();
             any |= self.over();
+        } else {
+            self.collect_rest();
         }
         any
     }

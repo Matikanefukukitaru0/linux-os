@@ -96,8 +96,12 @@ impl Net {
         // Only a PC that has lost track of time asks the internet for it.
         if !self.clock_set && candor_core::clock::now() < 1_750_000_000 && self.reach == Reach::Online {
             self.clock_set = true;
-            start(&["ntpd", "-n", "-q", "-p", "pool.ntp.org"], "");
+            self.set_clock();
         }
+    }
+
+    pub fn set_clock(&mut self) {
+        start(&["ntpd", "-n", "-q", "-p", "pool.ntp.org"], "");
     }
 
     /// Check the way to the internet: when it is new, now and then while it

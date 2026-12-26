@@ -9,14 +9,14 @@ KVM = os.access("/dev/kvm", os.W_OK)
 
 # QEMU rounds widths down to a multiple of 8, so 1366 would come out slanted.
 class VM:
-    def __init__(self, iso=None, disks=(), memory=1024, cores=2, uefi=False, name="candor", extra=(), usb_iso=False, vars_file=None, keyboard=True, usb="qemu-xhci", cable=True):
+    def __init__(self, iso=None, disks=(), memory=1024, cores=2, uefi=False, name="candor", extra=(), usb_iso=False, vars_file=None, keyboard=True, usb="qemu-xhci", cable=True, net=""):
         self.dir = tempfile.mkdtemp(prefix="candor-vm-")
         s = lambda n: os.path.join(self.dir, n)
         cmd = ["qemu-system-x86_64", "-name", name, "-display", "none", "-m", str(memory), "-smp", str(cores),
                "-accel", "kvm" if KVM else "tcg,thread=multi", "-cpu", "host" if KVM else "max",
                "-vga", "none", "-device", "VGA,xres=1360,yres=768", "-rtc", "base=utc",
                "-device", f"{usb},id=usb", "-device", "usb-tablet,bus=usb.0", *(["-device", "usb-kbd,bus=usb.0"] if keyboard else []),
-               *(["-netdev", "user,id=n0", "-device", "e1000,netdev=n0"] if cable else ["-nic", "none"]),
+               *(["-netdev", f"user,id=n0{net}", "-device", "e1000,netdev=n0"] if cable else ["-nic", "none"]),
                "-chardev", f"socket,id=ser,path={s('serial')},server=on,wait=off,logfile={s('serial.log')}", "-serial", "chardev:ser",
                "-qmp", f"unix:{s('qmp')},server=on,wait=off"]
         if uefi:

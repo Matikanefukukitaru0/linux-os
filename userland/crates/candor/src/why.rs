@@ -83,9 +83,15 @@ pub fn what(args: &[String]) {
 }
 
 pub fn open(args: &[String]) {
-    let Some(what) = args.first() else { return println!("open APP, FILE or FOLDER") };
+    let Some(what) = args.first() else { return println!("open APP, FILE, FOLDER or WEB ADDRESS") };
+    // programs say it in different ways
+    let what = &match what.strip_prefix("file://") {
+        Some(p) => candor_core::files::unescape(&p[p.find('/').unwrap_or(0)..]),
+        None => what.clone(),
+    };
     let (app, args) = match apps::find(what) {
         Some(_) => (what.clone(), args[1..].to_vec()),
+        None if what.starts_with("http://") || what.starts_with("https://") => apps::web(what),
         None => {
             let path = match std::fs::canonicalize(what) {
                 Ok(p) => p,
@@ -94,8 +100,7 @@ pub fn open(args: &[String]) {
                     std::process::exit(1);
                 }
             };
-            let app = if path.is_dir() { "files" } else { apps::for_file(&path) };
-            (app.to_string(), vec![path.to_string_lossy().into_owned()])
+            if path.is_dir() { ("files".into(), vec![path.to_string_lossy().into_owned()]) } else { apps::opener(&path) }
         }
     };
     match Link::connect() {

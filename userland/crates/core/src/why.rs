@@ -155,6 +155,9 @@ fn network(s: &Snapshot, out: &mut Vec<Finding>) {
         }
     )];
     let mut fixes = vec![];
+    if s.reach == Reach::SignIn {
+        fixes.push(fix("Open the sign-in page", Act::Open { app: "browser".into(), args: vec![crate::net::SIGN_IN.into()] }));
+    }
     if let Some(b) = s.bars {
         facts.push(format!("Wi-Fi signal: {b} of 4 bars"));
         fixes.push(fix("Show networks", Act::ShowNetworks));

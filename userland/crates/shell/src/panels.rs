@@ -6,6 +6,7 @@ use candor_core::net::WifiAsk;
 use candor_core::proto::{Act, DriveState, Entry, RunState, Span, ToSteward};
 use candor_core::settings::home;
 use candor_core::why::Level;
+use candor_core::installed::{self, Installed};
 use candor_core::{apps, calc, clock, program, words};
 use candor_ui::canvas::{rgb, rgba, scale};
 use candor_ui::geom::{rect, Rect};
@@ -44,6 +45,8 @@ pub struct Panel {
 pub enum MenuFor {
     Desktop,
     Window(u32),
+    /// Which one of `Desktop::installed`.
+    Program(u32),
 }
 
 /// Things panels ask the desktop to do.
@@ -58,6 +61,8 @@ pub enum Do {
     NextLayout,
     Dismiss(usize),
     Menu((i32, i32), MenuFor),
+    /// Remove a program's file from the Start menu's folder.
+    Forget(PathBuf),
 }
 
 #[derive(Default)]
@@ -81,7 +86,7 @@ pub struct Data {
 
 struct Icon {
     label: String,
-    app: &'static str,
+    app: String,
     pic: (&'static str, u32),
     args: Vec<String>,
 }
@@ -90,18 +95,23 @@ fn open(app: &str, args: &[&str]) -> Do {
     Do::Launch(app.into(), args.iter().map(|a| a.to_string()).collect())
 }
 
-/// The app that opens a file or folder, and the icon and colour it is shown with.
-fn face(path: &Path) -> (&'static str, (&'static str, u32)) {
+/// The icon and colour a file or folder is shown with.
+fn face(path: &Path) -> (&'static str, u32) {
     if path.is_dir() {
-        return ("files", ("folder", 0xE0A02B));
+        return ("folder", 0xE0A02B);
     }
-    let app = apps::for_file(path);
-    let pic = match app {
+    match apps::for_file(path) {
         "program" => program::glance(path).map_or(("app-window", 0x8A93A3), |g| (g.0, g.1)),
         "pictures" => ("image", 0x8A5BC7),
+        "files" => ("file-archive", 0x9A6B2F),
+        "browser" => ("globe", 0x3559C7),
         _ => ("file-text", 0x5B86B5),
-    };
-    (app, pic)
+    }
+}
+
+/// Open a file or folder with whatever opens it.
+fn open_file(path: &Path) -> (String, Vec<String>) {
+    if path.is_dir() { ("files".into(), vec![path.to_string_lossy().into_owned()]) } else { apps::opener(path) }
 }
 
 impl Desktop {
@@ -109,9 +119,19 @@ impl Desktop {
         for id in PanelId::TOP_DOWN {
             self.panels.insert(id, Panel { dirty: true, ..Default::default() });
         }
+        self.read_installed();
         self.read_desktop_folder();
         for id in [PanelId::Bar, PanelId::Icons] {
             self.open_panel(id, true);
+        }
+    }
+
+    /// Which programs from elsewhere have a place in the Start menu.
+    pub fn read_installed(&mut self) {
+        self.installed = installed::list();
+        self.web = installed::browser();
+        for id in [PanelId::Bar, PanelId::Start] {
+            self.panel_changed(id);
         }
     }
 
@@ -119,7 +139,7 @@ impl Desktop {
     pub fn read_desktop_folder(&mut self) {
         let icon = |label: &str, app, pic, args: &[&str]| Icon {
             label: label.into(),
-            app,
+            app: String::from(app),
             pic,
             args: args.iter().map(|a| a.to_string()).collect(),
         };
@@ -137,9 +157,9 @@ impl Desktop {
             if name.starts_with('.') {
                 continue;
             }
+            // who opens it is only settled when it is opened
             let path = e.path().to_string_lossy().into_owned();
-            let (app, pic) = face(&e.path());
-            v.push(icon(&name, app, pic, &[&path]));
+            v.push(Icon { label: name, app: String::new(), pic: face(&e.path()), args: vec![path] });
         }
         self.data.icons = v;
         self.panel_changed(PanelId::Icons);
@@ -413,15 +433,18 @@ impl Desktop {
         r.cut_right(8);
 
         // pinned apps that are not open yet, then the open windows
-        for app in ["files", "notepad", "terminal"] {
-            if self.wins.iter().any(|w| w.mapped && w.app_id == app) {
+        let web = self.web.as_ref();
+        for app in ["files", "browser", "notepad", "terminal"] {
+            let web = web.filter(|_| app == "browser");
+            let sign = web.map_or(app.to_string(), |w| w.sign());
+            if self.wins.iter().any(|w| w.mapped && self.sign(w) == sign) || self.state.apps.iter().any(|a| a.starting && a.sign() == sign) {
                 continue;
             }
             let b = r.cut_left(42).inset2(2, 5);
             if bar_button(ui, app, b, false).click {
-                out.push(open(app, &[]));
+                out.push(web.map_or(open(app, &[]), |w| Do::Launch("program".into(), w.args(None))));
             }
-            app_tile(&mut ui.cv, b.centered(24, 24), app);
+            app_tile(&mut ui.cv, b.centered(24, 24), &sign);
         }
         r.cut_left(4);
         let mut wins: Vec<_> = self.wins.iter().filter(|w| w.mapped).collect();
@@ -447,7 +470,7 @@ impl Desktop {
             }
             let mut t = b;
             let i = t.cut_left(34.min(b.w)).centered(22, 22);
-            app_tile(&mut ui.cv, i, &w.app_id);
+            app_tile(&mut ui.cv, i, self.sign(w));
             let run = self.run_state(w);
             if run != RunState::Running {
                 ui.cv.round_rect(i, 5, scale(bar::BACK, 150));
@@ -463,14 +486,16 @@ impl Desktop {
                 } else {
                     bar::DIM
                 };
-                let name = if w.title.is_empty() { w.name() } else { &w.title };
+                // some windows of programs from elsewhere have no title at all
+                let of = self.state.apps.iter().find(|a| w.title.is_empty() && w.app_id == "program" && w.run_id.as_ref() == Some(&a.id));
+                let name = of.map_or(if w.title.is_empty() { w.name() } else { &w.title }, |a| &a.name);
                 ui.text(t, name, Font::Ui, 13.0, c, Align::Left);
             }
         }
         for a in starting {
             let mut t = r.cut_left(each).inset2(2, 5);
             let i = t.cut_left(34.min(t.w)).centered(22, 22);
-            app_tile(&mut ui.cv, i, &a.app);
+            app_tile(&mut ui.cv, i, a.sign());
             ui.cv.round_rect(i, 5, scale(bar::BACK, 150));
             t.cut_right(6);
             if t.w > 20 {
@@ -550,17 +575,35 @@ impl Desktop {
             d.chosen = 0;
         }
         if d.query.trim().is_empty() {
+            // ours, with the browser in its place once there is one, then the rest
+            let ours = apps::APPS.iter().filter(|a| a.id != "install" || self.state.trying);
+            let ours = ours.map(|a| match &self.web {
+                Some(w) if a.id == "browser" => Err(w),
+                _ => Ok(a),
+            });
+            let others = self.installed.iter().filter(|i| self.web.as_ref() != Some(i)).map(Err);
+            let all: Vec<Result<&apps::AppInfo, &Installed>> = ours.chain(others).collect();
             let cols = 4;
             let cw = r.w / cols;
-            ui.scroll("apps", r, (apps::APPS.len() as i32 + cols - 1) / cols * 104, |ui, a| {
-                for (i, app) in apps::APPS.iter().filter(|a| a.id != "install" || self.state.trying).enumerate() {
+            ui.scroll("apps", r, (all.len() as i32 + cols - 1) / cols * 104, |ui, a| {
+                for (i, app) in all.iter().enumerate() {
                     let i = i as i32;
                     let c = rect(a.x + i % cols * cw, a.y + i / cols * 104, cw, 104).inset(3);
-                    if ui.item(id_of(app.id), c, false).click {
-                        out.push(open(app.id, &[]));
+                    let (name, sign, start) = match app {
+                        Ok(a) => (a.name, a.id.to_string(), open(a.id, &[])),
+                        Err(p) => (p.name.as_str(), p.sign(), Do::Launch("program".into(), p.args(None))),
+                    };
+                    let h = ui.item(id_of((name, i)), c, false);
+                    if h.click {
+                        out.push(start);
                     }
-                    app_tile(&mut ui.cv, rect(c.x + (c.w - 44) / 2, c.y + 12, 44, 44), app.id);
-                    ui.text(rect(c.x + 2, c.y + 62, c.w - 4, 24), app.name, Font::Ui, 13.0, th.text, Align::Center);
+                    if let (true, Err(p)) = (h.right, app) {
+                        let at = self.installed.iter().position(|i| i == *p).unwrap_or(0);
+                        let me = self.panel_rect(PanelId::Start);
+                        out.push(Do::Menu((me.x + c.x + 20, me.y + c.y + 60), MenuFor::Program(at as u32)));
+                    }
+                    app_tile(&mut ui.cv, rect(c.x + (c.w - 44) / 2, c.y + 12, 44, 44), &sign);
+                    ui.text(rect(c.x + 2, c.y + 62, c.w - 4, 24), name, Font::Ui, 13.0, th.text, Align::Center);
                 }
             });
             if typed.done && d.power {
@@ -571,6 +614,7 @@ impl Desktop {
 
         enum Hit<'a> {
             App(&'a apps::AppInfo),
+            Program(&'a Installed),
             Networks,
             File(&'a Path),
             Sum(String),
@@ -579,7 +623,10 @@ impl Desktop {
         if d.query.contains(|c: char| c.is_ascii_digit()) && d.query.trim().parse::<f64>().is_err() {
             hits.extend(calc::eval(&d.query).map(|v| Hit::Sum(calc::show(v))));
         }
-        hits.extend(apps::search(&d.query).into_iter().map(Hit::App));
+        hits.extend(installed::search(&self.installed, &d.query, true).into_iter().map(Hit::Program));
+        // whoever has a browser does not need the app that gets one
+        hits.extend(apps::search(&d.query).into_iter().filter(|a| a.id != "browser" || self.web.is_none()).map(Hit::App));
+        hits.extend(installed::search(&self.installed, &d.query, false).into_iter().map(Hit::Program));
         let q = d.query.trim().to_lowercase();
         if ["wi-fi", "wifi", "internet", "network", "wireless"].iter().any(|w| w.starts_with(&q)) {
             hits.push(Hit::Networks);
@@ -616,12 +663,16 @@ impl Desktop {
                         app_tile(&mut ui.cv, pic, a.id);
                         (a.name.to_string(), a.about.to_string())
                     }
+                    Hit::Program(p) => {
+                        app_tile(&mut ui.cv, pic, &p.sign());
+                        (p.name.clone(), if p.about.is_empty() { "Program".into() } else { p.about.clone() })
+                    }
                     Hit::Networks => {
                         tile(&mut ui.cv, pic, "wifi", 0x3E6FB5);
                         ("Wi-Fi and internet".into(), "Join a network, or see why there is no internet".into())
                     }
                     Hit::File(p) => {
-                        let (_, (ic, color)) = face(p);
+                        let (ic, color) = face(p);
                         tile(&mut ui.cv, pic, ic, color);
                         let at = p.parent().map(|x| x.strip_prefix(home()).unwrap_or(x).to_string_lossy().into_owned()).unwrap_or_default();
                         (p.file_name().unwrap().to_string_lossy().into_owned(), if at.is_empty() { "Home".into() } else { at })
@@ -641,8 +692,12 @@ impl Desktop {
             }
             out.push(match h {
                 Hit::App(a) => open(a.id, &[]),
+                Hit::Program(p) => Do::Launch("program".into(), p.args(None)),
                 Hit::Networks => Do::Toggle(PanelId::Net),
-                Hit::File(p) => open(face(p).0, &[&p.to_string_lossy()]),
+                Hit::File(p) => {
+                    let (app, args) = open_file(p);
+                    Do::Launch(app, args)
+                }
                 Hit::Sum(_) => open("calculator", &[&d.query]),
             });
         }
@@ -727,7 +782,7 @@ impl Desktop {
             // apps that are not running at full tilt, and why
             for a in s.apps.iter().filter(|a| a.slowed || matches!(a.run, RunState::Napping | RunState::Paused)) {
                 let mut c = r.cut_top(48);
-                app_tile(&mut ui.cv, c.cut_left(40).centered(28, 28), &a.app);
+                app_tile(&mut ui.cv, c.cut_left(40).centered(28, 28), a.sign());
                 let (label, act, text) = match a.run {
                     RunState::Napping => ("Wake", Act::Resume(a.id.clone()), if a.packed > 0 {
                         format!("Napping, {} packed away. Click its window to wake it.", words::size(a.packed))
@@ -895,6 +950,22 @@ impl Desktop {
                 (entry("palette", "Change the background", "", true), |_, _| vec![open("settings", &["look"])]),
                 (entry("settings", "Settings", "Win+I", true), |_, _| vec![open("settings", &[])]),
             ],
+            MenuFor::Program(i) => {
+                let p = self.installed.get(*i as usize);
+                let fetched = p.is_some_and(|p| p.entry.ends_with("firefox.desktop") && p.file.starts_with(home().join("Programs")));
+                vec![
+                    (entry("play", "Open", "", p.is_some()), |d, i| with(d, i, |p| Do::Launch("program".into(), p.args(None)))),
+                    (entry("folder-open", "Show where it is", "", p.is_some()), |d, i| {
+                        with(d, i, |p| open("files", &[&p.file.parent().unwrap_or(Path::new("/")).to_string_lossy()]))
+                    }),
+                    (separator(), nothing),
+                    if fetched {
+                        (entry("trash-2", "Remove it from this PC…", "", true), |_, _| vec![open("browser", &["--remove"])])
+                    } else {
+                        (entry("x", "Take it out of this menu", "", p.is_some()), |d, i| with(d, i, |p| Do::Forget(p.entry.clone())))
+                    },
+                ]
+            }
             MenuFor::Window(id) => {
                 let run = self.win(*id).map_or(RunState::Running, |w| self.run_state(w));
                 let min = self.win(*id).is_some_and(|w| w.minimized);
@@ -917,7 +988,7 @@ impl Desktop {
     fn menu(&self, ui: &mut Ui, d: &mut Data, out: &mut Vec<Do>) {
         let th = ui.th;
         let Some((_, what)) = &d.menu else { return };
-        let id = if let MenuFor::Window(id) = what { *id } else { 0 };
+        let id = if let MenuFor::Window(id) | MenuFor::Program(id) = what { *id } else { 0 };
         let r = ui.full();
         ui.cv.round_rect(r, 8, th.card);
         ui.cv.round_border(r, 8, 1.0, th.line);
@@ -952,7 +1023,8 @@ impl Desktop {
                 d.icon_chosen = Some(i);
             }
             if h.double {
-                out.push(Do::Launch(ic.app.into(), ic.args.clone()));
+                let (app, args) = if ic.app.is_empty() { open_file(ic.args[0].as_ref()) } else { (ic.app.clone(), ic.args.clone()) };
+                out.push(Do::Launch(app, args));
             }
             if d.icon_chosen == Some(i) {
                 ui.cv.round_rect(c, 6, rgba(0xBFD2FF, 70));
@@ -968,6 +1040,11 @@ impl Desktop {
 }
 
 const SHADE: i32 = 24;
+
+/// Do something with one of the programs in the Start menu.
+fn with(d: &Desktop, i: u32, f: fn(&Installed) -> Do) -> Vec<Do> {
+    d.installed.get(i as usize).map(f).into_iter().collect()
+}
 
 fn cap(s: &str) -> String {
     let mut c = s.chars();
@@ -1020,6 +1097,9 @@ fn list_files() -> Vec<PathBuf> {
             }
             if out.len() >= 4000 {
                 return out;
+            }
+            if depth == 0 && e.file_name() == "Programs" {
+                continue; // what programs are made of is nobody's document
             }
             if depth < 4 && e.file_type().is_ok_and(|t| t.is_dir()) {
                 todo.push((e.path(), depth + 1));

@@ -3,6 +3,7 @@
 //! processor and who takes a nap, looks after USB sticks, and explains.
 
 mod apps;
+mod bus;
 mod diary;
 mod drives;
 mod images;
@@ -80,6 +81,7 @@ struct Steward {
     clients: Vec<Client>,
     bell: Bell,
     apps: Apps,
+    bus: bus::Bus,
     drives: Drives,
     meter: Meter,
     net: net::Net,
@@ -119,6 +121,7 @@ pub fn run() -> ! {
         clients: Vec::new(),
         bell: bell.clone(),
         apps: Apps::adopt(bell.clone()),
+        bus: bus::Bus::adopt(),
         drives: Drives::new(bell.clone()),
         meter: Meter::new(),
         net: net::Net::new(bell.clone()),
@@ -314,8 +317,8 @@ impl Steward {
                 self.clients[i].link.send(&s);
             }
             ToSteward::Do(a) => self.act(a),
-            ToSteward::Focus { front, visible } => {
-                self.apps.focus(front, &visible, &self.settings);
+            ToSteward::Focus { front, visible, open } => {
+                self.apps.focus(front, &visible, &open, &self.settings);
                 self.show(true);
             }
             ToSteward::NotAnswering { app, seconds } => self.apps.silent(&app, seconds),
@@ -368,6 +371,7 @@ impl Steward {
                     });
                 }
             }
+            ToSteward::SetClock => self.net.set_clock(),
             ToSteward::PowerOff => sys::ask_init(libc::SIGUSR1),
             ToSteward::Restart => sys::ask_init(libc::SIGUSR2),
             ToSteward::Sleep => {
@@ -383,6 +387,9 @@ impl Steward {
     fn act(&mut self, a: Act) {
         match a {
             Act::Open { app, args } => {
+                if app == "program" {
+                    self.bus.start();
+                }
                 if let Err(e) = self.apps.open(&app, &args) {
                     self.log(Level::Trouble, &format!("{app} could not be opened"), &e, true);
                 }
@@ -390,6 +397,12 @@ impl Steward {
             Act::ShowNetworks => {
                 for c in self.clients.iter_mut().filter(|c| c.desktop) {
                     c.link.send(&FromSteward::ShowNetworks);
+                }
+            }
+            Act::Show(id) => {
+                self.apps.wake(&id);
+                for c in self.clients.iter_mut().filter(|c| c.desktop) {
+                    c.link.send(&FromSteward::ShowWindow(id.clone()));
                 }
             }
             Act::Close(id) => {
@@ -433,6 +446,7 @@ impl Steward {
     fn reap(&mut self) {
         while let Some((pid, signal, code)) = sys::reap() {
             self.net.reaped(pid);
+            self.bus.reaped(pid);
             self.radio.ask(wifi::Ask::Ended(pid));
             if self.install.as_ref().is_some_and(|i| i.pid == pid) {
                 self.install_news();
@@ -553,6 +567,7 @@ impl Steward {
         self.net.tick(self.wifi.joined().map(|j| j.0));
         self.meter.tick(&self.drives);
         self.apps.tick();
+        self.bus.tick(self.apps.any_from_elsewhere());
         let mut snap = self.meter.snapshot(self.apps.samples(), self.install.is_some().then(|| "installing itself on a disk".to_string()));
         let (name, bars) = self.wifi.joined().map_or(("", None), |j| (j.1, Some(j.2)));
         (snap.reach, snap.via) = self.net.reach(name);

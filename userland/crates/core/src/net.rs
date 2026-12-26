@@ -189,6 +189,10 @@ pub enum Reach {
     Online,
 }
 
+/// A page without https, so that a network that wants you to sign in can put
+/// its own in place of it. Mozilla keeps it for just this.
+pub const SIGN_IN: &str = "http://detectportal.firefox.com/canonical.html";
+
 impl Reach {
     /// A title and an explanation, for what stands between you and the internet.
     pub fn words(self, via: &str) -> Option<(&'static str, String)> {
@@ -212,7 +216,7 @@ impl Reach {
             ),
             Reach::SignIn => (
                 "This network probably wants you to sign in",
-                format!("Whatever this PC asks for, {via} answers with itself. Hotels and cafés do that until you have signed in on their web page, which needs a browser. Candor has none yet."),
+                format!("Whatever this PC asks for, {via} answers with itself. Hotels and cafés do that until you have signed in on their web page."),
             ),
         })
     }

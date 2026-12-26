@@ -76,7 +76,7 @@ impl TaskManager {
                     ui.text(c, &text, if hot { Font::Bold } else { Font::Ui }, 13.5, if hot { th.busy } else { th.text }, Align::Right);
                 }
                 let i = l.cut_left(30);
-                app_tile(&mut ui.cv, i.centered(26, 26), &a.app);
+                app_tile(&mut ui.cv, i.centered(26, 26), a.sign());
                 l.cut_left(10);
                 let word = run_word(a);
                 if word.is_empty() {

@@ -5,6 +5,7 @@
 //! confirmed it, and problems that can be known beforehand are told
 //! beforehand, not after twenty minutes.
 
+use crate::packed;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
@@ -25,6 +26,8 @@ pub enum Job {
     Delete(Vec<PathBuf>),
     /// Things in the recycle bin, back to where they were.
     Restore(Vec<PathBuf>),
+    /// Take out what is in a packed file, and put it next to it.
+    Unpack(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +43,9 @@ pub enum News {
     /// Something with this name is already there. Waits for an `Answer`, and
     /// whether it goes for all others as well.
     Clash { name: String },
+    /// Where the unpacked things are, and the names of those that would have
+    /// ended up elsewhere, and so were left out.
+    Made(PathBuf, Vec<String>),
     /// Finished; with what went wrong, if anything did.
     End(Result<(), String>),
 }
@@ -87,6 +93,7 @@ pub fn run(job: Job, w: Work) {
         Job::Recycle(v) => r.recycle(&v),
         Job::Delete(v) => v.iter().try_for_each(|p| r.delete(p)),
         Job::Restore(v) => r.restore(&v),
+        Job::Unpack(p) => r.unpack(&p),
     };
     (r.w.tell)(News::End(match out {
         Ok(()) | Err(Trouble::Stopped) => Ok(()),
@@ -378,6 +385,73 @@ impl Run {
         Ok(())
     }
 
+    fn unpack(&mut self, from: &Path) -> Res<()> {
+        let kind = packed::kind(from);
+        let there = from.parent().unwrap_or(Path::new("/"));
+        self.p.total = fail(fs::metadata(from), from)?.len();
+        if kind == Some(packed::Kind::Zip) {
+            let c = packed::look(from).map_err(Trouble::Failed)?;
+            if c.locked {
+                return Err(Trouble::Failed("It is locked with a password. Candor cannot open those yet.".into()));
+            }
+            if let Some((free, _)) = room(there).filter(|r| r.0 < c.bytes) {
+                return Err(Trouble::Failed(format!(
+                    "There is not enough room: unpacked it needs {}, and there are {} free.",
+                    crate::words::size(c.bytes),
+                    crate::words::size(free)
+                )));
+            }
+            self.p.total = c.bytes;
+        }
+        self.report(true);
+        // Out of sight until it is complete.
+        let bare = packed::bare(from);
+        let part = free_name(&there.join(format!(".{bare}.unpacking")));
+        fail(fs::create_dir(&part), &there.join(&bare))?;
+        let out = self.take_out(from, &part, kind == Some(packed::Kind::Zip));
+        let out = out.and_then(|left_out| {
+            // If all of it is in one folder, that is the one people want to
+            // see. If not, nobody wants the pieces strewn all over the place.
+            let top: Vec<PathBuf> = fail(fs::read_dir(&part), from)?.flatten().map(|e| e.path()).collect();
+            let (what, to) = match &top[..] {
+                [one] if !name(one).starts_with('.') => (one.clone(), there.join(name(one))),
+                _ => (part.clone(), there.join(&bare)),
+            };
+            let to = free_name(&to);
+            fail(fs::rename(&what, &to), &to)?;
+            self.settle_down(there)?;
+            (self.w.tell)(News::Made(to, left_out));
+            Ok(())
+        });
+        let _ = fs::remove_dir_all(&part);
+        out
+    }
+
+    fn take_out(&mut self, from: &Path, part: &Path, zip: bool) -> Res<Vec<String>> {
+        let me = std::cell::RefCell::new(&mut *self);
+        let more = |n: u64, name: Option<&str>| {
+            let mut r = me.borrow_mut();
+            r.p.done += n;
+            if let Some(name) = name {
+                r.p.name = name.into();
+            }
+            r.report(false);
+            !r.w.stop.load(Relaxed)
+        };
+        let mut step = |name: &str, n: u64| more(if zip { n } else { 0 }, Some(name));
+        let read = |n: u64| {
+            more(if zip { 0 } else { n }, None);
+        };
+        let mut out = packed::Out::new(part.into(), &mut step);
+        let end = packed::unpack(from, &mut out, &read);
+        end.map(|()| out.left_out).map_err(|e| match e {
+            packed::Trouble::Stopped => Trouble::Stopped,
+            packed::Trouble::Reading(e) => Trouble::Failed(packed::plain(&e)),
+            packed::Trouble::Writing(e, what) => Trouble::Failed(plain(&e, &what)),
+            packed::Trouble::Said(s) => Trouble::Failed(s),
+        })
+    }
+
     fn restore(&mut self, v: &[PathBuf]) -> Res<()> {
         for p in v {
             let info = info_of(p);
@@ -428,7 +502,8 @@ fn escape(s: &str) -> String {
         .collect()
 }
 
-fn unescape(s: &str) -> String {
+/// "%20" back to a space, and so on.
+pub fn unescape(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -483,6 +558,51 @@ mod tests {
 
     fn ok(n: &[News]) -> bool {
         n.last() == Some(&News::End(Ok(())))
+    }
+
+    #[test]
+    fn unpacked_things_land_where_people_look() {
+        use std::io::Write;
+        let d = std::env::temp_dir().join(format!("candor-unpack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let zip = |name: &str, files: &[&str]| {
+            let mut z = zip::ZipWriter::new(fs::File::create(d.join(name)).unwrap());
+            for f in files {
+                z.start_file(*f, zip::write::SimpleFileOptions::default()).unwrap();
+                z.write_all(f.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        };
+        let made = |n: &[News]| n.iter().find_map(|n| if let News::Made(p, left) = n { Some((name(p), left.clone())) } else { None });
+
+        // a folder of its own stays the only one
+        zip("one.zip", &["Game/run", "Game/data/x"]);
+        for want in ["Game", "Game (2)"] {
+            let n = go(Job::Unpack(d.join("one.zip")), &[]);
+            assert!(ok(&n), "{n:?}");
+            assert_eq!(made(&n), Some((want.into(), vec![])));
+            assert!(d.join(want).join("data/x").is_file());
+        }
+        // loose pieces get one, named after the file
+        zip("many.zip", &["a", "b", "../c"]);
+        assert_eq!(made(&go(Job::Unpack(d.join("many.zip")), &[])), Some(("many".into(), vec!["../c".into()])));
+        assert!(d.join("many/a").is_file() && d.join("many/b").is_file() && !d.join("c").exists());
+
+        // half a file: says so, and leaves nothing behind
+        let whole = fs::read(d.join("one.zip")).unwrap();
+        fs::write(d.join("half.zip"), &whole[..whole.len() / 2]).unwrap();
+        assert!(matches!(go(Job::Unpack(d.join("half.zip")), &[]).last(), Some(News::End(Err(_)))));
+        // stopped at once: the same
+        let (_at, ar) = channel();
+        let (nt, _nr) = channel();
+        let w = quietly(ar, nt);
+        w.stop.store(true, Relaxed);
+        run(Job::Unpack(d.join("one.zip")), w);
+        let mut there: Vec<String> = fs::read_dir(&d).unwrap().flatten().map(|e| name(&e.path())).collect();
+        there.sort();
+        assert_eq!(there, ["Game", "Game (2)", "half.zip", "many", "many.zip", "one.zip"]);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

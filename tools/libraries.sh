@@ -248,7 +248,8 @@ make_libepoxy() {
 	mes libepoxy -Dtests=false -Dglx=yes -Degl=yes -Dx11=true
 }
 
-make_dbus() { mes dbus -Dmessage_bus=false -Dtools=false -Dmodular_tests=disabled -Dinstalled_tests=false -Dsystemd=disabled -Dselinux=disabled -Dapparmor=disabled \
+# with the bus itself: it lets a program that is started twice find its first copy
+make_dbus() { mes dbus -Dmessage_bus=true -Duser_session=false -Depoll=enabled -Dinotify=disabled -Dtools=false -Dmodular_tests=disabled -Dinstalled_tests=false -Dsystemd=disabled -Dselinux=disabled -Dapparmor=disabled \
 	-Dlibaudit=disabled -Dx11_autolaunch=disabled -Ddoxygen_docs=disabled -Dducktype_docs=disabled -Dqt_help=disabled -Dxml_docs=disabled; }
 make_at_spi2_core() { mes at-spi2-core -Dintrospection=disabled -Ddocs=false -Duse_systemd=false -Dx11=enabled -Dgtk2_atk_adaptor=false -Ddbus_daemon=/usr/bin/dbus-daemon; }
 make_gtk() { mes gtk -Dintrospection=false -Ddemos=false -Dexamples=false -Dtests=false -Dman=false -Dgtk_doc=false -Dprint_backends=file -Dx11_backend=true -Dwayland_backend=true; }
@@ -335,7 +336,9 @@ shared() {
 		mkdir -p "$l/$d"; for f in "$SYS/usr/lib64/$d"/*.so; do $HOSTED-strip --strip-unneeded -o "$l/$d/${f##*/}" "$f"; done
 	done
 
-	$HOSTED-strip -o "$r/bin/bash" "$SYS/usr/bin/bash"; chmod 755 "$r/bin/bash"
+	for f in bash dbus-daemon; do $HOSTED-strip -o "$r/bin/$f" "$SYS/usr/bin/$f"; chmod 755 "$r/bin/$f"; done
+	# starts whatever opens a file, for programs that have one opened
+	mkdir -p "$r/usr/libexec"; $HOSTED-strip -o "$r/usr/libexec/gio-launch-desktop" "$SYS/usr/libexec/gio-launch-desktop"; chmod 755 "$r/usr/libexec/gio-launch-desktop"
 	cp -r "$SYS"/usr/share/alsa/{alsa.conf,cards,pcm} "$r/usr/share/alsa/"
 	cp -r "$SYS"/usr/share/X11/locale/{C,en_US.UTF-8,compose.dir,locale.alias,locale.dir} "$r/usr/share/X11/locale/"
 	# Programs get the keyboard from the desktop, but some make up their mind about a

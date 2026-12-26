@@ -1,0 +1,23 @@
+[Default Applications]
+inode/directory=candor.desktop
+text/plain=candor.desktop
+image/png=candor.desktop
+image/jpeg=candor.desktop
+application/zip=candor.desktop
+application/x-tar=candor.desktop
+application/x-compressed-tar=candor.desktop
+application/x-xz-compressed-tar=candor.desktop
+application/x-bzip2-compressed-tar=candor.desktop
+application/x-bzip-compressed-tar=candor.desktop
+application/x-zstd-compressed-tar=candor.desktop
+application/gzip=candor.desktop
+application/x-xz=candor.desktop
+application/x-bzip2=candor.desktop
+application/x-bzip=candor.desktop
+application/zstd=candor.desktop
+application/x-executable=candor.desktop
+application/x-sharedlib=candor.desktop
+application/x-pie-executable=candor.desktop
+application/x-shellscript=candor.desktop
+application/vnd.appimage=candor.desktop
+application/x-iso9660-appimage=candor.desktop

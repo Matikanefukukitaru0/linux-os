@@ -19,6 +19,8 @@ pub enum Act {
     /// Leave it running on a small share of the processor.
     Slow(String),
     FullSpeed(String),
+    /// Put its window in front.
+    Show(String),
     /// Ask it to close, as its X button does.
     Close(String),
     /// End it now, unsaved work and all.
@@ -37,8 +39,9 @@ pub enum ToSteward {
     /// An app that wants `State` messages too.
     Watch,
     Do(Act),
-    /// Which app is in front, and which have a window on screen.
-    Focus { front: Option<String>, visible: Vec<String> },
+    /// Which app is in front, which have a window on screen, and which have
+    /// one at all.
+    Focus { front: Option<String>, visible: Vec<String>, open: Vec<String> },
     /// An app has not answered for this many seconds (0: it answers again).
     NotAnswering { app: String, seconds: f32 },
     History,
@@ -52,6 +55,8 @@ pub enum ToSteward {
     Wifi(WifiAsk),
     /// Open the AppImage that this app has open as this file.
     OpenImage { fd: i32 },
+    /// The clock is wrong. Ask the internet for the time.
+    SetClock,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -66,6 +71,8 @@ pub enum FromSteward {
     InstallEnd { error: Option<String> },
     /// Please close this app's windows politely.
     CloseWindows(String),
+    /// Put this app's window in front.
+    ShowWindow(String),
     ShowNetworks,
     /// The folder where the image is open now, or why it is not.
     Image(Result<String, String>),
@@ -90,9 +97,17 @@ pub struct AppState {
     /// Which app this is a copy of, such as "notepad".
     pub app: String,
     pub name: String,
+    /// For programs from elsewhere: which one, and its picture if it has one.
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
     pub run: RunState,
     /// Its window is the one in use.
     pub front: bool,
+    /// It has a window, even if that is hidden or minimized.
+    #[serde(default)]
+    pub open: bool,
     /// Was opened a while ago, and has not shown a window yet.
     #[serde(default)]
     pub starting: bool,
@@ -103,6 +118,13 @@ pub struct AppState {
     /// Memory squeezed away while napping.
     pub packed: u64,
     pub disk: f64,
+}
+
+impl AppState {
+    /// What to draw for it: the name of one of our apps, or a picture's path.
+    pub fn sign(&self) -> &str {
+        self.icon.as_deref().unwrap_or(&self.app)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

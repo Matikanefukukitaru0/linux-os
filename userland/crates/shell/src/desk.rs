@@ -279,11 +279,15 @@ pub struct Desktop {
     pub state: State,
     pub panels: HashMap<PanelId, Panel>,
     pub data: crate::panels::Data,
+    /// Programs from elsewhere that are in the Start menu.
+    pub installed: Vec<candor_core::installed::Installed>,
+    /// The one of them that shows web pages.
+    pub web: Option<candor_core::installed::Installed>,
     /// Where a dragged window would snap to.
     pub snap: Option<Place>,
     /// Alt+Tab: the windows on offer and the chosen one.
     pub switch: Option<(Vec<u32>, usize)>,
-    told: Option<(Option<String>, Vec<String>)>,
+    told: Option<(Option<String>, Vec<String>, Vec<String>)>,
     pub quit: bool,
     pub shots: Vec<String>,
 }
@@ -344,6 +348,8 @@ impl Desktop {
             state: State::default(),
             panels: HashMap::new(),
             data: Default::default(),
+            installed: Vec::new(),
+            web: None,
             snap: None,
             switch: None,
             told: None,
@@ -409,6 +415,15 @@ impl Desktop {
     pub fn run_state(&self, w: &Win) -> RunState {
         let id = w.run_id.as_deref();
         self.state.apps.iter().find(|a| Some(a.id.as_str()) == id).map_or(RunState::Running, |a| a.run)
+    }
+
+    /// What to draw for a window: the name of one of our apps, or the picture
+    /// that a program from elsewhere brought.
+    pub fn sign<'a>(&'a self, w: &'a Win) -> &'a str {
+        match &w.run_id {
+            Some(id) if w.app_id == "program" => self.state.apps.iter().find(|a| a.id == *id).map_or("program", |a| a.sign()),
+            _ => &w.app_id,
+        }
     }
 
     /// Can this window take part in anything right now?
@@ -626,9 +641,12 @@ impl Desktop {
             shown.iter().enumerate().filter(|(i, _)| !covered(&frames[*i], &frames[i + 1..])).filter_map(|(_, w)| w.run_id.clone()).collect();
         visible.sort();
         visible.dedup();
-        let now = (front, visible);
+        let mut open: Vec<String> = self.wins.iter().filter_map(|w| w.run_id.clone()).collect();
+        open.sort();
+        open.dedup();
+        let now = (front, visible, open);
         if self.told.as_ref() != Some(&now) {
-            self.tell(ToSteward::Focus { front: now.0.clone(), visible: now.1.clone() });
+            self.tell(ToSteward::Focus { front: now.0.clone(), visible: now.1.clone(), open: now.2.clone() });
             self.told = Some(now);
         }
     }
@@ -642,6 +660,26 @@ impl Desktop {
     // ---- what apps draw ----
 
     pub fn commit(&mut self, id: &ObjectId) {
+        // a smaller picture, or one that sits elsewhere, uncovers what was under the last
+        let before = self.covers(id);
+        self.take_picture(id);
+        let after = self.covers(id);
+        if before != after {
+            before.into_iter().chain(after).for_each(|r| self.hurt(r));
+        }
+    }
+
+    /// The parts of the screen that a surface and those on it cover.
+    fn covers(&self, id: &ObjectId) -> Vec<Rect> {
+        let (Some((x, y)), Some(s)) = (self.origin(id), self.surfs.get(id)) else { return vec![] };
+        let mut v = vec![rect(x, y, s.w, s.h)];
+        for c in &s.subs {
+            v.extend(self.covers(c));
+        }
+        v
+    }
+
+    fn take_picture(&mut self, id: &ObjectId) {
         let Some(s) = self.surfs.get_mut(id) else { return };
         let next = std::mem::take(&mut s.next);
         s.frames.extend(next.frames);
@@ -754,14 +792,7 @@ impl Desktop {
     }
 
     pub fn damage_surface(&mut self, id: &ObjectId) {
-        if let (Some((x, y)), Some(s)) = (self.origin(id), self.surfs.get(id)) {
-            let r = rect(x, y, s.w, s.h);
-            let subs = s.subs.clone();
-            self.hurt(r);
-            for c in subs {
-                self.damage_surface(&c);
-            }
-        }
+        self.covers(id).into_iter().for_each(|r| self.hurt(r));
     }
 
     fn map_window(&mut self, id: u32) {
@@ -1584,7 +1615,7 @@ impl Desktop {
 
     pub fn launch(&mut self, app: &str, args: &[String]) {
         // some apps are one of a kind: show the one there is
-        if ["settings", "taskmanager", "install"].contains(&app) && args.is_empty() {
+        if ["settings", "taskmanager", "install", "browser"].contains(&app) && args.is_empty() {
             if let Some(w) = self.wins.iter().find(|w| w.app_id == app && w.mapped) {
                 return self.focus(w.id);
             }
@@ -1630,6 +1661,12 @@ impl Desktop {
                 self.repoint();
             }
             FromSteward::Note(n) => self.toast(n),
+            FromSteward::ShowWindow(app) => {
+                let its = |w: &&Win| w.mapped && w.run_id.as_deref() == Some(app.as_str());
+                if let Some(id) = self.wins.iter().rev().find(its).map(|w| w.id) {
+                    self.focus(id);
+                }
+            }
             FromSteward::ShowNetworks => {
                 self.open_panel(PanelId::Why, false);
                 self.open_panel(PanelId::Net, true);
@@ -1692,6 +1729,11 @@ impl Desktop {
             Do::Menu(at, what) => {
                 self.data.menu = Some((at, what));
                 self.open_panel(PanelId::Menu, true);
+            }
+            Do::Forget(entry) => {
+                if let Err(e) = std::fs::remove_file(&entry) {
+                    eprintln!("desktop: {} stays: {e}", entry.display());
+                }
             }
         }
     }

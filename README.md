@@ -5,7 +5,7 @@
 Candor is a Linux distribution made from scratch: its own desktop, its own system
 service, its own apps and installer, on top of the plain Linux kernel. It uses no
 other distribution's packages. It looks and works like Windows where that helps,
-fits on a 95 MB image (46 MB of that are the makers' files for Wi-Fi cards, and 23 MB
+fits on a 97 MB image (46 MB of that are the makers' files for Wi-Fi cards, and 23 MB
 libraries for programs you download), and uses about 30 MB of memory at the desktop.
 
 ![The Candor desktop](docs/desktop.png)
@@ -73,9 +73,22 @@ and what usually helps. A wrong password is called a wrong password.
 Click the network symbol in the taskbar, or press Windows+N. In a terminal, `wifi` does
 the same.
 
+### And a browser
+
+Candor comes without one, which keeps it small. **Get Firefox**, in the Start menu and on the taskbar,
+fetches it with one click straight from Mozilla, in the language of your keyboard, checks that it is exactly
+what Mozilla published, and gives it its place in the Start menu, on the taskbar and for links. From
+then on Firefox keeps itself up to date. If the connection breaks in the middle, it goes on where it was.
+Removing it is one click too, and you are asked whether your bookmarks go with it.
+
+![Firefox on Candor](docs/firefox.png)
+
+If a hotel's or café's Wi-Fi wants you to sign in, a button opens the page for it.
+
 ### And programs you download
 
-Double-click a program and it runs. The first time, Candor asks, and says what kind of
+Double-click a packed file (`.zip`, `.tar.xz` and the like) and Files unpacks it, into one folder, even if
+whoever packed it did not think of that. Double-click a program and it runs. The first time, Candor asks, and says what kind of
 program it is and what it could do. When it is over, you are told how it ended. Most Linux
 programs count on shared libraries, parts that they do not bring along. The usual ones are
 there, up to GTK 3, and AppImages open directly. Firefox, Visual Studio Code, Inkscape and GIMP
@@ -136,20 +149,18 @@ and about 50 libraries as well. Single steps work too, for example
 
 This is a first version, and it would be odd for it to hide its limits.
 
-- **No web browser** comes with it yet. Firefox runs, but you have to bring it, for example on a
-  stick, and unpack it in the Terminal.
+- **The browser** draws with the processor, which is slow for videos and games in web pages, and plays
+  no sound.
 - **Programs from elsewhere.** It runs Linux programs for 64-bit PCs, AppImages, scripts for
   the shell and Bash, and 32-bit programs that bring everything with them. Not those that need 3D graphics
   (OpenGL, Vulkan), such as Krita, Kdenlive, Telegram, Sublime Text and most games, and not those that only
   know X11, the older way to show windows.
   Windows programs (.exe), packages (.deb, .rpm) and Python do not run either.
-  Many programs come packed as `.tar.gz` or `.tar.xz`; Files cannot unpack those yet, but
-  `tar xf FILE` in the Terminal can. Emoji show up as little boxes.
+  Files cannot unpack `.7z`, `.rar` and files with a password yet. Emoji show up as little boxes.
 - **Wi-Fi** is there for most cards from Intel, Qualcomm Atheros, Realtek, MediaTek and
   Ralink and some from Broadcom and Marvell, but has only been tested with simulated radios so far. Not
   supported: many Broadcom cards in older laptops and Macs, company and university logins
-  (802.1X), and WEP. Networks with a sign-in page are recognised, but signing in
-  needs a browser.
+  (802.1X), and WEP. Signing in on a network's web page needs Firefox, so get it at home first.
 - **No sound controls**, and no app that plays sound or video.
 - **AMD and Nvidia graphics** use the plain picture the firmware sets up, at one
   resolution and without sleep. Intel graphics have a real driver.

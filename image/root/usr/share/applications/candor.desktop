@@ -1,0 +1,7 @@
+# Tells programs from elsewhere how to open files and folders as a double click would.
+[Desktop Entry]
+Type=Application
+Name=Candor
+Exec=/bin/open %u
+NoDisplay=true
+MimeType=inode/directory;text/plain;image/png;image/jpeg;application/zip;application/x-tar;application/x-compressed-tar;application/x-xz-compressed-tar;application/x-bzip2-compressed-tar;application/x-bzip-compressed-tar;application/x-zstd-compressed-tar;application/gzip;application/x-xz;application/x-bzip2;application/x-bzip;application/zstd;application/x-executable;application/x-sharedlib;application/x-pie-executable;application/x-shellscript;application/vnd.appimage;application/x-iso9660-appimage;

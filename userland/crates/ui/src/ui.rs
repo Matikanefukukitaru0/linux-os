@@ -930,10 +930,45 @@ mod tests {
     }
 }
 
-/// An app's coloured tile.
+/// An app's coloured tile, or the picture of a program that brought its own:
+/// then `app` is where that is.
 pub fn app_tile(cv: &mut Canvas, r: Rect, app: &str) {
+    if app.starts_with('/') {
+        if own_picture(cv, r, app) {
+            return;
+        }
+        return app_tile(cv, r, "program");
+    }
     let (ic, color) = candor_core::apps::find(app).map_or(("app-window", 0x5B6B86), |a| (a.icon, a.color));
     tile(cv, r, ic, color);
+}
+
+/// A program's picture, kept at the sizes it was drawn in.
+fn own_picture(cv: &mut Canvas, r: Rect, path: &str) -> bool {
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+    type Pictures = HashMap<(String, i32), Rc<Vec<u32>>>;
+    thread_local!(static KEPT: RefCell<Pictures> = RefCell::default());
+    let key = (path.to_string(), r.w);
+    let kept = KEPT.with_borrow(|k| k.get(&key).cloned());
+    let px = kept.or_else(|| {
+        // no program needs a larger one, and a huge file is a mistake
+        let small = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() < 2 << 20);
+        let p = small.then(|| crate::image::load(path.as_ref()).ok()).flatten()?;
+        let mut px = vec![0; (r.w * r.h) as usize];
+        Canvas::new(&mut px, r.w, r.h).image(rect(0, 0, r.w, r.h), &p.px, p.w, p.h);
+        let px = Rc::new(px);
+        KEPT.with_borrow_mut(|k| {
+            if k.len() > 60 {
+                k.clear();
+            }
+            k.insert(key, px.clone())
+        });
+        Some(px)
+    });
+    if let Some(px) = &px {
+        cv.blend(r.x, r.y, px, r.w, r.h);
+    }
+    px.is_some()
 }
 
 pub fn tile(cv: &mut Canvas, r: Rect, ic: &str, color: u32) {

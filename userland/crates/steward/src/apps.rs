@@ -29,12 +29,15 @@ pub struct App {
     app: String,
     /// What it was opened with, if it is a program from elsewhere.
     file: Option<String>,
+    /// The picture it brought.
+    icon: Option<String>,
     name: String,
     pid: i32,
     run: RunState,
     slowed: bool,
     front: bool,
     visible: bool,
+    open: bool,
     /// Has not opened a window yet, since then.
     starting: Option<Instant>,
     last_front: Instant,
@@ -71,16 +74,19 @@ pub fn of_process(pid: i32) -> Option<String> {
     Some(id.split('/').next()?.to_string())
 }
 
-/// Programs from elsewhere all run as one app, and go by their file's name.
-fn app_name(app: &str, file: Option<&str>) -> String {
-    match file.and_then(|f| f.rsplit('/').next()).filter(|n| !n.is_empty()) {
-        Some(n) => n.to_string(),
-        None => candor_core::apps::find(app).map_or(app.to_string(), |a| a.name.to_string()),
+/// Programs from elsewhere all run as one app. They go by the name they have
+/// in the Start menu, or else by their file's. Also returns their picture.
+fn app_name(app: &str, file: Option<&str>) -> (String, Option<String>) {
+    let Some(file) = file else { return (candor_core::apps::find(app).map_or(app.to_string(), |a| a.name.to_string()), None) };
+    if let Some(i) = candor_core::installed::of_file(HOME.as_ref(), file.as_ref()) {
+        return (i.name, i.icon.map(|p| p.to_string_lossy().into_owned()));
     }
+    (file.rsplit('/').next().unwrap_or(file).to_string(), None)
 }
 
+/// Which program it is that the app "program" is asked to run.
 fn file_of(app: &str, args: &[String]) -> Option<String> {
-    args.last().filter(|_| app == "program").cloned()
+    args.iter().find(|a| *a != "--go").filter(|_| app == "program").cloned()
 }
 
 /// The value after `key` in a "key value" file.
@@ -148,7 +154,7 @@ impl Apps {
             let frozen = read(&format!("{GROUP}/{id}/cgroup.freeze")) == "1";
             let app = app.to_string();
             let args: Vec<String> = read(&format!("/proc/{pid}/cmdline")).split('\0').filter(|s| !s.is_empty()).map(String::from).collect();
-            a.list.push(App::new(id, file_of(&app, &args), app, pid, if frozen { RunState::Napping } else { RunState::Running }));
+            a.list.push(App::new(id, file_of(&app, args.get(2..).unwrap_or(&[])), app, pid, if frozen { RunState::Napping } else { RunState::Running }));
         }
         a
     }
@@ -178,6 +184,7 @@ impl Apps {
         c.env("XDG_RUNTIME_DIR", "/run/user").env("WAYLAND_DISPLAY", "wayland-0").env("TZ", &self.settings.zone);
         if matches!(app, "program" | "terminal") {
             // what programs made for other systems ask about
+            c.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", crate::bus::SOCKET));
             c.env("XDG_SESSION_TYPE", "wayland").env("XDG_DATA_DIRS", "/usr/share").env("XDG_CONFIG_DIRS", "/etc/xdg");
             c.env("ELECTRON_OZONE_PLATFORM_HINT", "wayland").env("NO_AT_BRIDGE", "1");
             if self.settings.dark {
@@ -224,7 +231,12 @@ impl Apps {
         self.list.iter().any(|a| a.id == id)
     }
 
-    pub fn focus(&mut self, front: Option<String>, visible: &[String], s: &Settings) {
+    /// Whether there are any that may be using the message bus.
+    pub fn any_from_elsewhere(&self) -> bool {
+        self.list.iter().any(|a| ["program", "terminal"].contains(&a.app.as_str()))
+    }
+
+    pub fn focus(&mut self, front: Option<String>, visible: &[String], open: &[String], s: &Settings) {
         let mut wake = None;
         for a in &mut self.list {
             let is = Some(&a.id) == front.as_ref();
@@ -233,6 +245,7 @@ impl Apps {
             }
             a.front = is;
             a.visible = visible.contains(&a.id);
+            a.open = open.contains(&a.id);
             if a.front || a.visible {
                 a.starting = None;
             }
@@ -360,11 +373,12 @@ impl Apps {
         let a = self
             .list
             .iter()
-            .filter(|a| a.run == RunState::Running && !a.front && a.over.is_none() && a.starting.is_none() && a.app != "install")
+            .filter(|a| a.run == RunState::Running && !a.front && a.over.is_none() && a.starting.is_none() && !["install", "browser"].contains(&a.app.as_str()))
             .filter(|a| (!a.visible || urgent) && a.last_front.elapsed() > Duration::from_secs(5))
             // putting something tiny to sleep gains nothing
             .filter(|a| a.memory.saturating_sub(a.packed) > 8 << 20)
-            .min_by_key(|a| (a.visible, a.last_front))?;
+            // rather someone who has nothing to do than someone in the middle of a download
+            .min_by_key(|a| (a.visible, a.rate(|c| c.write) > 20_000.0, a.last_front))?;
         let (id, name) = (a.id.clone(), a.name.clone());
         self.last_nap = Instant::now();
         self.pause(&id, RunState::Napping);
@@ -499,8 +513,11 @@ impl Apps {
                 id: a.id.clone(),
                 app: a.app.clone(),
                 name: a.name.clone(),
+                file: a.file.clone(),
+                icon: a.icon.clone(),
                 run: a.run,
                 front: a.front,
+                open: a.open,
                 starting: a.starting.is_some_and(|t| t.elapsed() > Duration::from_millis(900)),
                 slowed: a.slowed,
                 cpu: a.cpu(),
@@ -536,8 +553,10 @@ impl Apps {
 
 impl App {
     fn new(id: String, file: Option<String>, app: String, pid: i32, run: RunState) -> App {
+        let (name, icon) = app_name(&app, file.as_deref());
         App {
-            name: app_name(&app, file.as_deref()),
+            name,
+            icon,
             id,
             app,
             file,
@@ -546,6 +565,7 @@ impl App {
             slowed: false,
             front: false,
             visible: false,
+            open: false,
             starting: None,
             last_front: Instant::now(),
             silent: None,

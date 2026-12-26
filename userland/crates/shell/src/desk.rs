@@ -175,9 +175,10 @@ impl Win {
 
     pub fn name(&self) -> &str {
         match apps::find(&self.app_id) {
-            Some(a) => a.name,
-            None if self.title.is_empty() => "Window",
-            None => &self.title,
+            // a program from elsewhere has a name of its own
+            Some(a) if a.id != "program" => a.name,
+            _ if self.title.is_empty() => "Window",
+            _ => &self.title,
         }
     }
 }

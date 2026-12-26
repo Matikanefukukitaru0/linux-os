@@ -449,7 +449,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ObjectId> for Desktop {
         let Some(id) = s.window_of(d) else { return };
         match req {
             R::SetTitle { title } => s.set_title(id, title),
-            R::SetAppId { app_id } => s.win_mut(id).app_id = app_id,
+            R::SetAppId { app_id } => {
+                // a program from elsewhere may call itself "settings", but must not look like ours
+                let w = s.win_mut(id);
+                let foreign = w.run_id.as_ref().is_some_and(|r| r.starts_with("program-"));
+                w.app_id = if foreign { "program".into() } else { app_id };
+            }
             R::Move { .. } => s.start_move(id),
             R::Resize { edges: WEnum::Value(e), .. } => {
                 let e = e as i32;

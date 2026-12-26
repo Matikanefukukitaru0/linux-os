@@ -8,6 +8,7 @@ pub mod clock;
 pub mod files;
 pub mod keys;
 pub mod net;
+pub mod program;
 pub mod proto;
 pub mod settings;
 pub mod why;

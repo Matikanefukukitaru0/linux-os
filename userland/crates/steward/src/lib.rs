@@ -421,12 +421,10 @@ impl Steward {
                     self.tell_installer(&FromSteward::InstallEnd { error: Some("The installer stopped unexpectedly.".into()) });
                 }
             }
-            if let Some((name, app, story)) = self.apps.ended(pid, signal, code) {
+            if let Some((name, again, story)) = self.apps.ended(pid, signal, code) {
                 if let Some((title, text)) = story {
-                    let fix = (app != "install").then(|| Fix {
-                        label: format!("Open {name} again"),
-                        act: Act::Open { app, args: vec![] },
-                    });
+                    let install = matches!(&again, Act::Open { app, .. } if app == "install");
+                    let fix = (!install).then(|| Fix { label: format!("Open {name} again"), act: again });
                     self.note(Entry { time: clock::now(), level: Level::Trouble, title, text, fix, show: true });
                 }
             }

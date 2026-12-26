@@ -227,6 +227,147 @@ def sleeps():
         assert "beforeafter" in text, text
 
 
+# ---- programs from elsewhere ----
+
+HELLO = """
+#include <stdio.h>
+int main() { FILE *f = fopen("ran.txt", "a"); fputs("yes\\n", f); fclose(f); puts("Hello from a program!"); return 0; }
+"""
+CRASH = """
+#include <stdio.h>
+int main() { puts("so far so good"); fflush(stdout); return *(volatile int *)0; }
+"""
+SMALL = """
+__asm__(".globl _start\\n_start: mov $4,%eax; mov $1,%ebx; mov $m,%ecx; mov $14,%edx; int $0x80; mov $1,%eax; mov $3,%ebx; int $0x80; .data; m: .ascii \\"32 bits only\\\\r\\\\n\\"");
+"""
+
+
+def programs(d):
+    """Puts programs of several kinds in a folder."""
+    musl = f"{OUT}/tools/musl/bin/musl-gcc"
+    for name, source, cc in [("hello", HELLO, [musl]), ("crash", CRASH, [musl]), ("small", SMALL, ["gcc", "-m32", "-nostdlib"]), ("shared", HELLO, ["gcc", "-no-pie"])]:
+        with open(f"{WORK}/{name}.c", "w") as f:
+            f.write(source)
+        subprocess.run([*cc, *([] if name == "shared" else ["-static"]), "-o", f"{d}/{name}", f"{WORK}/{name}.c"], check=True)
+    with open(f"{d}/ask.sh", "w") as f:
+        f.write("#!/usr/bin/env sh\nprintf 'Your name? '; read n; echo \"hi $n\" > answer.txt; exit 3\n")
+    with open(f"{d}/deploy", "w") as f:
+        f.write("#!/bin/bash\necho hi\n")
+    with open(f"{d}/hello-arm", "wb") as f, open(f"{d}/hello", "rb") as h:
+        b = bytearray(h.read())
+        b[18] = 0xB7
+        f.write(b)
+    with open(f"{d}/setup.exe", "wb") as f:
+        f.write(b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0\x64\x86" + bytes(900))
+
+
+@test
+def programs_run():
+    """Double-clicking a program runs it, or says why it cannot run."""
+    d = f"{WORK}/programs"
+    os.mkdir(d)
+    programs(d)
+    f = stick("stick")
+    subprocess.run(["mcopy", "-i", f, *glob.glob(f"{d}/*"), "::"], check=True)
+    home = "/home/you/Downloads"
+    with start() as v:
+        running = lambda name: wait(lambda: name in [a["name"] for a in v.state()["apps"]], 5)
+        gone = lambda name: wait(lambda: name not in [a["name"] for a in v.state()["apps"]], 5)
+
+        # from a stick, with the mouse: it asks first
+        plug(v, "s", f)
+        v.open("files", "/media/HOLIDAY")
+        shot(v, "programs-files")
+        v.type("hello")
+        v.keys("ret")
+        assert running("hello"), "nothing happens"
+        time.sleep(1.2)
+        shot(v, "programs-ask")
+        assert "ran.txt" not in v.sh("ls /media/HOLIDAY"), "it ran without asking"
+        v.keys("ret")
+        assert wait(lambda: "yes" in v.sh("cat /media/HOLIDAY/ran.txt 2>&1"), 8), "it did not run"
+        time.sleep(1)
+        shot(v, "programs-ran")
+        v.keys("esc")
+        assert gone("hello")
+
+        # from our own disk: it asks once
+        v.sh(f"cp /media/HOLIDAY/* {home}/; cp /bin/candor {home}/calculator; rm {home}/ran.txt; chmod 644 {home}/*; chown 1000:1000 {home}/*")
+        for time_ in (1, 2):
+            v.sh(f"open {home}/hello")
+            assert running("hello")
+            time.sleep(1.2)
+            if time_ == 1:
+                v.keys("ret")
+            assert wait(lambda: v.sh(f"grep -c yes {home}/ran.txt") == str(time_), 8), f"time {time_}"
+            time.sleep(0.5)
+            v.keys("esc")
+            assert gone("hello")
+        v.sh(f"echo >> {home}/hello; open {home}/hello")
+        time.sleep(2)
+        assert v.sh(f"grep -c yes {home}/ran.txt") == "2", "it was changed, and ran without asking"
+        v.keys("esc")
+
+        def go(name, folder=home):
+            v.sh(f"open {folder}/{name}")
+            assert running(name), name
+            time.sleep(1.2)
+            v.keys("ret")
+            time.sleep(1.5)
+        go("ask.sh")
+        v.type("Ann")
+        v.keys("ret")
+        assert wait(lambda: v.sh(f"cat {home}/answer.txt") == "hi Ann", 5)
+        time.sleep(0.5)
+        shot(v, "programs-script")
+        v.keys("esc")
+        go("small")
+        shot(v, "programs-small")
+        v.keys("esc")
+        go("crash")
+        shot(v, "programs-crash")
+        v.keys("esc")
+
+        # one with a window of its own, and no other window from us beside it
+        go("calculator")
+        time.sleep(1)
+        shot(v, "programs-window")
+        app = next(a for a in v.state()["apps"] if a["name"] == "calculator")
+        assert app["front"], app
+        v.sh("kill -ABRT $(pidof calculator)")
+        assert wait(lambda: "calculator stopped working" in v.sh("why diary"), 8), v.sh("why diary")
+        v.sh(f"open {home}/calculator")
+        assert running("calculator")
+        time.sleep(2)
+
+        # the steward restarts while one runs from the stick: nobody notices
+        go("ask.sh", "/media/HOLIDAY")
+        v.sh("pkill -f 'candor steward'")
+        v.until("why --json", '"name":"ask.sh"', 15)
+        assert "calculator" in [a["name"] for a in v.state()["apps"]], "the steward forgot its name"
+        assert wait(lambda: "HOLIDAY" in v.sh("why --json"), 15), "the steward forgot the stick"
+        v.type("Bob")
+        v.keys("ret")
+        assert wait(lambda: v.sh("cat /media/HOLIDAY/answer.txt") == "hi Bob", 5), v.sh("ls /media /media/*; grep media /proc/mounts")
+        assert v.sh("ls /media") == "HOLIDAY", v.sh("ls /media")
+        v.keys("esc")
+        v.sh("kill $(pidof calculator)")
+        assert gone("calculator")
+
+        # and those that cannot run
+        words = v.sh(f"cd {home}; what *")
+        for w in ("setup.exe: Windows program, 64-bit, cannot run here", "hello-arm: Linux program for other processors, cannot run here", "shared: Linux program, 64-bit, cannot run here",
+                  "asks for libc.so.6", "deploy: Bash script, may run here", "ask.sh: script, runs here", "small: Linux program, 32-bit, runs here"):
+            assert w in words, f"{w}\n{words}"
+        for name in ("setup.exe", "shared", "deploy"):
+            v.sh(f"open {home}/{name}")
+            assert running(name)
+            time.sleep(1)
+            shot(v, f"programs-{name}")
+            v.keys("esc")
+            assert gone(name)
+
+
 # ---- sticks ----
 
 def changes(kind):
@@ -244,7 +385,7 @@ def changes(kind):
         time.sleep(1.5)
         assert fsck().returncode == 0
         assert "too soon" not in v.sh("why diary")
-        assert v.sh("ls /media") == ""
+        assert wait(lambda: v.sh("ls /media") == "", 5), v.sh("ls /media")
 
 
 @test

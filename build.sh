@@ -156,6 +156,7 @@ image() {
 	install -m755 "$OUT/busybox" "$r/bin/busybox"
 	while read -r l; do ln -sf busybox "$r/bin/${l##*/}"; done < "$OUT/busybox.links"
 	install -m755 "$OUT/candor" "$r/bin/candor"
+	ln -s ../bin "$r/usr/bin" # where many scripts look for things
 	local a
 	for a in $("$OUT/candor" --list); do ln -sf candor "$r/bin/$a"; done
 	ln -sf ../bin/candor "$r/sbin/init"

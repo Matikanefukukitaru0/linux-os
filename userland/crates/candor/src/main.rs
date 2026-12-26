@@ -17,8 +17,9 @@ fn main() {
         "install-worker" => candor_steward::install_worker(args.first().map_or("", |a| a)),
         "desktop" => candor_shell::run(&args),
         // the names it goes by, for building the system image
-        "--list" => candor_core::apps::APPS.iter().map(|a| a.id).chain(["why", "open", "wifi"]).for_each(|a| println!("{a}")),
+        "--list" => candor_core::apps::APPS.iter().map(|a| a.id).chain(["why", "what", "open", "wifi"]).for_each(|a| println!("{a}")),
         "why" => why::run(&args),
+        "what" => why::what(&args),
         "wifi" => wifi::run(&args),
         "open" => why::open(&args),
         app if candor_apps::run(app, &args) => {}

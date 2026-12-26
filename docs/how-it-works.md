@@ -35,7 +35,7 @@ One file means one copy in memory. An empty Notepad adds about 3 MB.
 | steward | starts apps, measures, explains, decides who naps, looks after sticks, installs | `userland/crates/steward` |
 | desktop | Wayland compositor, taskbar, Start menu, windows; draws with the processor only | `userland/crates/shell` |
 | toolkit | drawing, text, buttons, for the desktop and the apps | `userland/crates/ui` |
-| apps | Files, Notepad, Pictures, Paint, Calculator, Terminal, Task Manager, Settings, Minesweeper, Install, Troublemaker | `userland/crates/apps` |
+| apps | Files, Notepad, Pictures, Paint, Calculator, Terminal, Task Manager, Settings, Minesweeper, Install, Troublemaker, and the one that runs programs from elsewhere | `userland/crates/apps` |
 | core | what they share: the reasoning behind "Why?", the protocol, keyboards, copying files | `userland/crates/core` |
 
 From others, built from source by `build.sh`: Linux 6.18 LTS, BusyBox, musl,
@@ -131,6 +131,22 @@ What to know about it:
   internet, a silent router, sign-in pages. For 44 common cards the test checks that their driver is
   found and loads. Whether each card then works, only the card can tell.
 
+## Programs from elsewhere
+
+- What a file is, is read from its contents and not from its name (`core/src/program.rs`): which
+  system and processor it was made for, whether it needs shared libraries and which, which
+  interpreter a script asks for. Files, the desktop, Start, `open` and `what` all ask there.
+- A "yes" is remembered on the file itself, together with its size and the time it was last
+  changed. If either changes, you are asked again. Sticks have no room for such a note, so
+  you are asked every time.
+- A small app, `program`, runs the file in a terminal of its own and waits for its end. A
+  program that opens windows is shown without that terminal, and if it crashes, "Why?" and
+  the diary tell about it, as with Candor's own apps.
+- Its window goes by its own title, but always with the sign for programs from elsewhere,
+  even if it claims to be, say, Settings.
+- Such a program has the same rights as any app here (see [Security](#security-plainly)). The question before
+  the first run is the only hurdle.
+
 ## What was measured
 
 In QEMU without hardware help (a slow, emulated PC), by `tests/run.py`:
@@ -190,8 +206,8 @@ anyone, so that the root shell is gone.
 
 - Apps run as one ordinary user without a way to become root. The steward does the few things
   that need it, over a socket only that user can open.
-- Any app you run can do what you can do: read your files and ask the steward to open or close
-  apps. Only the Install app can ask for a disk to be erased.
+- Any app or program you run can do what you can do: read your files and ask the steward to open or close
+  apps. It could also mark another program as allowed. Only the Install app can ask for a disk to be erased.
 - Sticks are mounted so that programs on them cannot gain rights. Other systems'
   partitions are opened read-only.
 - What listens to the radio runs as a user of its own, with rights over the network but not over your files.

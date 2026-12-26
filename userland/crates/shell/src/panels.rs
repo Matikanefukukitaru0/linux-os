@@ -6,7 +6,7 @@ use candor_core::net::WifiAsk;
 use candor_core::proto::{Act, DriveState, Entry, RunState, Span, ToSteward};
 use candor_core::settings::home;
 use candor_core::why::Level;
-use candor_core::{apps, calc, clock, words};
+use candor_core::{apps, calc, clock, program, words};
 use candor_ui::canvas::{rgb, rgba, scale};
 use candor_ui::geom::{rect, Rect};
 use candor_ui::text::{self, Font};
@@ -90,6 +90,20 @@ fn open(app: &str, args: &[&str]) -> Do {
     Do::Launch(app.into(), args.iter().map(|a| a.to_string()).collect())
 }
 
+/// The app that opens a file or folder, and the icon and colour it is shown with.
+fn face(path: &Path) -> (&'static str, (&'static str, u32)) {
+    if path.is_dir() {
+        return ("files", ("folder", 0xE0A02B));
+    }
+    let app = apps::for_file(path);
+    let pic = match app {
+        "program" => program::glance(path).map_or(("app-window", 0x8A93A3), |g| (g.0, g.1)),
+        "pictures" => ("image", 0x8A5BC7),
+        _ => ("file-text", 0x5B86B5),
+    };
+    (app, pic)
+}
+
 impl Desktop {
     pub fn make_panels(&mut self) {
         for id in PanelId::TOP_DOWN {
@@ -124,12 +138,7 @@ impl Desktop {
                 continue;
             }
             let path = e.path().to_string_lossy().into_owned();
-            let (app, pic) = if e.path().is_dir() {
-                ("files", ("folder", 0xE0A02B))
-            } else {
-                let a = apps::for_file(&name);
-                (a, if a == "pictures" { ("image", 0x8A5BC7) } else { ("file-text", 0x5B86B5) })
-            };
+            let (app, pic) = face(&e.path());
             v.push(icon(&name, app, pic, &[&path]));
         }
         self.data.icons = v;
@@ -600,8 +609,8 @@ impl Desktop {
                         ("Wi-Fi and internet".into(), "Join a network, or see why there is no internet".into())
                     }
                     Hit::File(p) => {
-                        let dir = p.is_dir();
-                        tile(&mut ui.cv, pic, if dir { "folder" } else { "file-text" }, if dir { 0xE0A02B } else { 0x5B86B5 });
+                        let (_, (ic, color)) = face(p);
+                        tile(&mut ui.cv, pic, ic, color);
                         let at = p.parent().map(|x| x.strip_prefix(home()).unwrap_or(x).to_string_lossy().into_owned()).unwrap_or_default();
                         (p.file_name().unwrap().to_string_lossy().into_owned(), if at.is_empty() { "Home".into() } else { at })
                     }
@@ -621,8 +630,7 @@ impl Desktop {
             out.push(match h {
                 Hit::App(a) => open(a.id, &[]),
                 Hit::Networks => Do::Toggle(PanelId::Net),
-                Hit::File(p) if p.is_dir() => open("files", &[&p.to_string_lossy()]),
-                Hit::File(p) => open(apps::for_file(&p.to_string_lossy()), &[&p.to_string_lossy()]),
+                Hit::File(p) => open(face(p).0, &[&p.to_string_lossy()]),
                 Hit::Sum(_) => open("calculator", &[&d.query]),
             });
         }

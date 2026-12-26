@@ -73,6 +73,17 @@ and what usually helps. A wrong password is called a wrong password.
 Click the network symbol in the taskbar, or press Windows+N. In a terminal, `wifi` does
 the same.
 
+### And programs you download
+
+Double-click a program and it runs. The first time, Candor asks, and says what kind of
+program it is and what it could do. When it is over, you are told how it ended. If a file
+cannot run on this PC, you do not get "exec format error" or an empty window, but the reason,
+and which version of it to look for instead.
+
+![A program that cannot run, explained](docs/program.png)
+
+In a terminal, `what FILE` says the same.
+
 Try the four above safely with **Troublemaker**, an app in the Start menu that
 misbehaves on purpose.
 
@@ -120,8 +131,10 @@ This is a first version, and it would be odd for it to hide its limits.
 
 - **No web browser** yet. The desktop speaks Wayland, so apps can be built for it.
 - **Programs from elsewhere.** It runs programs that bring everything they need with
-  them (static Linux programs, 64 or 32 bit) and shell scripts, from the Terminal. Other
-  Linux programs, Windows programs (.exe), packages (.deb, .rpm), AppImages and Python do not run.
+  them (static Linux programs, 64 or 32 bit) and shell scripts. Other Linux programs, which are the
+  majority, Windows programs (.exe), packages (.deb, .rpm), AppImages and Python do not run.
+  Many static programs come packed as `.tar.gz`; Files cannot unpack those yet, but
+  `tar xf FILE` in the Terminal can.
 - **Wi-Fi** is there for most cards from Intel, Qualcomm Atheros, Realtek, MediaTek and
   Ralink and some from Broadcom and Marvell, but has only been tested with simulated radios so far. Not
   supported: many Broadcom cards in older laptops and Macs, company and university logins

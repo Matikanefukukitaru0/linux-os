@@ -1,8 +1,10 @@
 //! `why` in a terminal: the same answer as the panel behind the taskbar.
-//! And `open`, which opens an app, a file or a folder as a double click would.
+//! `what` says what a program is, and whether it runs here. And `open` opens
+//! an app, a file or a folder as a double click would.
 
 use candor_core::proto::{Act, FromSteward, Link, State, ToSteward};
 use candor_core::settings::Settings;
+use candor_core::program::{self, Answer};
 use candor_core::{apps, clock};
 use std::time::{Duration, Instant};
 
@@ -59,6 +61,27 @@ fn tell(s: &State) {
     }
 }
 
+pub fn what(args: &[String]) {
+    if args.is_empty() {
+        return println!("what FILE...   what kind of program it is, and whether it runs here");
+    }
+    for file in args {
+        let Some(p) = program::identify(file.as_ref()) else {
+            println!("{file}: not a program");
+            continue;
+        };
+        let (runs, why) = match &p.answer {
+            Answer::Yes(_) => ("runs here", ""),
+            Answer::Perhaps(_, why) => ("may run here", why.as_str()),
+            Answer::No(why) => ("cannot run here", why.as_str()),
+        };
+        println!("{file}: {}, {runs}", p.kind);
+        for line in [why].into_iter().chain(p.facts.iter().map(|f| f.as_str())).filter(|l| !l.is_empty()) {
+            println!("  {line}");
+        }
+    }
+}
+
 pub fn open(args: &[String]) {
     let Some(what) = args.first() else { return println!("open APP, FILE or FOLDER") };
     let (app, args) = match apps::find(what) {
@@ -71,7 +94,7 @@ pub fn open(args: &[String]) {
                     std::process::exit(1);
                 }
             };
-            let app = if path.is_dir() { "files" } else { apps::for_file(what) };
+            let app = if path.is_dir() { "files" } else { apps::for_file(&path) };
             (app.to_string(), vec![path.to_string_lossy().into_owned()])
         }
     };

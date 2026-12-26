@@ -4,7 +4,7 @@
 
 use crate::sys::{self, names, read, set};
 use crate::{Bell, Done, HOME, USER};
-use candor_core::proto::{AppState, RunState};
+use candor_core::proto::{Act, AppState, RunState};
 use candor_core::settings::Settings;
 use candor_core::why::{AppSample, Stuck};
 use std::collections::VecDeque;
@@ -27,6 +27,8 @@ struct Counters {
 pub struct App {
     pub id: String,
     app: String,
+    /// What it was opened with, if it is a program from elsewhere.
+    file: Option<String>,
     name: String,
     pid: i32,
     run: RunState,
@@ -69,8 +71,16 @@ pub fn of_process(pid: i32) -> Option<String> {
     Some(id.split('/').next()?.to_string())
 }
 
-fn app_name(app: &str) -> String {
-    candor_core::apps::find(app).map_or(app.to_string(), |a| a.name.to_string())
+/// Programs from elsewhere all run as one app, and go by their file's name.
+fn app_name(app: &str, file: Option<&str>) -> String {
+    match file.and_then(|f| f.rsplit('/').next()).filter(|n| !n.is_empty()) {
+        Some(n) => n.to_string(),
+        None => candor_core::apps::find(app).map_or(app.to_string(), |a| a.name.to_string()),
+    }
+}
+
+fn file_of(app: &str, args: &[String]) -> Option<String> {
+    args.last().filter(|_| app == "program").cloned()
 }
 
 /// The value after `key` in a "key value" file.
@@ -137,7 +147,8 @@ impl Apps {
             };
             let frozen = read(&format!("{GROUP}/{id}/cgroup.freeze")) == "1";
             let app = app.to_string();
-            a.list.push(App::new(id, app, pid, if frozen { RunState::Napping } else { RunState::Running }));
+            let args: Vec<String> = read(&format!("/proc/{pid}/cmdline")).split('\0').filter(|s| !s.is_empty()).map(String::from).collect();
+            a.list.push(App::new(id, file_of(&app, &args), app, pid, if frozen { RunState::Napping } else { RunState::Running }));
         }
         a
     }
@@ -183,7 +194,7 @@ impl Apps {
         }
         match c.spawn() {
             Ok(p) => {
-                let mut a = App::new(id, app.into(), p.id() as i32, RunState::Running);
+                let mut a = App::new(id, file_of(app, args), app.into(), p.id() as i32, RunState::Running);
                 a.starting = Some(Instant::now());
                 self.list.push(a);
                 let s = self.settings.clone();
@@ -451,9 +462,9 @@ impl Apps {
         });
     }
 
-    /// A child ended. If it was an app: its name, which app it was, and the
-    /// story if there is one worth telling.
-    pub fn ended(&mut self, pid: i32, signal: Option<i32>, code: i32) -> Option<(String, String, Option<(String, String)>)> {
+    /// A child ended. If it was an app: its name, how to open it again, and
+    /// the story if there is one worth telling.
+    pub fn ended(&mut self, pid: i32, signal: Option<i32>, code: i32) -> Option<(String, Act, Option<(String, String)>)> {
         let a = self.list.iter_mut().find(|a| a.pid == pid)?;
         a.over = Some(Instant::now());
         // a frozen straggler could not leave
@@ -463,7 +474,7 @@ impl Apps {
         let log = std::fs::read(format!("{LOGS}/{}", a.id)).unwrap_or_default();
         let log = String::from_utf8_lossy(&log[log.len().saturating_sub(4000)..]).into_owned();
         let story = if a.dismissed { None } else { candor_core::why::ending(&a.name, signal, code, out_of_memory, &last_words(&log)) };
-        Some((a.name.clone(), a.app.clone(), story))
+        Some((a.name.clone(), Act::Open { app: a.app.clone(), args: a.file.iter().cloned().collect() }, story))
     }
 
     pub fn states(&self) -> Vec<AppState> {
@@ -509,11 +520,12 @@ impl Apps {
 }
 
 impl App {
-    fn new(id: String, app: String, pid: i32, run: RunState) -> App {
+    fn new(id: String, file: Option<String>, app: String, pid: i32, run: RunState) -> App {
         App {
-            name: app_name(&app),
+            name: app_name(&app, file.as_deref()),
             id,
             app,
+            file,
             pid,
             run,
             slowed: false,

@@ -1,15 +1,19 @@
 //! Terminal: a shell in a window.
 
 use candor_core::keys::{Key, KeyPress};
+use candor_core::program::{self, Run};
+use candor_core::proto::Link;
 use candor_core::settings::home;
+use candor_core::why::Level;
 use candor_ui::canvas::rgb;
 use candor_ui::client::App;
-use candor_ui::geom::rect;
+use candor_ui::geom::{rect, Rect};
 use candor_ui::text::{self, Font};
-use candor_ui::ui::{entry, id_of, Button, Cursor, Ev, Ui};
+use candor_ui::ui::{entry, id_of, Button, Cursor, Ev, Kind, Ui};
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::os::fd::RawFd;
+use std::path::{Path, PathBuf};
 use vte::{Params, Parser, Perform};
 
 const SIZE: f32 = 15.0;
@@ -426,34 +430,168 @@ pub struct Terminal {
     mark: Option<((usize, usize), (usize, usize))>,
     menu: Option<(i32, i32)>,
     out: Vec<u8>,
+    /// It is here for one program from a file, not for a shell.
+    once: Option<Once>,
+}
+
+const HERE: &str = "Open a terminal here";
+
+struct Once {
+    name: String,
+    path: PathBuf,
+    how: Run,
+    /// Tells when it is over, which its output does not.
+    watch: RawFd,
+    spoke: bool,
+    /// How it ended: signal and code, in words, and how bad that is.
+    end: Option<(Option<i32>, i32, String, Level)>,
 }
 
 impl Terminal {
     pub fn new(args: &[String]) -> Self {
+        let dir = args.first().cloned().unwrap_or(home().to_string_lossy().into_owned());
+        Self::start("/bin/sh", &["-sh".into()], &dir).0
+    }
+
+    /// Run a program in the folder that it is in.
+    pub fn program(path: &Path, how: &Run) -> Self {
+        let args = program::command(path, how);
+        let dir = path.parent().unwrap_or(Path::new("/")).to_string_lossy().into_owned();
+        let (mut t, errno) = Self::start(&args[0], &args, &dir);
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let watch = unsafe { libc::syscall(libc::SYS_pidfd_open, t.pid, 0) } as RawFd;
+        let end = (errno != 0).then(|| (None, 127, format!("“{name}” could not be started. {}", program::refused(errno)), Level::Trouble));
+        if errno != 0 {
+            unsafe { libc::waitpid(t.pid, std::ptr::null_mut(), 0) };
+        }
+        t.once = Some(Once { name, path: path.into(), how: how.clone(), watch, spoke: false, end });
+        t
+    }
+
+    /// Also returns why the program could not be started, or 0.
+    fn start(file: &str, args: &[String], dir: &str) -> (Self, i32) {
+        let c = |s: &str| CString::new(s).unwrap_or_default();
         let mut fd = -1;
         let size = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
-        let shell = CString::new("/bin/sh").unwrap();
-        let name = CString::new("-sh").unwrap();
-        let dir = args.first().cloned().unwrap_or(home().to_string_lossy().into_owned());
-        let dir = CString::new(dir).unwrap_or_default();
+        let (file, dir) = (c(file), c(dir));
+        let args: Vec<CString> = args.iter().map(|a| c(a)).collect();
+        let args: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect();
         let env: Vec<CString> = std::env::vars()
             .filter(|(k, _)| k != "TERM")
             .chain([("TERM".to_string(), "xterm-256color".to_string())])
             .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
             .collect();
         let env: Vec<*const libc::c_char> = env.iter().map(|e| e.as_ptr()).chain([std::ptr::null()]).collect();
+        // closes by itself once the program runs, and otherwise says why not
+        let mut trouble = [-1; 2];
+        unsafe { libc::pipe2(trouble.as_mut_ptr(), libc::O_CLOEXEC) };
+        let mut errno = 0i32;
         let pid = unsafe {
             let pid = libc::forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null_mut(), &raw const size as *mut _);
             if pid == 0 {
                 libc::chdir(dir.as_ptr());
-                libc::execve(shell.as_ptr(), [name.as_ptr(), std::ptr::null()].as_ptr(), env.as_ptr());
+                libc::execve(file.as_ptr(), args.as_ptr(), env.as_ptr());
+                let e = *libc::__errno_location();
+                libc::write(trouble[1], (&raw const e).cast(), 4);
                 libc::_exit(127);
             }
+            if pid < 0 {
+                errno = *libc::__errno_location();
+            }
+            libc::close(trouble[1]);
+            libc::read(trouble[0], (&raw mut errno).cast(), 4);
+            libc::close(trouble[0]);
             libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             pid
         };
-        Terminal { g: Grid::new(80, 24), parser: Parser::new(), fd, pid, ended: pid < 0, back: 0, mark: None, menu: None, out: vec![] }
+        (Terminal { g: Grid::new(80, 24), parser: Parser::new(), fd, pid, ended: pid < 0, back: 0, mark: None, menu: None, out: vec![], once: None }, errno)
+    }
+
+    /// The program has ended.
+    pub fn over(&self) -> bool {
+        self.once.as_ref().is_some_and(|o| o.end.is_some())
+    }
+
+    /// The program has written something.
+    pub fn spoke(&self) -> bool {
+        self.once.as_ref().is_some_and(|o| o.spoke)
+    }
+
+    fn collect(&mut self) {
+        let Some(o) = self.once.as_mut().filter(|o| o.end.is_none()) else { return };
+        let mut s = 0;
+        if unsafe { libc::waitpid(self.pid, &mut s, libc::WNOHANG) } != self.pid {
+            return;
+        }
+        let signal = libc::WIFSIGNALED(s).then(|| libc::WTERMSIG(s));
+        let code = libc::WEXITSTATUS(s);
+        let (text, level) = program::ended(&o.name, &o.path, signal, code, !o.spoke);
+        o.end = Some((signal, code, text, level));
+    }
+
+    /// End the way the program did, for the steward to see and explain.
+    pub fn leave_likewise(&mut self) -> ! {
+        let Some(Once { path, end: Some((signal, code, text, level)), .. }) = &self.once else { std::process::exit(0) };
+        let said = self.g.lines.iter().rev().map(|l| l.iter().map(|c| c.c).collect::<String>()).find(|l| !l.trim().is_empty());
+        if !path.exists() && *level == Level::Trouble {
+            eprintln!("{text}");
+        } else if let Some(l) = said {
+            eprintln!("{}", l.trim());
+        }
+        if let Some(s) = signal {
+            unsafe {
+                libc::signal(*s, libc::SIG_DFL);
+                libc::raise(*s);
+            }
+        }
+        std::process::exit(*code)
+    }
+
+    /// The strip that says how the program ended.
+    fn verdict(&mut self, ui: &mut Ui, r: Rect) {
+        let th = ui.th;
+        let Some(Once { path, how, end: Some((_, _, text, level)), .. }) = &self.once else { return };
+        let fine = *level == Level::Good;
+        ui.cv.fill(r, if fine { th.back } else { th.level_soft(*level) });
+        let mut r = r.inset2(12, 10);
+        let mut b = r.cut_right(Ui::button_width("Close"));
+        if ui.button(b.cut_top(34), "Close", Kind::Main) || ui.shortcut(Key::Escape, false, false) {
+            ui.close();
+        }
+        r.cut_right(8);
+        let mut b = r.cut_right(Ui::button_width("Run again"));
+        let again = ui.button(b.cut_top(34), "Run again", Kind::Normal);
+        if *level == Level::Busy {
+            // most of these want to be told what to do, and that takes a terminal
+            r.cut_right(8);
+            let mut b = r.cut_right(Ui::button_width(HERE));
+            if ui.button(b.cut_top(34), HERE, Kind::Normal) {
+                let dir = path.parent().unwrap_or(Path::new("/")).to_string_lossy().into_owned();
+                crate::files::launch(&mut Link::connect().ok(), "terminal", &[dir]);
+            }
+        }
+        r.cut_right(12);
+        let i = r.cut_left(28);
+        ui.icon(rect(i.x, i.y, 20, 34), if fine { "circle-check" } else { "triangle-alert" }, 18, th.level(*level));
+        let lines = text::wrap(Font::Ui, 14.0, text, r.w as f32).len() as i32;
+        r.cut_top(((34 - lines * text::line_height(14.0)) / 2).max(0));
+        ui.para(r, text, 14.0, th.text);
+        if again {
+            let (path, how) = (path.clone(), how.clone());
+            let (w, h) = (self.g.w, self.g.h);
+            for fd in [self.fd, self.once.as_ref().map_or(-1, |o| o.watch)] {
+                unsafe { libc::close(fd) };
+            }
+            *self = Terminal::program(&path, &how);
+            self.g.resize(w, h);
+            self.tell_size();
+        }
+    }
+
+    fn tell_size(&self) {
+        let s = libc::winsize { ws_row: self.g.h as u16, ws_col: self.g.w as u16, ws_xpixel: 0, ws_ypixel: 0 };
+        unsafe { libc::ioctl(self.fd, libc::TIOCSWINSZ as _, &s) };
     }
 
     fn send(&mut self, b: &[u8]) {
@@ -549,16 +687,21 @@ impl Terminal {
 
 impl App for Terminal {
     fn id(&self) -> &'static str {
-        "terminal"
+        if self.once.is_some() { "program" } else { "terminal" }
     }
     fn title(&self) -> String {
+        if let Some(o) = &self.once {
+            return o.name.clone();
+        }
         if self.g.title.is_empty() { "Terminal".into() } else { format!("{} - Terminal", self.g.title) }
     }
     fn size(&self) -> (i32, i32) {
         (740, 460)
     }
     fn fds(&self) -> Vec<(RawFd, bool)> {
-        if self.ended { vec![] } else { vec![(self.fd, !self.out.is_empty())] }
+        let mut v = if self.ended { vec![] } else { vec![(self.fd, !self.out.is_empty())] };
+        v.extend(self.once.iter().filter(|o| o.end.is_none()).map(|o| (o.watch, false)));
+        v
     }
     fn ready(&mut self) -> bool {
         self.push();
@@ -568,6 +711,9 @@ impl App for Terminal {
         for _ in 0..16 {
             let n = unsafe { libc::read(self.fd, b.as_mut_ptr().cast(), b.len()) };
             if n > 0 {
+                if let Some(o) = &mut self.once {
+                    o.spoke = true;
+                }
                 self.parser.advance(&mut self.g, &b[..n as usize]);
                 any = true;
             } else {
@@ -582,18 +728,31 @@ impl App for Terminal {
         if !r.is_empty() {
             self.send(&r);
         }
+        if !self.over() {
+            self.collect();
+            any |= self.over();
+        }
         any
     }
     fn closing(&mut self) -> bool {
-        unsafe { libc::kill(-self.pid, libc::SIGHUP) };
+        if !self.over() {
+            unsafe { libc::kill(-self.pid, libc::SIGHUP) };
+        }
         true
     }
 
     fn ui(&mut self, ui: &mut Ui) {
-        if self.ended {
+        if self.ended && self.once.is_none() {
             ui.close();
         }
-        let full = ui.full();
+        let mut full = ui.full();
+        if self.over() {
+            let (end, more) = self.once.as_ref().and_then(|o| o.end.as_ref()).map_or(("", 0), |e| (&e.2, if e.3 == Level::Busy { Ui::button_width(HERE) + 8 } else { 0 }));
+            let room = full.w - 24 - 40 - Ui::button_width("Close") - Ui::button_width("Run again") - 8 - more;
+            let lines = text::wrap(Font::Ui, 14.0, end, room as f32).len() as i32;
+            let strip = full.cut_bottom((lines * text::line_height(14.0)).max(34) + 20);
+            self.verdict(ui, strip);
+        }
         ui.cv.fill(full, rgb(BACK));
         let cw = text::measure(Font::Mono, SIZE, "M");
         let lh = text::line_height(SIZE) + 1;
@@ -602,8 +761,7 @@ impl App for Terminal {
         if (w, h) != (self.g.w, self.g.h) {
             self.g.resize(w, h);
             self.mark = None;
-            let s = libc::winsize { ws_row: h as u16, ws_col: w as u16, ws_xpixel: 0, ws_ypixel: 0 };
-            unsafe { libc::ioctl(self.fd, libc::TIOCSWINSZ as _, &s) };
+            self.tell_size();
         }
         let past = self.g.history.len();
         self.back = self.back.min(past);
@@ -697,7 +855,7 @@ impl App for Terminal {
                 }
             }
         }
-        if self.g.show_cursor && self.back == 0 {
+        if self.g.show_cursor && self.back == 0 && !self.over() {
             let x = r.x + (self.g.x as f32 * cw).round() as i32;
             ui.cv.fill(rect(x, r.y + self.g.y as i32 * lh, 2, lh - 1), rgb(0x9DBBFF));
         }

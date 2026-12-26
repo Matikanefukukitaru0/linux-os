@@ -152,15 +152,37 @@ fn clean(name: &str) -> String {
     s.trim().trim_start_matches('.').to_string()
 }
 
+struct Mount {
+    from: String,
+    at: String,
+    writable: bool,
+}
+
+/// Everything under /media, from the text of /proc/mounts.
+fn mounts(list: &str) -> Vec<Mount> {
+    let plain = |s: &str| s.replace("\\040", " ").replace("\\043", "#").replace("\\134", "\\");
+    list.lines()
+        .filter_map(|l| {
+            let mut f = l.split(' ');
+            let (from, at, _kind, opts) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            at.starts_with("/media/").then(|| Mount { from: plain(from), at: plain(at), writable: opts.split(',').any(|o| o == "rw") })
+        })
+        .collect()
+}
+
 impl Drives {
     pub fn new(bell: Bell) -> Drives {
         // sr drives only report a new disc when they are asked now and then
         set("/sys/module/block/parameters/events_dfl_poll_msecs", "2000");
         let flags = libc::FAN_CLASS_NOTIF | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK | libc::FAN_UNLIMITED_QUEUE;
         let notify = unsafe { libc::fanotify_init(flags, (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC) as u32) };
-        // after a restart, start with a clean slate
-        for m in read("/proc/mounts").lines().rev().filter_map(|l| l.split(' ').nth(1)).filter(|m| m.starts_with("/media/")) {
-            unmount(&m.replace("\\040", " "), true);
+        // After a restart, sticks are still in use where they were. Only
+        // those that were pulled out in the meantime have to go.
+        for m in mounts(&read("/proc/mounts")).into_iter().rev().filter(|m| !Path::new(&m.from).exists()) {
+            unmount(&m.at, true);
+        }
+        for d in names("/media") {
+            let _ = std::fs::remove_dir(format!("/media/{d}")); // not possible while in use
         }
         Drives { volumes: Vec::new(), known: Vec::new(), notify, bell, looked: Instant::now() }
     }
@@ -499,6 +521,22 @@ fn open(dev: &str, disk: &str) -> Option<Volume> {
     if v.name.is_empty() {
         v.name = clean(&fallback);
     }
+    // before anything can be written
+    let bdi = read(&format!("/sys/block/{disk}/dev"));
+    if stick {
+        set(&format!("/sys/class/bdi/{bdi}/strict_limit"), "1");
+        set(&format!("/sys/class/bdi/{bdi}/max_bytes"), &v.limit.to_string());
+    }
+    // from before the steward restarted, perhaps with programs running from it
+    let from = format!("/dev/{dev}");
+    if let Some(m) = mounts(&read("/proc/mounts")).into_iter().find(|m| m.from == from) {
+        v.writable = m.writable;
+        v.space = space(&m.at);
+        v.path = m.at;
+        // nobody watched in between: only call it safe after another sync
+        v.changed = v.writable.then(Instant::now);
+        return Some(v);
+    }
     let mut path = format!("/media/{}", v.name);
     let mut n = 2;
     while std::fs::create_dir(&path).is_err() {
@@ -521,13 +559,6 @@ fn open(dev: &str, disk: &str) -> Option<Volume> {
         "ntfs3" => format!("{owner},umask=022,iocharset=utf8"),
         _ => String::new(),
     };
-    // before anything can be written
-    let bdi = read(&format!("/sys/block/{disk}/dev"));
-    if stick {
-        set(&format!("/sys/class/bdi/{bdi}/strict_limit"), "1");
-        set(&format!("/sys/class/bdi/{bdi}/max_bytes"), &v.limit.to_string());
-    }
-    let from = format!("/dev/{dev}");
     let mut done = mount(&from, &path, c.kind, flags, &opts);
     if done.is_err() && flags & libc::MS_RDONLY == 0 {
         // a volume that was not closed properly can often still be read
@@ -570,6 +601,13 @@ mod tests {
         });
         std::fs::remove_file(path).unwrap();
         c
+    }
+
+    #[test]
+    fn sticks_in_use_are_found_again() {
+        let m = mounts("media /media tmpfs rw,nosuid 0 0\n/dev/sda1 /media/MY\\040STICK vfat rw,nosuid,errors=remount-ro 0 0\n/dev/sdb /media/DISC iso9660 ro,nosuid 0 0\n");
+        let m: Vec<_> = m.iter().map(|m| (m.from.as_str(), m.at.as_str(), m.writable)).collect();
+        assert_eq!(m, [("/dev/sda1", "/media/MY STICK", true), ("/dev/sdb", "/media/DISC", false)]);
     }
 
     #[test]

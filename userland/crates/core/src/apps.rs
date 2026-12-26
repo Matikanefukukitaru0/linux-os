@@ -1,5 +1,8 @@
 //! The apps that come with Candor.
 
+use crate::program;
+use std::path::Path;
+
 pub struct AppInfo {
     pub id: &'static str,
     pub name: &'static str,
@@ -24,12 +27,20 @@ pub const APPS: &[AppInfo] = &[
     AppInfo { id: "troublemaker", name: "Troublemaker", about: "Misbehaves on purpose, so you can see what Candor does", icon: "bomb", color: 0xC2452D, words: "demo test crash freeze hog stress" },
 ];
 
+/// Runs whatever is not from Candor. It is not in the Start menu, as it has
+/// nothing to show without a file.
+const PROGRAM: AppInfo = AppInfo { id: "program", name: "Program", about: "", icon: "app-window", color: 0x2B8A9E, words: "" };
+
 pub fn find(id: &str) -> Option<&'static AppInfo> {
-    APPS.iter().find(|a| a.id == id)
+    APPS.iter().chain([&PROGRAM]).find(|a| a.id == id)
 }
 
-/// The app that opens a file, judged by its name.
-pub fn for_file(name: &str) -> &'static str {
+/// The app that opens a file, judged by what is in it, then by its name.
+pub fn for_file(path: &Path) -> &'static str {
+    if program::identify(path).is_some() {
+        return PROGRAM.id;
+    }
+    let name = path.to_string_lossy();
     let ext = name.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "png" | "jpg" | "jpeg" => "pictures",

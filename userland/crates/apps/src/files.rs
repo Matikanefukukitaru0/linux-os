@@ -5,6 +5,7 @@ use candor_core::files::{self, bin, Answer, Job, News, Progress, Work};
 use candor_core::keys::Key;
 use candor_core::proto::{Act, Drive, DriveState, FromSteward, Link, State, ToSteward};
 use candor_core::settings::{home, Settings};
+use candor_core::program::{self, Answer as CanRun};
 use candor_core::{apps, clock, words};
 use candor_ui::canvas::rgb;
 use candor_ui::client::App;
@@ -33,6 +34,8 @@ struct Item {
     time: i64,
     /// For things in the bin: where they were.
     from: String,
+    /// For programs: icon, colour, and whether it can probably run.
+    program: Option<(&'static str, u32, bool)>,
 }
 
 struct Running {
@@ -176,6 +179,8 @@ impl Files {
                 });
             }
             Ok(r) => {
+                // looking into files takes time on a slow stick, so not into thousands
+                let mut looks = 300;
                 for e in r.flatten() {
                     let name = e.file_name().to_string_lossy().into_owned();
                     let path = e.path();
@@ -188,8 +193,12 @@ impl Files {
                     } else {
                         String::new()
                     };
+                    let dir = m.as_ref().is_ok_and(|m| m.is_dir());
+                    let program = if dir || looks == 0 { None } else { program::glance(&path) };
+                    looks -= !dir as u32 * (looks > 0) as u32;
                     self.list.push(Item {
-                        dir: m.as_ref().is_ok_and(|m| m.is_dir()),
+                        dir,
+                        program,
                         size: m.as_ref().map_or(0, |m| m.len()),
                         time: m.as_ref().map_or(0, std::os::unix::fs::MetadataExt::mtime),
                         name,
@@ -228,7 +237,7 @@ impl Files {
             self.boxed = Some(trouble("Put it back first, then you can open it.".into()));
             return;
         }
-        let app = apps::for_file(&path.to_string_lossy());
+        let app = apps::for_file(path);
         launch(&mut self.link, app, &[path.to_string_lossy().into_owned()]);
     }
 
@@ -608,7 +617,7 @@ impl Files {
                 }
                 l = l.inset2(4, 0);
                 let i = l.cut_left(32);
-                let (ic, color) = kind_icon(&it.name, it.dir, th.dim);
+                let (ic, color) = it.program.map_or_else(|| kind_icon(&it.name, it.dir, th.dim), |p| (p.0, rgb(p.1)));
                 ui.icon(i, ic, 19, color);
                 let size = l.cut_right(cols[1]).inset2(6, 0);
                 if !it.dir {
@@ -677,7 +686,11 @@ impl Files {
             (Place::Bin, true) => vec![(entry("undo-2", "Put back", "", true), 1), (separator(), 0), (entry("trash-2", "Delete for good", "Del", true), 2)],
             (Place::Bin, false) => vec![(entry("trash-2", "Empty the Recycle Bin", "", !self.list.is_empty()), 3)],
             (_, true) => vec![
-                (entry("folder-open", "Open", "Enter", one), 4),
+                if one && self.list.iter().any(|i| self.picked.contains(&i.name) && i.program.is_some_and(|p| p.2)) {
+                    (entry("play", "Run", "Enter", true), 4)
+                } else {
+                    (entry("folder-open", "Open", "Enter", one), 4)
+                },
                 (entry("notebook-pen", "Open in Notepad", "", one), 5),
                 (separator(), 0),
                 (entry("scissors", "Cut", "Ctrl+X", true), 6),
@@ -758,6 +771,10 @@ impl Files {
             ("Exactly".into(), format!("{size} bytes")),
             ("Place".into(), p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned())),
         ];
+        if let Some(q) = program::identify(p) {
+            v[0].1 = capital(&q.kind);
+            v.insert(1, ("Runs here".into(), match q.answer { CanRun::Yes(_) => "Yes", CanRun::Perhaps(..) => "Perhaps", CanRun::No(_) => "No. Open it to see why" }.into()));
+        }
         if let Ok(t) = m.map(|m| std::os::unix::fs::MetadataExt::mtime(&m)) {
             let l = clock::local(&self.settings.zone, t);
             v.push(("Changed".into(), format!("{}, {}", l.date(), l.time(self.settings.clock_24h))));
@@ -830,7 +847,7 @@ impl Files {
                     answer = Some(false);
                 }
             }),
-            Box_::About(name, rows) => ui.dialog(440, 110 + rows.len() as i32 * 26, |ui, mut r| {
+            Box_::About(name, rows) => ui.dialog(440, 122 + rows.len() as i32 * 26, |ui, mut r| {
                 let h = r.cut_top(32);
                 ui.heading(h, name);
                 for (k, v) in rows {

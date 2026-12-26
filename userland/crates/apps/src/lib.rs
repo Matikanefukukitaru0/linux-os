@@ -8,6 +8,7 @@ mod notepad;
 mod paint;
 mod pick;
 mod pictures;
+mod program;
 mod settings;
 mod taskmanager;
 mod terminal;
@@ -25,6 +26,7 @@ pub fn run(name: &str, args: &[String]) -> bool {
         "notepad" => window(notepad::Notepad::new(args)),
         "paint" => window(paint::Paint::new(args)),
         "pictures" => window(pictures::Pictures::new(args)),
+        "program" => program::run(args),
         "settings" => window(settings::SettingsApp::new(args)),
         "taskmanager" => window(taskmanager::TaskManager::new(args)),
         "terminal" => window(terminal::Terminal::new(args)),

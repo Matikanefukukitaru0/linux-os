@@ -2,7 +2,7 @@
 //! Candor's own, open a window here.
 
 use crate::desk::{Desktop, Popup, Role, Surf, Win};
-use crate::shm::{Buffer, Pool};
+use crate::shm::{Buffer, Plan, Pool};
 use candor_ui::geom::{rect, Rect};
 use candor_ui::ui::Cursor;
 use std::collections::HashMap;
@@ -111,8 +111,15 @@ impl Dispatch<wl_callback::WlCallback, ()> for Desktop {
 }
 
 impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for Desktop {
-    fn request(s: &mut Self, _: &Client, _: &wl_subcompositor::WlSubcompositor, req: wl_subcompositor::Request, _: &(), _: &DisplayHandle, di: &mut DataInit<'_, Self>) {
+    fn request(s: &mut Self, _: &Client, c: &wl_subcompositor::WlSubcompositor, req: wl_subcompositor::Request, _: &(), _: &DisplayHandle, di: &mut DataInit<'_, Self>) {
         if let wl_subcompositor::Request::GetSubsurface { id, surface, parent } = req {
+            let mut above = Some(parent.id());
+            while let Some(a) = above {
+                if a == surface.id() {
+                    return c.post_error(wl_subcompositor::Error::BadParent, "a surface cannot be a part of itself");
+                }
+                above = s.surfs.get(&a).and_then(|f| if let Role::Sub { parent, .. } = &f.role { Some(parent.clone()) } else { None });
+            }
             if let Some(sf) = s.surfs.get_mut(&surface.id()) {
                 sf.role = Role::Sub { parent: parent.id(), x: 0, y: 0 };
             }
@@ -183,14 +190,8 @@ impl Dispatch<wl_shm_pool::WlShmPool, Arc<Pool>> for Desktop {
                 if !ok {
                     return r.post_error(wl_shm::Error::InvalidStride, "impossible buffer");
                 }
-                di.init(id, Buffer {
-                    pool: d.clone(),
-                    offset: offset as usize,
-                    w: width,
-                    h: height,
-                    stride: stride as usize,
-                    opaque: format == WEnum::Value(wl_shm::Format::Xrgb8888),
-                });
+                let plan = Plan { offset: offset as usize, w: width, h: height, stride: stride as usize, opaque: format == WEnum::Value(wl_shm::Format::Xrgb8888) };
+                di.init(id, Buffer { pool: d.clone(), plan });
             }
             wl_shm_pool::Request::Resize { size } => d.resize(size),
             _ => {}

@@ -14,13 +14,18 @@ pub struct Pool {
     map: Mutex<(usize, usize)>,
 }
 
-pub struct Buffer {
-    pub pool: std::sync::Arc<Pool>,
+/// How a picture lies in memory.
+pub struct Plan {
     pub offset: usize,
     pub w: i32,
     pub h: i32,
     pub stride: usize,
     pub opaque: bool,
+}
+
+pub struct Buffer {
+    pub pool: std::sync::Arc<Pool>,
+    pub plan: Plan,
 }
 
 static READING: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -92,17 +97,30 @@ impl Drop for Pool {
 }
 
 impl Buffer {
-    /// Copy part of the picture into `to`, which is `w` by `h` like the buffer.
-    pub fn read(&self, to: &mut [u32], part: Rect) {
+    pub fn read(&self, to: &mut [u32], parts: &[Rect]) {
         let m = self.pool.map.lock().unwrap();
-        let end = self.offset + self.stride * (self.h.max(1) as usize - 1) + self.w as usize * 4;
-        if end > m.1 || part.is_empty() {
+        for r in parts {
+            self.plan.copy(*m, to, *r);
+        }
+    }
+}
+
+impl Plan {
+    /// Where its last pixel ends.
+    pub fn end(&self) -> usize {
+        self.offset + self.stride * (self.h.max(1) as usize - 1) + self.w as usize * 4
+    }
+
+    /// Copy part of the picture out of a piece of memory, given by its start and
+    /// length, into `to`, which is `w` by `h` like the picture.
+    pub fn copy(&self, (start, len): (usize, usize), to: &mut [u32], part: Rect) {
+        if self.end() > len || part.is_empty() {
             return;
         }
-        READING[0].store(m.0, SeqCst);
-        READING[1].store(m.0 + m.1, SeqCst);
+        READING[0].store(start, SeqCst);
+        READING[1].store(start + len, SeqCst);
         for y in part.y..part.bottom() {
-            let src = m.0 + self.offset + y as usize * self.stride + part.x as usize * 4;
+            let src = start + self.offset + y as usize * self.stride + part.x as usize * 4;
             let at = (y * self.w + part.x) as usize;
             let row = &mut to[at..at + part.w as usize];
             unsafe { std::ptr::copy_nonoverlapping(src as *const u8, row.as_mut_ptr().cast(), row.len() * 4) };

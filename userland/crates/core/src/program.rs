@@ -232,8 +232,8 @@ fn list(all: &[String], most: usize) -> String {
 /// hope that another version of the program brings them itself.
 fn lacking(missing: &[String]) -> (String, bool) {
     let any = |names: &[&str]| missing.iter().any(|m| names.iter().any(|n| m.starts_with(n)));
-    if any(&["libGL.", "libGLX", "libEGL", "libOpenGL", "libGLES", "libGLU", "libvulkan"]) {
-        return ("It needs 3D graphics, which Candor cannot offer yet.".into(), false);
+    if any(&["libvulkan"]) {
+        return ("It needs Vulkan, the newer way to 3D graphics. Candor offers only OpenGL so far.".into(), false);
     }
     let what = if any(&["libX11", "libxcb"]) {
         "the ones for X11, the older way to show windows"
@@ -681,8 +681,8 @@ pub fn hint(said: &str) -> Option<String> {
         }
     }
     let said = said.to_lowercase();
-    let display = ["cannot open display", "could not open display", "can't open display", "could not connect to display", "no display", "missing x server", "no x11 display", "x11 display variable"];
-    display.iter().any(|d| said.contains(d)).then(|| "It only knows X11, the older way to show windows on Linux. Candor has the newer one, Wayland.".into())
+    let display = ["cannot open display", "could not open display", "can't open display", "could not connect to display", "no display", "missing x server", "no x11 display", "x11 display variable", "find the qt platform plugin \"wayland\""];
+    display.iter().any(|d| said.contains(d)).then(|| "It wants X11, the older way to show windows on Linux. Candor has the newer one, Wayland.".into())
 }
 
 /// How it ended, in words, and how bad that is.
@@ -841,8 +841,8 @@ mod tests {
         let x = dynamic(&[(1, "libown.so"), (15, "$ORIGIN/lib")], None, None);
         assert_eq!(beside("x", &x, &both).unwrap().answer, yes);
 
-        let p = beside("x", &dynamic(&[(1, "libc.so.6"), (1, "libGL.so.1")], None, None), &[ours]);
-        assert!(why_not(p).contains("3D graphics"));
+        let p = beside("x", &dynamic(&[(1, "libc.so.6"), (1, "libvulkan.so.1")], None, None), &[ours]);
+        assert!(why_not(p).contains("Vulkan"));
         for (version, runs) in [("GLIBC_2.44", true), ("GLIBC_2.99", false)] {
             let p = beside("x", &dynamic(&[(1, "libc.so.6")], Some(("libc.so.6", version)), None), &[ours]).unwrap();
             assert_eq!(p.answer == yes, runs, "{version}");
@@ -865,13 +865,14 @@ mod tests {
 
     #[test]
     fn known_last_words_are_explained() {
-        let h = hint("krita: error while loading shared libraries: libGL.so.1: cannot open shared object file: No such file").unwrap();
-        assert!(h.contains("3D graphics") && h.ends_with("libGL.so.1."), "{h}");
+        let h = hint("game: error while loading shared libraries: libvulkan.so.1: cannot open shared object file: No such file").unwrap();
+        assert!(h.contains("Vulkan") && h.ends_with("libvulkan.so.1."), "{h}");
         assert_eq!(hint("x: error while loading shared libraries: libfoo.so.3: cannot").unwrap(), "It needs parts that neither it nor Candor brings. It asked for libfoo.so.3.");
         assert!(hint("Gtk-WARNING: cannot open display: ").unwrap().contains("X11"));
-        let h = hint("implib-gen: libEGL.so.1: failed to load library 'libEGL.so.1' via dlopen: libEGL.so.1: cannot open shared object file: No such file or directory\nIt: Assertion `0' failed.").unwrap();
-        assert!(h.contains("3D") && h.ends_with("it looked for libEGL.so.1."), "{h}");
-        assert_eq!(hint(&format!("cannot load libEGL.so.1: cannot open shared object file\n{}", "it goes on without. ".repeat(30))), None);
+        assert!(hint("qt.qpa.plugin: Could not find the Qt platform plugin \"wayland\" in \"\"").unwrap().contains("X11"));
+        let h = hint("implib-gen: libvulkan.so.1: failed to load library 'libvulkan.so.1' via dlopen: libvulkan.so.1: cannot open shared object file: No such file or directory\nIt: Assertion `0' failed.").unwrap();
+        assert!(h.contains("Vulkan") && h.ends_with("it looked for libvulkan.so.1."), "{h}");
+        assert_eq!(hint(&format!("cannot load libvulkan.so.1: cannot open shared object file\n{}", "it goes on without. ".repeat(30))), None);
         assert_eq!(hint("all is well"), None);
     }
 

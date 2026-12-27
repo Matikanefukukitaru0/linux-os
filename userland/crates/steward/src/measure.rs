@@ -2,6 +2,7 @@
 
 use crate::drives::Drives;
 use crate::sys::{names, number, read, set, space};
+use candor_core::graphics::{self, Drawer};
 use candor_core::proto::Battery;
 use candor_core::why::{AppSample, DiskSample, Snapshot};
 use std::collections::{HashMap, VecDeque};
@@ -219,6 +220,11 @@ impl Meter {
             home_total: self.home.0,
             home_free: self.home.1,
             battery: self.battery.as_ref().map(|b| (b.percent, b.charging)),
+            // looked up only when it explains something
+            no_chip: match apps.iter().any(|a| a.drawing > 0.3).then(graphics::drawer) {
+                Some(Drawer::Processor(because)) => Some(because),
+                _ => None,
+            },
             apps,
             own_work,
             ..Default::default()

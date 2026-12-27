@@ -1,6 +1,7 @@
 //! Settings. Every change takes effect at once and is kept.
 
 use candor_core::clock;
+use candor_core::graphics::{self, Drawer};
 use candor_core::keys::layouts;
 use candor_core::settings::Settings;
 use candor_core::words;
@@ -224,6 +225,10 @@ impl SettingsApp {
         let mem = field(&read("/proc/meminfo"), "MemTotal").and_then(|m| m.split(' ').next()?.parse::<u64>().ok()).unwrap_or(0);
         let id = |n: &str| read(&format!("/sys/class/dmi/id/{n}")).trim().to_string();
         let pc = format!("{} {}", id("sys_vendor"), id("product_name"));
+        let by = match graphics::drawer() {
+            Drawer::Chip(whose) => format!("Drawn by {whose}"),
+            Drawer::Processor(because) => format!("Drawn by the processor: {because}"),
+        };
         let kernel = read("/proc/sys/kernel/osrelease");
         let h = r.cut_top(40);
         ui.text(h, "Candor 0.1", Font::Bold, 26.0, ui.th.text, Align::Left);
@@ -232,6 +237,7 @@ impl SettingsApp {
         for (k, v) in [
             ("This PC", if pc.trim().is_empty() { "Unknown".into() } else { pc.trim().to_string() }),
             ("Processor", cpu),
+            ("3D graphics", by),
             ("Memory", words::size(mem * 1024)),
             ("Linux", kernel.trim().to_string()),
             ("Started from", if self.trying { "A stick or disc, nothing is kept".into() } else { "This PC's disk".to_string() }),

@@ -206,13 +206,11 @@ fn start(path: &Path, how: &Run, more: &[String]) {
     }
     let mut t = Terminal::program(path, &how, more);
     let windows = program::knows_windows(path, &how);
-    if windows != Windows::No {
-        if opens_windows(&mut t, windows) {
-            t.leave_likewise();
-        }
-        if t.over() && show_first_copy(path) {
-            return;
-        }
+    if opens_windows(&mut t, windows) {
+        t.leave_likewise();
+    }
+    if windows != Windows::No && t.over() && show_first_copy(path) {
+        return;
     }
     window(t);
 }
@@ -293,6 +291,7 @@ fn watch(t: &mut Terminal, sure: Windows) -> bool {
     let mut seen = false;
     // when anything last happened after the program itself had ended
     let mut busy: Option<Instant> = None;
+    let mut worked = began;
     loop {
         let over = t.over();
         if over && !t.left_something() {
@@ -330,6 +329,7 @@ fn watch(t: &mut Terminal, sure: Windows) -> bool {
                 seen |= a.open;
                 if a.open || a.cpu > 0.02 || a.disk > 0.0 {
                     busy = None;
+                    worked = Instant::now();
                 }
             }
         }
@@ -338,7 +338,14 @@ fn watch(t: &mut Terminal, sure: Windows) -> bool {
         }
         // Large programs take their time on a small PC, and many print
         // something along the way. One that wants single keys is a text program.
-        let (talking, silent) = if sure == Windows::Yes { (45, 60) } else { (2, 12) };
+        // One that knows nothing of windows may still be there only to start one that does.
+        let working = worked.elapsed() < Duration::from_secs(2);
+        let (talking, silent) = match sure {
+            Windows::Yes => (45, 60),
+            _ if t.over() => (2, 60),
+            Windows::Maybe => (2, if working { 30 } else { 12 }),
+            Windows::No => (0, if working { 12 } else { 2 }),
+        };
         let waited = began.elapsed().as_secs();
         if !seen && (t.wants_keys() || t.spoke() && waited >= talking || waited >= silent) {
             return false;

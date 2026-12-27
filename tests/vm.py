@@ -7,14 +7,29 @@ OUT = os.path.join(TOP, "out")
 KVM = os.access("/dev/kvm", os.W_OK)
 
 
+# A processor from 2012. Without KVM, QEMU 8.2 gets one instruction of newer ones wrong (vpgatherdd
+# with ymm4 as the index). Mesa uses it where the processor draws 3D pictures: some come out wrong,
+# and some programs crash.
+CPU = "IvyBridge"
+
 # QEMU rounds widths down to a multiple of 8, so 1366 would come out slanted.
 class VM:
-    def __init__(self, iso=None, disks=(), memory=1024, cores=2, uefi=False, name="candor", extra=(), usb_iso=False, vars_file=None, keyboard=True, usb="qemu-xhci", cable=True, net=""):
+    def __init__(self, iso=None, disks=(), memory=1024, cores=2, uefi=False, name="candor", extra=(), usb_iso=False, vars_file=None, keyboard=True, usb="qemu-xhci", cable=True, net="", chip=False):
+        """`chip`: with a graphics card that knows OpenGL."""
         self.dir = tempfile.mkdtemp(prefix="candor-vm-")
         s = lambda n: os.path.join(self.dir, n)
-        cmd = ["qemu-system-x86_64", "-name", name, "-display", "none", "-m", str(memory), "-smp", str(cores),
-               "-accel", "kvm" if KVM else "tcg,thread=multi", "-cpu", "host" if KVM else "max",
-               "-vga", "none", "-device", "VGA,xres=1360,yres=768", "-rtc", "base=utc",
+        env, self.x = dict(os.environ), None
+        if chip:
+            # QEMU only draws for the PC if it has a window itself
+            r, w = os.pipe()
+            self.x = subprocess.Popen(["setpriv", "--pdeathsig", "KILL", "Xvfb", "-displayfd", str(w), "-screen", "0", "2080x1056x24", "-nolisten", "tcp"],
+                                      pass_fds=[w], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            os.close(w)
+            with os.fdopen(r) as f:
+                env |= {"DISPLAY": f":{f.readline().strip()}", "LIBGL_ALWAYS_SOFTWARE": "1", "SDL_VIDEODRIVER": "x11"}
+        cmd = ["qemu-system-x86_64", "-name", name, "-display", "sdl,gl=on" if chip else "none", "-m", str(memory), "-smp", str(cores),
+               "-accel", "kvm" if KVM else "tcg,thread=multi", "-cpu", "host" if KVM else CPU,
+               "-vga", "none", "-device", ("virtio-vga-gl" if chip else "VGA") + ",xres=1360,yres=768", "-rtc", "base=utc",
                "-device", f"{usb},id=usb", "-device", "usb-tablet,bus=usb.0", *(["-device", "usb-kbd,bus=usb.0"] if keyboard else []),
                *(["-netdev", f"user,id=n0{net}", "-device", "e1000,netdev=n0"] if cable else ["-nic", "none"]),
                "-chardev", f"socket,id=ser,path={s('serial')},server=on,wait=off,logfile={s('serial.log')}", "-serial", "chardev:ser",
@@ -31,9 +46,10 @@ class VM:
             cmd += ["-drive", f"if=none,id=iso,media=cdrom,readonly=on,file={iso}", "-device", "ide-cd,drive=iso,bootindex=0"]
         for i, d in enumerate(disks):
             cmd += ["-drive", f"if=none,id=d{i},format=raw,file={d}", "-device", f"ide-hd,drive=d{i},bootindex={i + 1}"]
+        self.env = env
         self.began = time.time()
         # it must not outlive the test, however that ends
-        self.p = subprocess.Popen(["setpriv", "--pdeathsig", "KILL", *cmd, *extra], stdout=open(s("qemu.log"), "w"), stderr=subprocess.STDOUT)
+        self.p = subprocess.Popen(["setpriv", "--pdeathsig", "KILL", *cmd, *extra], stdout=open(s("qemu.log"), "w"), stderr=subprocess.STDOUT, env=env)
         self.qmp = self._connect(s("qmp"))
         self.qbuf = b""
         self._line()
@@ -139,12 +155,19 @@ class VM:
         return next((a for a in self.state()["apps"] if a["app"] == name), None)
 
     def shot(self, file):
-        self.q("screendump", filename=os.path.abspath(file), format="png")
+        self._picture(os.path.abspath(file), "png")
+
+    def _picture(self, file, kind):
+        if self.x:
+            # the window was put in the middle while it was still 640 by 480
+            subprocess.run(["import", "-window", "root", "-crop", "1360x768+720+288", "+repage", "-depth", "8", f"{kind}:{file}"], env=self.env, check=True)
+        else:
+            self.q("screendump", filename=file, format=kind)
 
     def pixel(self, x, y):
         """The colour at a place on the screen, such as 0xRRGGBB."""
         f = os.path.join(self.dir, "pixel.ppm")
-        self.q("screendump", filename=f)
+        self._picture(f, "ppm")
         with open(f, "rb") as d:
             head, data = d.read().split(b"\n255\n", 1)
         width = int(head.split()[1])
@@ -205,6 +228,9 @@ class VM:
         if self.p.poll() is None:
             self.p.kill()
         self.p.wait()
+        if self.x:
+            self.x.kill()
+            self.x.wait()
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def __enter__(self):

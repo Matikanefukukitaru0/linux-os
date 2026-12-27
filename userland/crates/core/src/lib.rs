@@ -6,6 +6,7 @@ pub mod apps;
 pub mod calc;
 pub mod clock;
 pub mod files;
+pub mod graphics;
 pub mod keys;
 pub mod installed;
 pub mod net;

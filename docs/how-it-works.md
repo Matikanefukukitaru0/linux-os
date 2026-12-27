@@ -140,7 +140,7 @@ What to know about it:
 - For a program that uses shared libraries, Candor looks for each of them where the system's
   loader would (the folders that the program names, then the system's own), and for what
   those need in turn, and compares the versions asked for with those that are there. So
-  "Missing: libGL.so.1" is a finding, not a guess, and it is there before you start anything.
+  "Missing: libvulkan.so.1" is a finding, not a guess, and it is there before you start anything.
 - An AppImage is a small program with a filesystem behind it. The steward mounts that
   filesystem, read-only and without any special rights for what is in it, for as long as the program
   runs (`steward/src/images.rs`). Nothing is unpacked, and only what is used is read.
@@ -200,8 +200,7 @@ the fonts, a list of file types, a keyboard, and Bash for their start scripts.
 builds first, so nothing is taken from the system that you build on. Candor's own apps use none of it. The
 libraries take room on the disk, but no memory until a program asks for them.
 
-Not there on purpose, for now: 3D graphics (OpenGL, Vulkan), a sound server, X11 itself,
-and libraries for 32-bit programs.
+Not there on purpose, for now: Vulkan, a sound server, X11 itself, and libraries for 32-bit programs.
 
 What that comes to, tried with the makers' own downloads in the emulator:
 
@@ -211,8 +210,36 @@ What that comes to, tried with the makers' own downloads in the emulator:
 | Google Chrome for Testing | works, also with a web page; the usual Chrome only comes as .deb or .rpm |
 | Deno | works |
 | GIMP | works; its first start is long, because it asks each of its plug-ins once |
-| Krita, Kdenlive, Telegram, Sublime Text | need 3D graphics, and Candor says so |
-| Zed | ends without a word, probably for lack of 3D graphics |
+| Krita, Telegram, Sublime Text, Blender | work, with 3D graphics; Blender was only tried with a graphics chip |
+| Zed | works; it warns when the processor draws |
+| Kdenlive | opens, but its preview insists on a sound server |
+
+### 3D graphics
+
+Programs draw with OpenGL through Mesa, the usual collection of drivers. Candor has two kinds of them:
+
+- **The graphics chip draws**: Intel's since about 2007 except in the first Atom netbooks (`crocus` up to the 4th
+  generation of Core, `iris` after that),
+  and in a virtual PC the chip that the real one lends (`virgl`).
+- **The processor draws**: everywhere else (`llvmpipe`). That is slower and warms the PC, but the picture is the same, and
+  it is about 12 times as fast as Mesa's simple way of doing it. It costs a compiler in the image, LLVM, cut down to
+  what is needed for this.
+
+The desktop itself still puts the screen together with the processor, as before, and needs none of this. It asks
+the graphics chip for pictures laid out in plain rows, looks at them in the memory where they are, and takes over
+only what has changed (`shell/src/dma.rs`). While the chip is still busy with a picture, that window waits and no other.
+
+Candor says which of the two it is, and why: in Settings under About, and when a program keeps the PC busy
+because its drawing falls to the processor (`core/src/graphics.rs`). The second is measured, by the time
+that the threads for drawing have used.
+
+What was tried, and what was not: the programs above ran in QEMU, with a lent chip (`virgl`) and without
+one (`llvmpipe`). The Intel drivers were started against `drm-shim`, a pretended chip that comes with Mesa: they
+take on every generation from the 965GM of 2007 to Raptor Lake. That shows that they are built right and find
+their chip, not that the picture is right on a real one.
+
+QEMU 8.2 without hardware help gets one AVX2 instruction wrong (`vpgatherdd` with `ymm4` as the index), and Mesa uses it.
+In such a PC, set `-cpu IvyBridge`, as the tests do. Otherwise Krita stays empty and Telegram crashes.
 
 ## What was measured
 
@@ -220,10 +247,11 @@ In QEMU without hardware help (a slow, emulated PC), by `tests/run.py`:
 
 | What | Result |
 |---|---|
-| Image | 97 MB, of which 46 MB firmware and 6 MB drivers for Wi-Fi, and 23 MB shared libraries and what belongs to them |
+| Image | 124 MB, of which 46 MB firmware and 6 MB drivers for Wi-Fi, and 50 MB shared libraries and what belongs to them, half of it for 3D graphics |
+| Drawing 3D pictures with the processor, 1366 × 768, two see-through layers (on a server's processor, not in the emulator) | about 150 a second |
 | Memory in use at the desktop, on a PC with 256 MB | 26 to 32 MB |
 | From switching on to the desktop, installed on a disk | 9 to 10 s (BIOS), 13 to 15 s (UEFI) |
-| Processor use when idle | about 1 % of one emulated core |
+| Processor use when idle | 1 to 3 % of one emulated core |
 | Slowest answer while an app eats all memory (768 MB PC) | 0.01 to 0.13 s |
 | Three apps of 330 MB each and Notepad on a 1 GB PC | all stay alive, none held |
 | Share of the processor for the app in front of two equal rivals | 67 %, or 33 % with the setting off |

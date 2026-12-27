@@ -26,6 +26,7 @@ libraries() {
 		ar = '$HOSTED-ar'
 		strip = '$HOSTED-strip'
 		pkg-config = '$HOSTED-pkg-config'
+		llvm-config = '$PRE/llvm/bin/llvm-config'
 		exe_wrapper = ['$SYS/lib64/ld-linux-x86-64.so.2', '--library-path', '$SYS/usr/lib64']
 		[host_machine]
 		system = 'linux'
@@ -157,7 +158,14 @@ recipes() {
 	lib cups "zlib"
 	lib eudev "gperf"
 	lib libdrm ""
-	lib libgbm "libdrm"
+	# 3D graphics
+	lib gmp ""
+	lib libgpg-error ""
+	lib e2fsprogs ""
+	lib libglvnd "libXext"
+	lib mesa-tools ""
+	lib llvm ""
+	lib mesa "llvm mesa-tools libglvnd libdrm wayland-protocols expat zlib"
 	# not a library, but many programs are started by a script for it
 	lib bash ""
 }
@@ -277,27 +285,49 @@ make_eudev() {
 	conf eudev --disable-programs --disable-blkid --disable-kmod --disable-selinux --disable-manpages --disable-hwdb --disable-introspection --with-rootlibdir=/usr/lib64
 }
 make_libdrm() { mes libdrm -Dintel=disabled -Dradeon=disabled -Damdgpu=disabled -Dnouveau=disabled -Dvmwgfx=disabled -Dcairo-tests=disabled -Dman-pages=disabled -Dvalgrind=disabled -Dtests=false; }
-make_libgbm() {
-	# Browsers do not start without it, but then manage without graphics drivers.
-	# So only the part that programs talk to, not the drivers behind it.
-	local m; m=$(src mesa); room libgbm
-	cat > loader.c <<-'X'
-		#include <dlfcn.h>
-		#include <stdio.h>
-		#include <stdlib.h>
-		#include "loader.h"
-		const char *os_get_option(const char *name) { return getenv(name); }
-		void *loader_open_driver_lib(const char *name, const char *suffix, const char **vars, const char *folder, bool warn)
-		{
-			char path[4096];
-			snprintf(path, sizeof path, "%s/%s%s.so", folder, name, suffix);
-			return dlopen(path, RTLD_NOW | RTLD_LOCAL);
-		}
-	X
-	$CC $CFLAGS -shared -fPIC -fvisibility=hidden -o libgbm.so.1 -Wl,-soname,libgbm.so.1 -DDEFAULT_BACKENDS_PATH='"/usr/lib64/gbm"' \
-		-DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -DMAJOR_IN_SYSMACROS -DHAVE_STRUCT_TIMESPEC -DHAVE_PTHREAD -DHAVE_LIBDRM -D_GNU_SOURCE $($HOSTED-pkg-config --cflags libdrm) \
-		-I"$m"/include -I"$m"/src -I"$m"/src/loader -I"$m"/src/gbm/main -I"$m"/src/gallium/include "$m"/src/gbm/main/{gbm,backend}.c loader.c -ldrm
-	cp libgbm.so.1 "$SYS/usr/lib64/"
+# Small ones that AppImages leave out, because every other Linux has them.
+make_gmp() { CFLAGS="$CFLAGS -std=gnu17" conf gmp; } # its checks are older than C23
+make_libgpg_error() { conf libgpg-error --disable-doc --disable-tests --disable-languages; }
+make_e2fsprogs() { # only what puts the errors of Kerberos into words
+	room e2fsprogs
+	"$(src e2fsprogs)/configure" -q --build=x86_64-pc-linux-gnu --host="$HOSTED" --prefix=/usr --libdir=/usr/lib64 --enable-elf-shlibs --disable-nls
+	make -s -C util subst; make -s -C lib/et -j"$JOBS"
+	make -s -C lib/et install DESTDIR="$SYS"
+}
+make_libglvnd() {
+	ln -sfn "$(echo "$SRC"/libglvnd-v*)" "$SRC/libglvnd-1"
+	mes libglvnd -Dx11=enabled -Dglx=enabled -Dgles1=false
+}
+make_mesa_tools() { # run here, not there: they turn small programs for the graphics chip into its language
+	room mesa-tools
+	env -u CC -u CXX -u CFLAGS -u CXXFLAGS -u LDFLAGS python3 "$(src meson)/meson.py" setup . "$(src mesa)" --buildtype=release --wrap-mode=nodownload \
+		-Dplatforms= -Dgallium-drivers= -Dvulkan-drivers= -Dvideo-codecs= -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+		-Dglvnd=disabled -Dllvm=enabled -Dmesa-clc=enabled -Dinstall-mesa-clc=true -Dshader-cache=disabled -Dxmlconfig=disabled -Dzstd=disabled -Dlibunwind=disabled -Dvalgrind=disabled
+	ninja -j"$JOBS" src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2
+	cp src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 "$LEND/"
+}
+make_llvm() { # turns what programs want drawn into code for the processor, where there is no driver for the graphics chip
+	local s common; s=$(src llvm)
+	ln -sfn "$(src cmake)" "$SRC/cmake"; ln -sfn "$(src third-party)" "$SRC/third-party" # where it looks for them
+	common=(-G Ninja "$s" -DCMAKE_BUILD_TYPE=MinSizeRel -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_ENABLE_RTTI=ON
+		-DLLVM_INCLUDE_{TESTS,EXAMPLES,BENCHMARKS,DOCS}=OFF -DLLVM_ENABLE_{ZLIB,ZSTD,LIBXML2,LIBEDIT,LIBPFM,CURL,HTTPLIB,FFI,BINDINGS,PLUGINS}=OFF)
+	room llvm; mkdir here there; rm -rf "$PRE/llvm"; mkdir -p "$PRE/llvm/bin" "$PRE/llvm/lib"
+	# its own tools, to run here
+	env -u CC -u CXX -u CFLAGS -u CXXFLAGS -u LDFLAGS cmake -B here "${common[@]}"
+	ninja -C here -j"$JOBS" llvm-tblgen llvm-min-tblgen llvm-config
+	cmake -B there "${common[@]}" -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_SYSROOT="$SYS" -DLLVM_NATIVE_TOOL_DIR="$PWD/here/bin" \
+		-DLLVM_HOST_TRIPLE=x86_64-unknown-linux-gnu -DCMAKE_INSTALL_PREFIX="$PRE/llvm"
+	ninja -C there -j"$JOBS" LLVM{Core,BitWriter,MCJIT,Interpreter,MCDisassembler,ScalarOpts,TransformUtils,InstCombine,Coroutines,LTO} \
+		LLVMX86{CodeGen,AsmParser,Desc,Disassembler,Info} install-llvm-headers
+	cp there/lib/libLLVM*.a "$PRE/llvm/lib/"; cp here/bin/llvm-config "$PRE/llvm/bin/"
+	# the parts left out must be there too, or it refuses to answer. So they are, empty
+	{ "$PRE/llvm/bin/llvm-config" --link-static --libs all 2>&1 || true; } | sed -n 's/.*missing: //p' | xargs -rn1 "$HOSTED-ar" qc
+	rm -rf here there # 2 GB
+}
+make_mesa() {
+	mes mesa -Dplatforms=wayland -Dgallium-drivers=crocus,iris,virgl,llvmpipe -Dvulkan-drivers= -Dvideo-codecs= -Dglx=disabled -Degl=enabled -Dgbm=enabled \
+		-Dglvnd=enabled -Dgles1=disabled -Dgles2=enabled -Dllvm=enabled -Dshared-llvm=disabled -Dmesa-clc=system -Dprecomp-compiler=system -Dxmlconfig=enabled -Dexpat=enabled \
+		-Dzstd=disabled -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dspirv-tools=disabled
 }
 make_bash() {
 	conf bash --without-bash-malloc --disable-nls --without-installed-readline CC_FOR_BUILD=gcc CFLAGS_FOR_BUILD="-O1 -std=gnu17" bash_cv_termcap_lib=gnutermcap
@@ -318,7 +348,7 @@ shared() {
 		case $n in
 		# for finding mistakes in programs, for other systems, or not asked for by anyone
 		libmemusage* | libpcprofile* | libc_malloc_debug* | libnss_compat* | libnss_db* | libnss_hesiod* | libnsl* | libthread_db*) continue ;;
-		libpcre2-16* | libpcre2-32* | libpcre2-posix* | libcairo-script* | libharfbuzz-subset* | libgirepository* | libhistory* | libreadline*) continue ;;
+		libpcre2-16* | libpcre2-32* | libpcre2-posix* | libcairo-script* | libgmpxx* | libharfbuzz-subset* | libgirepository* | libhistory* | libreadline*) continue ;;
 		libxcb-composite* | libxcb-damage* | libxcb-dbe* | libxcb-dpms* | libxcb-record* | libxcb-res* | libxcb-screensaver* | libxcb-xf86dri* | libxcb-xv*) continue ;;
 		esac
 		$HOSTED-strip --strip-unneeded -o "$l/$n" "$f"
@@ -332,13 +362,16 @@ shared() {
 		case ${f##*/} in IBM* | EBCDIC* | CP1[01][0-9][0-9]*) continue ;; esac
 		$HOSTED-strip --strip-unneeded -o "$l/gconv/${f##*/}" "$f"
 	done
-	for d in gtk-3.0/3.0.0/printbackends; do
+	for d in gtk-3.0/3.0.0/printbackends gbm; do
 		mkdir -p "$l/$d"; for f in "$SYS/usr/lib64/$d"/*.so; do $HOSTED-strip --strip-unneeded -o "$l/$d/${f##*/}" "$f"; done
 	done
 
 	for f in bash dbus-daemon; do $HOSTED-strip -o "$r/bin/$f" "$SYS/usr/bin/$f"; chmod 755 "$r/bin/$f"; done
 	# starts whatever opens a file, for programs that have one opened
 	mkdir -p "$r/usr/libexec"; $HOSTED-strip -o "$r/usr/libexec/gio-launch-desktop" "$SYS/usr/libexec/gio-launch-desktop"; chmod 755 "$r/usr/libexec/gio-launch-desktop"
+	# which programs need the graphics driver to behave differently, and who draws
+	mkdir -p "$r/usr/share/glvnd/egl_vendor.d"; cp "$SYS"/usr/share/glvnd/egl_vendor.d/*.json "$r/usr/share/glvnd/egl_vendor.d/"
+	cp -r "$SYS/usr/share/drirc.d" "$r/usr/share/"
 	cp -r "$SYS"/usr/share/alsa/{alsa.conf,cards,pcm} "$r/usr/share/alsa/"
 	cp -r "$SYS"/usr/share/X11/locale/{C,en_US.UTF-8,compose.dir,locale.alias,locale.dir} "$r/usr/share/X11/locale/"
 	# Programs get the keyboard from the desktop, but some make up their mind about a
@@ -368,8 +401,8 @@ shared_licences() {
 	local name rest n f found
 	while read -r name rest; do
 		case $name in '# Only needed to build'*) break ;; ''|'#'*) continue ;; esac
-		n=${name%-[0-9]*} found=
-		for f in "$SRC/$name"/{COPYING*,LICEN[SC]E*,COPYRIGHT*,NOTICE*} "$SRC/$name"/{nss/COPYING,nspr/LICENSE,docs/license.rst,docs/FTL.TXT,Documentation/licenses/COPYING.BSD-3-Clause}; do
+		n=${name%-*} found=
+		for f in "$SRC/$name"/{COPYING*,LICEN[SC]E*,COPYRIGHT*,NOTICE*} "$SRC/$name"/{nss/COPYING,nspr/LICENSE,docs/license.rst,licenses/MIT,licenses/SGI-B-2.0,licenses/BSL-1.0,licenses/Apache-2.0,docs/FTL.TXT,Documentation/licenses/COPYING.BSD-3-Clause}; do
 			[ -f "$f" ] || continue
 			{ echo "=== ${f#"$SRC/"}"; cat "$f"; echo; } >> "$1/$n.txt"; found=1
 		done
@@ -378,6 +411,8 @@ shared_licences() {
 			[ -f "$f" ] || continue
 			{ echo "=== ${f#"$SRC/"}"; sed '/^#include/Q' "$f"; } >> "$1/$n.txt"; found=1
 		done
+		# and this one in its description
+		[ $n = libglvnd ] && { sed -n '/^libglvnd itself/,$p' "$SRC/$name/README.md" > "$1/$n.txt"; [ -s "$1/$n.txt" ] && found=1; }
 		[ $found ] || { echo "No licence found for $name" >&2; return 1; }
 	done < <(sed -n '/^# Shared libraries/,/^# Only needed to build/p' sources.txt | grep -v '^#')
 }

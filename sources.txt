@@ -59,12 +59,17 @@ nss-3.135 47d7eee0f01d71180545ab3f20b55bbfafca7420ae764b2e0ef3cf5fbf93f819 https
 cups-2.4.19 820984b12a67f98705785aae2dd1347fe0ac097828001d4583ff64574aed6389 https://github.com/OpenPrinting/cups/releases/download/v2.4.19/cups-2.4.19-source.tar.gz
 eudev-3.2.14 8da4319102f24abbf7fff5ce9c416af848df163b29590e666d334cc1927f006f https://github.com/eudev-project/eudev/releases/download/v3.2.14/eudev-3.2.14.tar.gz
 libdrm-2.4.134 ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95 https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz
+libgpg-error-1.62 d83366a8b18ed79fcd8225bf5711bf7091edde40728b6a490b8ad0a7c012efd7 https://gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.62.tar.bz2
+libglvnd-v1.7.1 35e2829c5ade9191a27b11eb152c61ea7886fbb7b6ea76e46a88dd9dcc32b34a https://gitlab.freedesktop.org/glvnd/libglvnd/-/archive/v1.7.1/libglvnd-v1.7.1.tar.gz
+llvm-21.1.8.src d9022ddadb40a15015f6b27e6549a7144704ded8828ba036ffe4b8165707de21 https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/llvm-21.1.8.src.tar.xz
 mesa-26.3.3 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025 https://archive.mesa3d.org/mesa-26.3.3.tar.xz
 
 bash-5.3 0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba https://ftp.gnu.org/gnu/bash/bash-5.3.tar.gz https://ftpmirror.gnu.org/gnu/bash/bash-5.3.tar.gz
 shared-mime-info-2.5.1 ea248ea157b7fa0165f4fe282c84919fa84c3f175553642f229c8f1ab7539128 https://gitlab.freedesktop.org/xdg/shared-mime-info/-/archive/2.5.1/shared-mime-info-2.5.1.tar.gz
 
 # Only needed to build those
+cmake-21.1.8.src 85735f20fd8c81ecb0a09abb0c267018475420e93b65050cc5b7634eab744de9 https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/cmake-21.1.8.src.tar.xz
+third-party-21.1.8.src 7fe99424384aea529ffaeec9cc9dfb8b451fd1852c03fc109e426fe208a1f1a7 https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/third-party-21.1.8.src.tar.xz
 meson-1.13.0 9c689a80a73bd51d98868f463f3554a64e4def838a609c2bfd223f048b0c2d02 https://files.pythonhosted.org/packages/03/4f/0791ef3439e8fb4c23bd300c877ee5f44609b8e5f27013aab25c78293e34/meson-1.13.0.tar.gz
 gperf-3.3 fd87e0aba7e43ae054837afd6cd4db03a3f2693deb3619085e6ed9d8d9604ad8 https://ftp.gnu.org/gnu/gperf/gperf-3.3.tar.gz https://ftpmirror.gnu.org/gnu/gperf/gperf-3.3.tar.gz
 

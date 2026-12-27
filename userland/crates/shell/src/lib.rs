@@ -3,6 +3,7 @@
 
 mod cursor;
 mod desk;
+mod dma;
 mod input;
 mod networks;
 mod out;
@@ -65,6 +66,9 @@ pub fn run(args: &[String]) {
     let mut display: Display<Desktop> = Display::new().expect("wayland");
     let dh = display.handle();
     wl::globals(&dh);
+    if let Some(c) = dma::Chip::find().filter(|_| !orders) {
+        dma::offer(&dh, c);
+    }
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user".into());
     let _ = std::fs::create_dir_all(&dir);
     let name = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
@@ -108,6 +112,7 @@ pub fn run(args: &[String]) {
         if orders {
             fds.push(0);
         }
+        fds.extend(desk.coming());
         let mut polls: Vec<libc::pollfd> = fds.iter().map(|fd| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 }).collect();
         if let Some(s) = desk.steward.as_ref().filter(|s| s.wants_write()) {
             polls.iter_mut().filter(|p| p.fd == s.fd()).for_each(|p| p.events |= libc::POLLOUT);
@@ -128,6 +133,7 @@ pub fn run(args: &[String]) {
             let _ = display.handle().insert_client(s, Arc::new(wl::Guest));
         }
         let _ = display.dispatch_clients(&mut desk);
+        desk.arrived();
 
         if screen_at < steward_at && ready(fds[screen_at]) {
             screen.event();

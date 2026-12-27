@@ -8,8 +8,9 @@
     tests/run.py -j1 --keep DIR  one at a time, screenshots kept in DIR
 
 Each test runs in a process of its own and takes about a minute at most, even
-without hardware help. Needs qemu-system-x86, ovmf, dosfstools, exfatprogs,
-mtools and e2fsprogs."""
+without hardware help. Needs qemu-system-x86, qemu-system-gui,
+qemu-system-modules-opengl, xvfb, imagemagick, ovmf, dosfstools, exfatprogs, mtools
+and e2fsprogs."""
 import glob, json, os, re, shutil, subprocess, sys, tempfile, time, zipfile, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -274,7 +275,7 @@ def programs_run():
     subprocess.run(["mcopy", "-i", f, *glob.glob(f"{d}/*"), "::"], check=True)
     home = "/home/you/Downloads"
     with start() as v:
-        running = lambda name: wait(lambda: name in [a["name"] for a in v.state()["apps"]], 5)
+        running = lambda name: wait(lambda: any(a["name"] == name and a["open"] for a in v.state()["apps"]), 8)
         gone = lambda name: wait(lambda: name not in [a["name"] for a in v.state()["apps"]], 5)
 
         # on the desktop, its icon is grey only until it is copied to the end
@@ -462,14 +463,14 @@ def shared_programs(d):
 
     os.makedirs(f"{d}/lib")
     build("lib/libbeside.so", "int from_beside() { return 41; }", gcc.replace("gcc", "g++"), "-shared", "-fPIC", "-Wl,-soname,libbeside.so", kind="cpp")
-    build("libGL.so.1", "int glBegin() { return 0; }", gcc, "-shared", "-fPIC", "-Wl,-soname,libGL.so.1")
+    build("libfmod.so.13", "int play() { return 0; }", gcc, "-shared", "-fPIC", "-Wl,-soname,libfmod.so.13")
     build("shared-c", SHARED_C, gcc, "-lz")
     build("shared-cpp", SHARED_CPP, gcc.replace("gcc", "g++"), f"-L{d}/lib", "-l:libbeside.so", "-Wl,-rpath,$ORIGIN/lib", kind="cpp")
     build("window", GTK, gcc, *flags("gtk+-3.0"))
     build("loading", LOADING, gcc, *flags("gtk+-3.0"))
-    build("game", "int glBegin(); int main() { return glBegin(); }", gcc, f"{d}/libGL.so.1")
+    build("game", "int play(); int main() { return play(); }", gcc, f"{d}/libfmod.so.13")
     build("x11only", X11, gcc, *flags("x11"))
-    os.remove(f"{d}/libGL.so.1")
+    os.remove(f"{d}/libfmod.so.13")
 
     # An AppImage: a small program, and behind it a filesystem with the real one.
     app = f"{WORK}/app"
@@ -506,8 +507,8 @@ def programs_shared():
 
         def go(name, folder=home):
             v.sh(f"open {folder}/{name}")
-            assert wait(lambda: name in names(), 8), name
-            time.sleep(1.2)
+            assert wait(lambda: any(a["name"] == name and a["open"] for a in v.state()["apps"]), 8), name
+            time.sleep(0.6)
             v.keys("ret")
 
         settings(v, zone="Europe/Paris")
@@ -515,7 +516,7 @@ def programs_shared():
         v.sh(f"cp -r /media/HOLIDAY/* {home}/; chown -R 1000:1000 {home}")
         words = v.sh(f"cd {home}; what * 2>&1", 30)
         for w in ("shared-c: Linux program, 64-bit, runs here", "shared-cpp: Linux program, 64-bit, runs here", "window: Linux program, 64-bit, runs here", "Drawing.AppImage: AppImage, runs here",
-                  "game: Linux program, 64-bit, cannot run here", "Missing: libGL.so.1", "3D graphics", "x11only: Linux program, 64-bit, may run here", "Wayland"):
+                  "game: Linux program, 64-bit, cannot run here", "Missing: libfmod.so.13", "x11only: Linux program, 64-bit, may run here", "Wayland"):
             assert w in words, f"{w}\n{words}"
 
         for name, wanted in (("shared-c", "14:00 CEST"), ("shared-cpp", "n=42")):
@@ -555,6 +556,57 @@ def programs_shared():
             time.sleep(1.5)
             shot(v, f"shared-{name}")
             v.keys("esc")
+
+
+def spin(chip, drawn_by):
+    """Something that turns, drawn with OpenGL. Its corners have a colour of their own."""
+    tools, d = f"{OUT}/tools", f"{WORK}/spin"
+    env = {**os.environ, "PATH": f"{tools}/lend:{tools}/gcc/bin:{os.environ['PATH']}"}
+    os.mkdir(d)
+    protocol = f"{tools}/system/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"
+    for kind, file in (("client-header", "xdg-shell.h"), ("private-code", "xdg-shell.c")):
+        subprocess.run(["wayland-scanner", kind, protocol, f"{d}/{file}"], check=True, env=env)
+    subprocess.run(["x86_64-candor-linux-gnu-gcc", "-w", f"-I{d}", "-o", f"{d}/spin", f"{os.path.dirname(__file__)}/spin.c", f"{d}/xdg-shell.c",
+                    "-lwayland-client", "-lwayland-egl", "-lEGL", "-lGLESv2", "-lm"], check=True, env=env)
+    f = stick("stick")
+    subprocess.run(["mcopy", "-i", f, f"{d}/spin", "::"], check=True)
+    corner = 0x336699
+    with start(chip=chip) as v:
+        plug(v, "s", f)
+        v.sh("cp /media/HOLIDAY/spin /home/you/; chown 1000:1000 /home/you/spin; open /home/you/spin")
+        time.sleep(1.5)
+        v.keys("ret")
+        said = v.until("cat /home/you/spin.txt", r"(\n\d+){4}", 40).split("\n")
+        print(f"{said[0]}: {said[-1]} pictures a second")
+        assert drawn_by in said[0], said
+        shot(v, f"spin-{drawn_by}")
+        assert v.pixel(320, 80) == corner, hex(v.pixel(320, 80))
+        assert wait(lambda: len({v.pixel(624, 305) for _ in range(6)}) > 1, 10), "it does not turn"
+        about = r"It draws 3D pictures, and that is the processor's work here because this virtual PC has no 3D graphics"
+        if chip:
+            assert not re.search(about, v.sh("why"))
+            assert "keeps a picture" not in v.sh("cat /run/log/desktop.log")
+        else:
+            v.until("why", about, 15)
+        v.keys("meta_l", "up")
+        assert wait(lambda: v.pixel(20, 60) == corner and v.pixel(1340, 60) == corner, 10), "it does not fill the screen"
+        v.keys("alt", "f4")
+        assert wait(lambda: not v.state()["apps"], 8), "it did not end"
+        v.sh("open settings about")
+        time.sleep(2)
+        shot(v, f"about-{drawn_by}")
+
+
+@test
+def drawn_by_the_processor():
+    """A PC without a graphics chip that Candor knows: OpenGL works, and Candor says why it is slow."""
+    spin(False, "llvmpipe")
+
+
+@test
+def drawn_by_the_chip():
+    """A graphics chip draws, and its pictures come to the screen."""
+    spin(True, "virgl")
 
 
 FOX = """
@@ -638,8 +690,8 @@ def browser():
         # a stranger in place of Mozilla
         v.sh(f"(cat /etc/hosts; for h in {' '.join(HOSTS)}; do echo 10.0.2.100 $h; done) > /run/hosts; mount --bind /run/hosts /etc/hosts")
         v.sh("open http://example.org/some/page")
-        assert wait(lambda: v.app("browser"), 5)
-        time.sleep(1.2)
+        assert wait(lambda: (v.app("browser") or {}).get("open"), 8)
+        time.sleep(0.6)
         shot(v, "browser-offer")
         main()
         time.sleep(2.5)
@@ -725,8 +777,8 @@ def browser():
 
         # and out it goes, with everything that leads to it
         v.sh("open browser --remove")
-        assert wait(lambda: v.app("browser"), 5)
-        time.sleep(1.2)
+        assert wait(lambda: (v.app("browser") or {}).get("open"), 8)
+        time.sleep(0.6)
         shot(v, "browser-remove")
         main()
         assert wait(lambda: "Firefox" not in v.sh(f"ls -R {home} | grep -i firefox; echo"), 8), v.sh(f"ls -R {home}")

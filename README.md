@@ -5,8 +5,9 @@
 Candor is a Linux distribution made from scratch: its own desktop, its own system
 service, its own apps and installer, on top of the plain Linux kernel. It uses no
 other distribution's packages. It looks and works like Windows where that helps,
-fits on a 97 MB image (46 MB of that are the makers' files for Wi-Fi cards, and 23 MB
-libraries for programs you download), and uses about 30 MB of memory at the desktop.
+fits on a 124 MB image (46 MB of that are the makers' files for Wi-Fi cards, and 50 MB
+libraries for programs you download, half of it for 3D graphics), and uses about 30 MB of
+memory at the desktop.
 
 ![The Candor desktop](docs/desktop.png)
 
@@ -96,6 +97,11 @@ run just as their makers offer them.
 
 ![Visual Studio Code on Candor](docs/vscode.png)
 
+So do programs that draw with 3D graphics, such as Blender, Krita and Telegram. If the PC has no graphics chip
+that Candor knows, the processor draws instead, and Candor tells you so rather than letting you wonder why it is slow.
+
+![Blender on Candor](docs/blender.png)
+
 If a file cannot run on this PC, you do not get "exec format error" or an empty window, but the
 reason, down to the part that is missing, and which version of it to look for instead.
 
@@ -129,8 +135,15 @@ a screenshot.
 On Debian or Ubuntu, with [Rust](https://rustup.rs) installed:
 
 ```bash
-sudo apt install build-essential flex bison bc gawk python3 libelf-dev libssl-dev curl patch xz-utils bzip2 zstd cpio rsync xorriso erofs-utils mtools perl pkg-config kmod m4 ninja-build python3-packaging shared-mime-info
+sudo apt install build-essential flex bison bc gawk python3 libelf-dev libssl-dev curl patch xz-utils bzip2 zstd cpio rsync xorriso erofs-utils mtools perl pkg-config kmod m4 ninja-build cmake python3-packaging python3-mako python3-yaml shared-mime-info
 ```
+
+```bash
+sudo apt install clang llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev libllvmspirvlib-18-dev llvm-spirv-18 spirv-tools glslang-tools
+```
+
+The second line is for tools that build the 3D drivers. The 18 in it is the version of LLVM in
+Ubuntu 24.04; elsewhere, put the number that your system's `clang` has.
 
 ```bash
 rustup target add x86_64-unknown-linux-musl
@@ -149,25 +162,27 @@ and about 50 libraries as well. Single steps work too, for example
 
 This is a first version, and it would be odd for it to hide its limits.
 
-- **The browser** draws with the processor, which is slow for videos and games in web pages, and plays
-  no sound.
+- **No sound yet**, in no program: none in the browser, no app that plays sound or video, no volume control.
+  Kdenlive opens, but refuses to show its preview without sound.
+- **3D graphics** (OpenGL) come from the graphics chip only on PCs with Intel graphics from about 2007
+  on, except for the first Atom netbooks. Everywhere else, AMD and Nvidia included, the processor draws them:
+  right, but slowly. Enough for Krita or Telegram, not for most games. There is no Vulkan, which newer games need.
 - **Programs from elsewhere.** It runs Linux programs for 64-bit PCs, AppImages, scripts for
-  the shell and Bash, and 32-bit programs that bring everything with them. Not those that need 3D graphics
-  (OpenGL, Vulkan), such as Krita, Kdenlive, Telegram, Sublime Text and most games, and not those that only
-  know X11, the older way to show windows.
+  the shell and Bash, and 32-bit programs that bring everything with them. Not those that only
+  know X11, the older way to show windows, which includes many games.
   Windows programs (.exe), packages (.deb, .rpm) and Python do not run either.
   Files cannot unpack `.7z`, `.rar` and files with a password yet. Emoji show up as little boxes.
 - **Wi-Fi** is there for most cards from Intel, Qualcomm Atheros, Realtek, MediaTek and
   Ralink and some from Broadcom and Marvell, but has only been tested with simulated radios so far. Not
   supported: many Broadcom cards in older laptops and Macs, company and university logins
   (802.1X), and WEP. Signing in on a network's web page needs Firefox, so get it at home first.
-- **No sound controls**, and no app that plays sound or video.
 - **AMD and Nvidia graphics** use the plain picture the firmware sets up, at one
   resolution and without sleep. Intel graphics have a real driver.
 - **One screen**, one user, no login password. Do not use it for secrets on a PC
   that others can reach.
 - The disk is not encrypted, and there are no automatic updates.
-- It has been tested in virtual machines (BIOS and UEFI), **not yet on real PCs**.
+- It has been tested in virtual machines (BIOS and UEFI), **not yet on real PCs**. The Intel 3D drivers have
+  only been started against a pretended chip, which draws nothing.
   Expect surprises there, above all with sleep and graphics.
 
 [docs/how-it-works.md](docs/how-it-works.md) explains the insides, the measurements

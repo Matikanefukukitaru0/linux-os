@@ -12,8 +12,8 @@ use candor_core::{apps, clock};
 use candor_ui::geom::{rect, Rect};
 use candor_ui::theme::{theme, Theme};
 use candor_ui::ui::{Button, Cursor, Ev};
-use std::collections::{HashMap, HashSet};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 use wayland_protocols::xdg::shell::server::{xdg_popup, xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_server::backend::ObjectId;
@@ -44,10 +44,19 @@ pub struct Next {
     pub geo: Option<Rect>,
 }
 
+impl Next {
+    /// What to wait for, if the graphics chip still works on the picture.
+    fn busy(&self) -> Option<RawFd> {
+        self.buffer.as_ref()?.as_ref()?.data::<crate::dma::Buffer>()?.busy()
+    }
+}
+
 pub struct Surf {
     pub res: wl_surface::WlSurface,
     pub role: Role,
     pub next: Next,
+    /// Pictures that the graphics chip has not finished, in order.
+    pub coming: VecDeque<Next>,
     /// The app's last finished picture, ours to keep.
     pub px: Vec<u32>,
     pub w: i32,
@@ -65,6 +74,7 @@ impl Surf {
             res,
             role: Role::None,
             next: Next::default(),
+            coming: VecDeque::new(),
             px: Vec::new(),
             w: 0,
             h: 0,
@@ -660,9 +670,33 @@ impl Desktop {
     // ---- what apps draw ----
 
     pub fn commit(&mut self, id: &ObjectId) {
+        let Some(s) = self.surfs.get_mut(id) else { return };
+        let next = std::mem::take(&mut s.next);
+        if !s.coming.is_empty() || next.busy().is_some() {
+            return s.coming.push_back(next);
+        }
+        self.show(id, next);
+    }
+
+    /// What the pictures at the front of each line wait for.
+    pub fn coming(&self) -> Vec<RawFd> {
+        self.surfs.values().filter_map(|s| s.coming.front()?.busy()).collect()
+    }
+
+    /// Show those that have been finished meanwhile.
+    pub fn arrived(&mut self) {
+        let list: Vec<ObjectId> = self.surfs.iter().filter(|(_, s)| !s.coming.is_empty()).map(|(id, _)| id.clone()).collect();
+        for id in list {
+            while let Some(next) = self.surfs.get_mut(&id).and_then(|s| s.coming.pop_front_if(|n| n.busy().is_none())) {
+                self.show(&id, next);
+            }
+        }
+    }
+
+    fn show(&mut self, id: &ObjectId, next: Next) {
         // a smaller picture, or one that sits elsewhere, uncovers what was under the last
         let before = self.covers(id);
-        self.take_picture(id);
+        self.take_picture(id, next);
         let after = self.covers(id);
         if before != after {
             before.into_iter().chain(after).for_each(|r| self.hurt(r));
@@ -679,9 +713,8 @@ impl Desktop {
         v
     }
 
-    fn take_picture(&mut self, id: &ObjectId) {
+    fn take_picture(&mut self, id: &ObjectId, next: Next) {
         let Some(s) = self.surfs.get_mut(id) else { return };
-        let next = std::mem::take(&mut s.next);
         s.frames.extend(next.frames);
         if next.geo.is_some() {
             s.geo = next.geo;
@@ -692,7 +725,8 @@ impl Desktop {
         let attached = next.buffer.is_some();
         match next.buffer {
             Some(Some(b)) => {
-                if let Some(d) = b.data::<crate::shm::Buffer>() {
+                let (shm, chip) = (b.data::<crate::shm::Buffer>(), b.data::<crate::dma::Buffer>());
+                if let Some(d) = shm.map(|d| &d.plan).or(chip.map(|d| d.plan())) {
                     let whole = rect(0, 0, d.w, d.h);
                     if (d.w, d.h) != old || !had {
                         s.px = vec![0; (d.w * d.h) as usize];
@@ -702,8 +736,10 @@ impl Desktop {
                         changed = next.damage.iter().map(|r| r.intersect(&whole)).collect();
                     }
                     s.opaque = d.opaque;
-                    for r in &changed {
-                        d.read(&mut s.px, *r);
+                    if let Some(d) = shm {
+                        d.read(&mut s.px, &changed);
+                    } else if let Some(d) = chip {
+                        d.read(&mut s.px, &changed);
                     }
                 }
                 b.release();
@@ -1044,7 +1080,8 @@ impl Desktop {
         };
         let serial = self.serial();
         if let Target::Surface(s, ..) = &old {
-            if changed && self.listening(s) {
+            // also when it is not listening: it is told once, and must know when it is again
+            if changed {
                 if let Some(sf) = self.surfs.get(s).map(|s| s.res.clone()) {
                     for p in self.client_pointers(s) {
                         p.leave(serial, &sf);

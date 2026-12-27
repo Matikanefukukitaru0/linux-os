@@ -42,6 +42,8 @@ pub struct App {
     starting: Option<Instant>,
     last_front: Instant,
     silent: Option<(f32, Instant)>,
+    /// When we started it, unless that was before us.
+    born: Option<Instant>,
     memory: u64,
     packed: u64,
     /// Recent sizes, to tell who is growing.
@@ -187,6 +189,10 @@ impl Apps {
             c.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", crate::bus::SOCKET));
             c.env("XDG_SESSION_TYPE", "wayland").env("XDG_DATA_DIRS", "/usr/share").env("XDG_CONFIG_DIRS", "/etc/xdg");
             c.env("ELECTRON_OZONE_PLATFORM_HINT", "wayland").env("NO_AT_BRIDGE", "1");
+            // some know Wayland, and look for X11 all the same unless told
+            c.env("QT_QPA_PLATFORM", "wayland");
+            // what 3D drawing may keep of its preparations. Without a disk, that is in memory
+            c.env("MESA_SHADER_CACHE_MAX_SIZE", if std::path::Path::new("/run/candor/trying").exists() { "64M" } else { "256M" });
             if self.settings.dark {
                 c.env("GTK_THEME", "Adwaita:dark");
             }
@@ -210,6 +216,7 @@ impl Apps {
         match c.spawn() {
             Ok(p) => {
                 let mut a = App::new(id, file_of(app, args), app.into(), p.id() as i32, RunState::Running);
+                a.born = Some(Instant::now());
                 a.starting = Some(Instant::now());
                 self.list.push(a);
                 let s = self.settings.clone();
@@ -546,6 +553,8 @@ impl Apps {
                 cpu_wait: (a.rate(|c| c.cpu_wait) / 1e6).min(1.0) as f32,
                 silent: a.silent.map_or(0.0, |(s, at)| s + at.elapsed().as_secs_f32()),
                 stuck: if a.silent.is_some() { stuck(a) } else { Stuck::Waiting },
+                opening: a.opening(),
+                drawing: if a.cpu() > 0.5 { drawing(a) } else { 0.0 },
             })
             .collect()
     }
@@ -569,6 +578,7 @@ impl App {
             starting: None,
             last_front: Instant::now(),
             silent: None,
+            born: None,
             memory: 0,
             packed: 0,
             sizes: VecDeque::new(),
@@ -579,6 +589,15 @@ impl App {
             dismissed: false,
             over: None,
         }
+    }
+}
+
+impl App {
+    /// A program from elsewhere that may still be getting ready: how many
+    /// seconds ago it was opened.
+    fn opening(&self) -> Option<f32> {
+        let age = self.born?.elapsed().as_secs_f32();
+        (self.file.is_some() && age < 600.0).then_some(age)
     }
 }
 
@@ -618,6 +637,20 @@ fn stuck(a: &App) -> Stuck {
         return if avg > 10.0 { Stuck::Memory } else { Stuck::Disk };
     }
     Stuck::Waiting
+}
+
+/// How much of an app's processor time went into drawing 3D pictures. Mesa's
+/// threads for that have a name of their own.
+fn drawing(a: &App) -> f32 {
+    let ticks = |t: &str| -> Option<f32> {
+        let stat = read(&format!("/proc/{t}/stat"));
+        let (name, rest) = stat.split_once('(')?.1.rsplit_once(") ")?;
+        let mut times = name.starts_with("llvmpipe").then(|| rest.split(' ').skip(11).filter_map(|n| n.parse::<f32>().ok()))?;
+        Some(times.next()? + times.next()?)
+    };
+    let drawn: f32 = read(&format!("{}/cgroup.threads", a.dir())).lines().filter_map(ticks).sum();
+    let all = value(&read(&format!("{}/cpu.stat", a.dir())), "usage_usec") as f32 / 10_000.0;
+    (drawn / all.max(1.0)).min(1.0)
 }
 
 /// The line of a crash message that says the most.

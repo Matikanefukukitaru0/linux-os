@@ -74,6 +74,10 @@ pub struct AppSample {
     /// Seconds since it last answered; 0 when it is answering.
     pub silent: f32,
     pub stuck: Stuck,
+    /// May still be getting ready, because it was opened only this many seconds ago.
+    pub opening: Option<f32>,
+    /// Share of its processor time that went into drawing 3D pictures, 0 to 1.
+    pub drawing: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -105,6 +109,8 @@ pub struct Snapshot {
     pub home_free: u64,
     pub battery: Option<(f32, bool)>,
     pub apps: Vec<AppSample>,
+    /// Why the graphics chip does not draw 3D pictures, if it does not.
+    pub no_chip: Option<&'static str>,
     /// How far the way to the internet goes, and by which way, in words.
     pub reach: Reach,
     pub via: String,
@@ -203,7 +209,15 @@ fn silent(s: &Snapshot, a: &AppSample, out: &mut Vec<Finding>) {
     if a.silent < 3.0 || a.run != RunState::Running {
         return;
     }
+    let opening = a.opening.filter(|_| a.stuck == Stuck::Looping);
     let (text, fact) = match a.stuck {
+        // from outside, a long start and an endless one look the same
+        Stuck::Looping if opening.is_some() => (
+            "It is working without a break, and does not listen to you meanwhile. It was opened only recently, \
+             and big programs can need minutes to get ready, above all the first time. \
+             If this goes on for much longer, it may be going round in circles.",
+            format!("{} keeps {:.1} cores busy", a.name, a.cpu),
+        ),
         Stuck::Looping => (
             "It is going round in circles: working flat out without ever stopping to listen to you. \
              That is a mistake in the app, and waiting seldom helps.",
@@ -229,11 +243,15 @@ fn silent(s: &Snapshot, a: &AppSample, out: &mut Vec<Finding>) {
     let own = matches!(a.stuck, Stuck::Looping | Stuck::Waiting);
     out.push(Finding {
         key: format!("silent:{}", a.id),
-        level: if own { Level::Trouble } else { Level::Busy },
-        short: format!("{} is stuck", a.name),
+        level: if own && opening.is_none() { Level::Trouble } else { Level::Busy },
+        short: if opening.is_some() { format!("{} is still busy", a.name) } else { format!("{} is stuck", a.name) },
         title: format!("{} is not answering", a.name),
         text: text.into(),
-        facts: vec![format!("No reply for {}", words::duration(a.silent as f64)), fact],
+        facts: [Some(format!("No reply for {}", words::duration(a.silent as f64))), Some(fact)]
+            .into_iter()
+            .chain([opening.map(|s| format!("Opened {} ago", words::duration(s as f64)))])
+            .flatten()
+            .collect(),
         fixes: if own {
             vec![fix(&format!("End {}", a.name), Act::End(a.id.clone()))]
         } else {
@@ -345,7 +363,7 @@ fn processor(s: &Snapshot, out: &mut Vec<Finding>) {
         fixes.push(fix("Slow it down", Act::Slow(a.id.clone())));
     }
     fixes.push(fix("Pause it", Act::Pause(a.id.clone())));
-    let (title, text) = if !waiting {
+    let (title, mut text) = if !waiting {
         // Fully used but nobody kept waiting: that is what a processor is for.
         (
             format!("{} is working hard", a.name),
@@ -370,6 +388,10 @@ fn processor(s: &Snapshot, out: &mut Vec<Finding>) {
             ),
         )
     };
+    if let Some(because) = s.no_chip.filter(|_| a.drawing > 0.3) {
+        text += &format!(" It draws 3D pictures, and that is the processor's work here because {because}.");
+        facts.push(format!("{} of its work since it started was drawing", percent(a.drawing)));
+    }
     out.push(Finding { key: format!("cpu:{}", a.id), level: Level::Busy, short: format!("Busy: {}", a.name), title, text, facts, fixes });
 }
 
@@ -528,7 +550,12 @@ mod tests {
         s.apps[1].cpu = 1.9;
         let f = explain(&s);
         assert_eq!(f[0].title, "Video Maker is working hard");
-        assert!(f[0].text.contains("nothing is being slowed down"));
+        assert!(f[0].text.contains("nothing is being slowed down") && !f[0].text.contains("3D"));
+        // and why it works so hard, if that is known
+        (s.apps[1].drawing, s.no_chip) = (0.8, Some("the chip is on holiday"));
+        let f = explain(&s);
+        assert!(f[0].text.ends_with("It draws 3D pictures, and that is the processor's work here because the chip is on holiday."), "{}", f[0].text);
+        assert!(f[0].facts.contains(&"80% of its work since it started was drawing".to_string()), "{:?}", f[0].facts);
     }
 
     #[test]
@@ -591,6 +618,12 @@ mod tests {
         let f = explain(&s);
         assert_eq!((f[0].level, f[0].fixes.len()), (Level::Trouble, 1));
         assert!(f[0].text.contains("round in circles"));
+        // It may just be getting ready, and nobody can tell from outside.
+        s.apps[0].opening = Some(150.0);
+        let f = explain(&s);
+        assert_eq!((f[0].level, f[0].fixes.len()), (Level::Busy, 1));
+        assert!(f[0].text.contains("get ready") && !f[0].text.contains("mistake in the app"));
+        assert_eq!(f[0].facts[2], "Opened 3 minutes ago");
         s.apps[0].stuck = Stuck::Disk;
         let f = explain(&s);
         // Waiting for a disk is nobody's fault: do not suggest killing it.

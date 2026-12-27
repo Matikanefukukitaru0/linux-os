@@ -32,7 +32,8 @@ One file means one copy in memory. An empty Notepad adds about 3 MB.
 | Part | What it does | Where |
 |---|---|---|
 | init | finds the system, mounts it, sets up memory, starts and restarts the other two, says goodbye properly | `userland/crates/init` |
-| steward | starts apps, measures, explains, decides who naps, looks after sticks, installs | `userland/crates/steward` |
+| steward | starts apps, measures, explains, decides who naps, looks after sticks, installs, keeps Candor up to date | `userland/crates/steward` |
+| update | fetches and installs a new version, in two processes | `userland/crates/update` |
 | desktop | Wayland compositor, taskbar, Start menu, windows; draws with the processor only | `userland/crates/shell` |
 | toolkit | drawing, text, buttons, for the desktop and the apps | `userland/crates/ui` |
 | apps | Files, Notepad, Pictures, Paint, Calculator, Terminal, Task Manager, Settings, Minesweeper, Get Firefox, Install, Troublemaker, and the one that runs programs from elsewhere | `userland/crates/apps` |
@@ -192,6 +193,32 @@ of a real one. Behind it is the emulator that comes with BlueZ, and in the same 
 [Bumble](https://github.com/google/bumble) plays those, which shares no code with what runs on the PC. What the headphones receive is
 unpacked by a decoder of its own (`tests/bluetooth/sbc.py`) and checked for its pitch and for gaps. Pairing with a code that is typed on a keyboard is imitated by the adapter, because
 the emulator does not know it. How real adapters, distance and other radios nearby behave, only a real PC can tell.
+
+## New versions
+
+The disk has two places for the system, `a` and `b`. One runs, the other is free for the next version.
+
+1. **Looking.** About once a day, a process fetches the description of the newest version: its number, what is new, size and SHA-256 of each file.
+   It is signed with Ed25519. The public key is in the image. This process has a user of its own that owns one folder and nothing else.
+2. **Comparing.** A release also has a list with a short checksum of each block of 4096 bytes. The process makes the same for the version on the
+   disk, which takes about as long as reading 150 MB, and fetches only the blocks that are missing, as ranges of the files. If it is
+   interrupted, even by the power going, it finds what it has already in the same way.
+3. **Writing.** Another process, with rights but without a word to the internet, checks the signature again, puts old and new blocks together
+   in the free place, compares the SHA-256 of each whole file, writes it all to the disk and reads it back from there. Only then does it
+   leave a note for the boot loader. Both run after everything else on the PC, with little memory.
+4. **Trying.** GRUB counts the tries in that note before it starts the new version. If the kernel panics, if the system is not found, if the desktop falls
+   over five times or has not come and stayed within three minutes, the PC restarts by itself, and after two tries it is the old version
+   again. If GRUB cannot write the count, it does not try at all.
+5. **Settling.** After the desktop has been there for 12 seconds, or when you switch off before that, the steward makes the new version the
+   normal one. The old one stays until the next version needs its place.
+
+The note is a file of 1024 bytes in GRUB's own format. All that changes in it lies within one sector, which a disk writes whole or not at all.
+A disk that is slow does not hold anybody up: the steward leaves the writing to a thread.
+
+The comparison in Settings uses the middle value of the last 15 starts, and says nothing before there are three of each version. A
+difference of less than a tenth counts as none.
+
+A version that did not start, or that somebody went back from, is not fetched by itself again. The one after it is.
 
 ## Programs from elsewhere
 
@@ -388,7 +415,7 @@ tests/run.py
 The first runs the unit tests. The second builds an image with a root shell on
 the serial port, which `tests/run.py` needs, and the third the access point for its Wi-Fi
 tests and the air between its Bluetooth devices. `tests/run.py` starts virtual PCs and uses them with a mouse and a keyboard, pulls
-sticks out in the middle of a copy, switches routers off, cuts the power, and checks the
+sticks out in the middle of a copy, switches routers off, cuts the power, installs versions that do not start, and checks the
 filesystems afterwards. Run `./build.sh image iso` again before giving the image to
 anyone, so that the root shell is gone.
 
@@ -404,5 +431,8 @@ anyone, so that the root shell is gone.
   overwrite a file that was there before.
 - The filesystem inside an AppImage is read by the kernel itself. A file made to exploit a mistake
   there could gain more rights than a program should have, as a manipulated stick could anywhere.
+- New versions of Candor must be signed. The signature is checked by the process that fetches them and once more by the one that installs them.
+  An old version, even a signed one, is never taken for a new one. The files on the boot partition are not checked at each start, so somebody with a
+  screwdriver can change them, as on most PCs without Secure Boot.
 - What listens to the radio runs as a user of its own, with rights over the network but not over your files.
 - There is no login password, no disk encryption, no firewall. Nothing listens on the network.

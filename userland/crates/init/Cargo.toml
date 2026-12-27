@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 libc.workspace = true
+candor-core.workspace = true
 candor-shell = { path = "../shell" }

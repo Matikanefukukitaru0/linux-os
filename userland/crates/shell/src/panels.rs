@@ -657,7 +657,9 @@ impl Desktop {
             let id = id_of(label);
             let h = ui.item(id, b, main);
             ui.icon(rect(b.x + 8, b.y, 20, b.h), ic, 18, if main { th.accent } else { th.dim });
-            ui.text(rect(b.x + 38, b.y, b.w - 40, b.h), label, if main { Font::Bold } else { Font::Ui }, 14.0, th.text, Align::Left);
+            // a new version takes over at the next start, whenever that is
+            let to = self.state.updates.after_restart().filter(|_| label == "Restart").map(|v| format!("Restart to {}", v.name));
+            ui.text(rect(b.x + 38, b.y, b.w - 40, b.h), to.as_deref().unwrap_or(label), if main { Font::Bold } else { Font::Ui }, 14.0, th.text, Align::Left);
             if h.click {
                 out.push(Do::Hide(PanelId::Start));
                 out.push(Do::Tell(msg));

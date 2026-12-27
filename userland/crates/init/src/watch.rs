@@ -117,6 +117,11 @@ pub fn run() -> ! {
     hand_over();
     let new = |name, user| Service { name, user, pid: 0, started: Instant::now(), bad: 0, again: Some(Instant::now()) };
     let mut services = [new("steward", false), new("desktop", true)];
+    // A new version has this long to get a desktop up and keep it. After that,
+    // and at once if the desktop keeps falling over, it was the last try.
+    let trial = candor_core::update::trial(&read("/proc/cmdline")).then(Instant::now);
+    let patience = Duration::from_secs(180);
+    let settled = || std::path::Path::new("/run/candor/settled").exists();
     let mut serial = read("/proc/cmdline").split(' ').any(|w| w == "candor.serial").then(|| new("serial shell", false));
 
     loop {
@@ -135,7 +140,16 @@ pub fn run() -> ! {
             0 => {}
             s => finish(s == libc::SIGUSR2, &services),
         }
-        let next = services.iter().filter_map(|s| s.again).min();
+        if let Some(since) = trial.filter(|_| !settled()) {
+            if since.elapsed() >= patience || services.iter().any(|s| s.bad >= 5) {
+                give_up();
+                finish(true, &services);
+            }
+        }
+        let mut next = services.iter().filter_map(|s| s.again).min();
+        if let Some(since) = trial.filter(|_| !settled()) {
+            next = Some(next.map_or(since + patience, |n| n.min(since + patience)));
+        }
         let wait = next.map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()));
         unsafe {
             // sleep until a signal comes in, without missing one that just did
@@ -158,6 +172,18 @@ pub fn run() -> ! {
             }
         }
     }
+}
+
+/// Tell the boot loader that this version had all the tries it gets.
+fn give_up() {
+    use candor_core::update::{Boot, MEDIUM, TRIES};
+    log("the new version does not work here, so back to the one before");
+    let state = format!("{MEDIUM}/state");
+    let _ = mount("", "/run/medium", "", libc::MS_REMOUNT, "");
+    if let Ok(b) = Boot::read(&state) {
+        let _ = Boot { tried: TRIES, ..b }.write(&state);
+    }
+    let _ = mount("", "/run/medium", "", libc::MS_REMOUNT | libc::MS_RDONLY, "");
 }
 
 extern "C" fn on_child(_: libc::c_int) {}

@@ -62,6 +62,8 @@ pub enum ToSteward {
     Wifi(WifiAsk),
     Bluetooth(crate::bluetooth::Ask),
     Sound(crate::sound::Ask),
+    /// Something about new versions of Candor.
+    Update(crate::update::Ask),
     /// One of the keys for music was pressed.
     Music(crate::sound::Key),
     /// Open the AppImage that this app has open as this file.
@@ -193,6 +195,8 @@ pub struct State {
     pub sound: crate::sound::Sound,
     /// Running from the stick or disc, with nothing kept after switching off.
     pub trying: bool,
+    #[serde(default)]
+    pub updates: crate::update::Updates,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

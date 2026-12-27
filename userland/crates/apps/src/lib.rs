@@ -2,7 +2,7 @@
 
 mod browser;
 mod calculator;
-mod fetch;
+pub mod fetch;
 mod files;
 mod install;
 mod mines;
@@ -17,6 +17,7 @@ mod song;
 mod taskmanager;
 mod terminal;
 mod troublemaker;
+mod updates;
 mod x11;
 
 use candor_ui::client::run as window;

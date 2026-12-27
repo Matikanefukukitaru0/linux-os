@@ -45,7 +45,8 @@ class VM:
         elif iso:
             cmd += ["-drive", f"if=none,id=iso,media=cdrom,readonly=on,file={iso}", "-device", "ide-cd,drive=iso,bootindex=0"]
         for i, d in enumerate(disks):
-            cmd += ["-drive", f"if=none,id=d{i},format=raw,file={d}", "-device", f"ide-hd,drive=d{i},bootindex={i + 1}"]
+            # whether this computer's own disk is busy should make no difference
+            cmd += ["-drive", f"if=none,id=d{i},format=raw,cache=unsafe,file={d}", "-device", f"ide-hd,drive=d{i},bootindex={i + 1}"]
         self.env = env
         self.began = time.time()
         # it must not outlive the test, however that ends
@@ -57,6 +58,8 @@ class VM:
         self.ser = self._connect(s("serial"))
         self.got = b""
         self.n = 0
+        # whether the kernel giving up is a surprise
+        self.may_panic = False
 
     def _connect(self, path):
         for _ in range(100):
@@ -94,7 +97,7 @@ class VM:
         text = text if isinstance(text, bytes) else text.encode()
         end = time.time() + seconds
         while text not in self.got:
-            if b"end Kernel panic" in self.got:
+            if b"end Kernel panic" in self.got and not self.may_panic:
                 log = self.got.decode(errors="replace").replace("\r", "")
                 at = re.search(r"\n.*(cut here|Oops|BUG:|int3:|general protection)", log)
                 raise RuntimeError("the kernel panicked:" + log[at.start() if at else 0:][:2500])
@@ -137,7 +140,11 @@ class VM:
             time.sleep(every)
 
     def state(self):
-        return json.loads(self.sh("why --json").split("\n")[-1])
+        said = self.sh("why --json")
+        try:
+            return json.loads(said.split("\n")[-1])
+        except ValueError:
+            raise RuntimeError(f"no state, but: {said!r}") from None
 
     def open(self, app, *args):
         """Open an app and wait until its window is in front."""
@@ -148,7 +155,7 @@ class VM:
                 time.sleep(0.5)
                 return
             time.sleep(0.1)
-        raise TimeoutError(f"{app} did not open a window")
+        raise TimeoutError(f"{app} did not open a window; there are {self.state()['apps']} and\n" + self.sh("ps -o pid,args | grep -v '\\['; tail -n 5 /run/log/*.log"))
 
     def app(self, name):
         """What the steward says about a running app, or None."""
@@ -223,6 +230,27 @@ class VM:
         self.wait_for("candor# ", seconds)
         self.until("cat /run/log/desktop.log", r"ready at", seconds)
         return time.time() - self.began
+
+    def forget(self):
+        """Nothing that was said so far matters."""
+        self.ser.settimeout(0.3)
+        try:
+            while self.ser.recv(65536):
+                pass
+        except TimeoutError:
+            pass
+        self.got = b""
+
+    def again(self, seconds=100):
+        """It has been told to restart. Wait for the desktop once more."""
+        # the old shell may show one more prompt on the way down
+        self.wait_for("Restarting system", 60)
+        return self.back(seconds)
+
+    def back(self, seconds=100):
+        """It restarts already."""
+        self.n = 0
+        return self.boot(seconds)
 
     def off(self):
         if self.p.poll() is None:

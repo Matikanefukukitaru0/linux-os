@@ -14,7 +14,8 @@ e2fsprogs and python3-cryptography."""
 import array, glob, json, math, os, re, shutil, struct, subprocess, sys, tempfile, time, wave, zipfile, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mozilla import HOSTS, VERSION, Mozilla
+import versions
+from mozilla import VERSION, Mozilla
 from vm import OUT, VM
 
 ISO = os.environ.get("ISO", f"{OUT}/candor.iso")
@@ -828,7 +829,7 @@ def browser():
         gone = lambda: wait(lambda: not v.app("browser"), 5)
 
         # a stranger in place of Mozilla
-        v.sh(f"(cat /etc/hosts; for h in {' '.join(HOSTS)}; do echo 10.0.2.100 $h; done) > /run/hosts; mount --bind /run/hosts /etc/hosts")
+        m.lead(v)
         v.sh("open http://example.org/some/page")
         assert wait(lambda: (v.app("browser") or {}).get("open"), 8)
         time.sleep(0.6)
@@ -839,8 +840,7 @@ def browser():
         assert not m.asked and not there(), (m.asked, there())
 
         # Mozilla itself, but with the wrong file
-        with open(f"{WORK}/mozilla/ca.pem") as f:
-            v.sh(f"cat > /run/ca.pem <<'X'\n{f.read()}\nX\nchmod 644 /run/ca.pem; mount --bind /run/ca.pem /etc/ssl/certs/ca-certificates.crt")
+        m.vouch(v)
         right, m.sum = m.sum, "0" * 128
         main()
         assert wait(fetched, 15), m.asked
@@ -1933,6 +1933,188 @@ def bluetooth_hands():
         assert wait(lambda: not v.sh("pidof bluetoothd"), 10)
 
 
+# ---- new versions ----
+
+
+def updating(name, **k):
+    """A PC with Candor on its disk, and the place on the internet where new versions are."""
+    d = f"{WORK}/disk.img"
+    if not os.path.exists(d):
+        subprocess.run(["cp", "--sparse=always", f"{versions.folder(ISO)}/disk.img", d], check=True)
+        os.mkdir(f"{WORK}/web")
+    web = versions.Releases(f"{WORK}/web", ISO)
+    web.newest = name
+    return web, VM(memory=512, disks=[d], net=web.net, **k)
+
+
+def updates_of(v):
+    return v.state()["updates"]
+
+
+def stage(v):
+    """The name of what is going on, and what is known about it."""
+    s = updates_of(v)["stage"]
+    return (s, {}) if isinstance(s, str) else next(iter(s.items()))
+
+
+GETTING = "/data/update/get"
+
+
+def restart(v, picture=None):
+    """From the Start menu."""
+    v.keys("meta_l")
+    time.sleep(0.8)
+    if picture:
+        shot(v, picture)
+    v.click(92, 641)
+    v.again()
+
+
+@test
+def updates():
+    """Fetches a new version while you work, whoever offers it; it takes over at the next start, and the one before can return."""
+    web, pc = updating(versions.GOOD)
+    with pc as v:
+        v.boot(100)
+        old = updates_of(v)["now"]["name"]
+        assert "did not say where" in v.sh("update"), v.sh("update")
+        web.attach(v)
+
+        # signed by somebody else
+        d = f"{WORK}/stranger"
+        os.mkdir(d)
+        with open(f"{web.all}/{versions.GOOD}/candor.update", "rb") as f:
+            text = f.read()
+        with open(f"{d}/body", "wb") as f:
+            f.write(b"candor-update 1\n" + text.split(b"\n", 1)[1])
+        sign = subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", f"{web.all}/stranger.pem", "-in", f"{d}/body"], check=True, capture_output=True).stdout
+        web.instead[f"{versions.GOOD}/candor.update"] = b"candor-update 1 " + sign.hex().encode() + b"\n" + text.split(b"\n", 1)[1]
+        v.open("settings", "updates")
+        v.keys("meta_l", "up")
+        time.sleep(1)
+        shot(v, "updates-first")
+        assert "signature is not that of Candor's makers" in v.sh("update now")
+        shot(v, "updates-stranger")
+        assert not any("/v" in a[1] for a in web.asked), web.asked
+        web.instead.clear()
+
+        # the real one, over a slow connection that breaks twice
+        web.asked.clear()
+        web.pace, web.cut, web.cuts = 4 << 20, 3 << 20, 2
+        v.sh("update now > /run/now.txt 2>&1 &")
+        assert wait(lambda: stage(v)[1].get("done", 0) > 1 << 20, 40), (updates_of(v), v.sh("cat /run/now.txt /run/log/update.log; tail -n 5 /run/log/steward.log"), web.asked)
+        ps = v.sh("ps -o user,args | grep update-ge[t]")
+        assert ps.startswith("903"), ps
+        shot(v, "updates-fetching")
+        assert wait(lambda: stage(v)[0] in ("Writing", "Ready"), 60), updates_of(v)
+        assert not web.cuts
+        assert wait(lambda: stage(v)[0] == "Ready", 60), updates_of(v)
+        print(f"{web.sent >> 20} MB fetched for a version of {sum(os.path.getsize(f'{web.all}/{versions.GOOD}/{n}') for n in ('linux', 'start.img', 'system.img')) >> 20} MB")
+        assert web.sent < 60 << 20
+        assert all("you" not in (a[3] or "") and "Candor" not in (a[3] or "") for a in web.asked), web.asked
+        assert v.sh(f"ls -A {GETTING}; mount | grep /run/medium") .endswith(")") and " (ro," in v.sh("mount | grep /run/medium"), v.sh("mount | grep /run/medium")
+        assert not v.sh(f"ls -A {GETTING}")
+        assert wait(lambda: "takes over the next time" in v.sh("cat /run/now.txt"), 5), v.sh("cat /run/now.txt")
+        time.sleep(0.5)
+        shot(v, "updates-ready")
+
+        # at the next start, and not before
+        assert updates_of(v)["now"]["name"] == old
+        restart(v, "updates-start-menu")
+        assert updates_of(v)["now"]["name"] == versions.GOOD
+        assert "candor.trial" in v.sh("cat /proc/cmdline")
+        assert wait(lambda: "new=\ntried=\n" in v.sh("head -c 60 /run/medium/candor/state"), 30), v.sh("head -c 60 /run/medium/candor/state")
+        assert "run=b" in v.sh("head -c 60 /run/medium/candor/state")
+        time.sleep(1.5)
+        shot(v, "updates-new")
+        assert f"This is Candor {versions.GOOD} now" in v.sh("why diary")
+        assert v.sh("cat /home/you/Documents/note.txt") == "bring me along"
+
+        # back again
+        v.open("settings", "updates")
+        v.keys("meta_l", "up")
+        time.sleep(0.6)
+        shot(v, "updates-back")
+        assert "takes over" not in v.sh("update back") and stage(v)[0] == "GoingBack"
+        assert "newest version" in v.sh("update stay") or stage(v)[0] == "Nothing"
+        v.sh("update back")
+        restart(v)
+        assert updates_of(v)["now"]["name"] == old
+        assert "candor.trial" not in v.sh("cat /proc/cmdline")
+        web.pace = 0
+        web.attach(v)
+        assert wait(lambda: f"This is Candor {old} again" in v.sh("why diary"), 20), v.sh("why diary")
+        # nobody presses it on them again, but they may ask
+        v.open("settings", "updates")
+        v.keys("meta_l", "up")
+        time.sleep(0.6)
+        web.asked.clear()
+        v.click(283, 166)
+        assert wait(lambda: web.asked and stage(v)[0] != "Looking", 30), updates_of(v)
+        time.sleep(3)
+        assert stage(v)[0] == "Nothing" and not any("/v" in a[1] for a in web.asked), (updates_of(v), web.asked)
+        assert f"Candor {versions.GOOD} is still here, and you went back from it" in v.sh("update"), v.sh("update")
+        shot(v, "updates-left")
+
+
+@test
+def updates_no_start():
+    """The plug is pulled while a new version is written; then it does not start at all, and the old one returns by itself."""
+    fails(versions.NO_START)
+
+
+@test
+def updates_no_desktop():
+    """A new version has no desktop, on a PC with UEFI: the old one returns by itself, and says so."""
+    fails(versions.NO_DESKTOP, uefi=True)
+
+
+def fails(name, **k):
+    web, pc = updating(name, **k)
+    with pc as v:
+        v.boot(100)
+        old = updates_of(v)["now"]["name"]
+        web.attach(v)
+        v.sh("update now > /dev/null 2>&1 &")
+        if not k:
+            assert wait(lambda: 0.2 < stage(v)[1].get("done", 0) < 1, 60), updates_of(v)
+            # and out goes the light
+            v.off()
+            web, pc = updating(name)
+            sent = web.sent
+            pc.__enter__()
+            pc.boot(60)
+            assert updates_of(pc)["now"]["name"] == old
+            web.attach(pc)
+            said = pc.sh("update now")
+            assert "takes over the next time" in said, said
+            print(f"{web.sent - sent >> 10} kB fetched again after the plug was pulled")
+            assert web.sent - sent < 1 << 20
+            v = pc
+        else:
+            assert wait(lambda: stage(v)[0] == "Ready", 60), updates_of(v)
+        v.may_panic = True
+        v.sh("(sleep 1; kill -USR2 1) > /dev/null 2>&1 &")
+        t = time.time()
+        log = lambda: open(f"{v.dir}/serial.log", "rb").read()
+        # one gives up in the kernel, twice; the other sees for itself that it is hopeless
+        what, often = (b"Rebooting in 10 seconds", 2) if name == versions.NO_START else (b"reboot: Restarting system", 2)
+        was = log().count(what)
+        # the PC stands still if nobody listens to what it says
+        assert wait(lambda: v.forget() or log().count(what) == was + often, 120), log()[-3000:]
+        v.back()
+        assert updates_of(v)["now"]["name"] == old
+        print(f"{old} is back after {time.time() - t:.0f} s")
+        time.sleep(1.5)
+        shot(v, f"updates-{name}")
+        assert f"Candor {name} did not start on this PC" in v.sh("why diary"), v.sh("why diary")
+        assert not v.sh("ls /run/medium/candor/b 2>/dev/null")
+        web.attach(v)
+        # it is not fetched again by itself
+        assert "new=\ntried=\n" in v.sh("head -c 60 /run/medium/candor/state")
+        v.off()
+
+
 def place(v):
     """Snap the window in front to the left, so that its place is known."""
     v.keys("meta_l", "left")
@@ -1943,6 +2125,9 @@ def main():
     args = sys.argv[1:]
     if args[:1] == ["--one"]:
         TESTS[args[1]]()
+        return
+    if args[:1] == ["--prepare"]:
+        versions.prepare(ISO, lambda: install(False))
         return
     jobs, keep, names = 2, None, []
     while args:
@@ -1955,9 +2140,20 @@ def main():
         else:
             names += [t for t in TESTS if a in t] or sys.exit(f"there is no test called {a}")
     todo, running, bad = names or list(TESTS), [], 0
+    # the tests for new versions share what takes long to make
+    making = None
+    if any(n.startswith("updates") for n in todo) and not versions.ready(ISO):
+        aside = tempfile.TemporaryDirectory(prefix="candor-test-")
+        making = subprocess.Popen([sys.executable, __file__, "--prepare"], env=dict(os.environ, WORK=aside.name))
     while todo or running:
-        while todo and len(running) < jobs:
-            n = todo.pop(0)
+        if making and making.poll() is not None:
+            making = aside.cleanup()
+        # it keeps two processors busy
+        while len(running) < (max(1, jobs - 2) if making else jobs):
+            n = next((n for n in todo if not (making and n.startswith("updates"))), None)
+            if not n:
+                break
+            todo.remove(n)
             work = tempfile.TemporaryDirectory(prefix="candor-test-")
             log = open(f"{work.name}/log", "w+")
             env = dict(os.environ, WORK=work.name, **({"SHOTS": keep} if keep else {}))

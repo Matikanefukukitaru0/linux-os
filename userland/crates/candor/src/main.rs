@@ -3,6 +3,7 @@
 
 mod bluetooth;
 mod sound;
+mod update;
 mod why;
 mod wifi;
 
@@ -13,7 +14,7 @@ fn main() {
     if name == "candor" && !args.is_empty() {
         name = args.remove(0);
     }
-    if matches!(name.as_str(), "--list" | "why" | "what" | "wifi" | "bluetooth" | "sound" | "ldconfig") {
+    if matches!(name.as_str(), "--list" | "why" | "what" | "wifi" | "bluetooth" | "sound" | "update" | "ldconfig") {
         // `sound | head -1` is no reason to crash
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
@@ -23,7 +24,7 @@ fn main() {
         "install-worker" => candor_steward::install_worker(args.first().map_or("", |a| a)),
         "desktop" => candor_shell::run(&args),
         // the names it goes by, for building the system image
-        "--list" => candor_core::apps::APPS.iter().map(|a| a.id).chain(["why", "what", "open", "xdg-open", "wifi", "bluetooth", "sound"]).for_each(|a| println!("{a}")),
+        "--list" => candor_core::apps::APPS.iter().map(|a| a.id).chain(["why", "what", "open", "xdg-open", "wifi", "bluetooth", "sound", "update"]).for_each(|a| println!("{a}")),
         "--pointers" => candor_shell::write_pointers(args.first().map_or("", |a| a)),
         "why" => why::run(&args),
         "ldconfig" => why::libraries(&args),
@@ -31,6 +32,9 @@ fn main() {
         "wifi" => wifi::run(&args),
         "bluetooth" => bluetooth::run(&args),
         "sound" => sound::run(&args),
+        "update" => update::run(&args),
+        "update-get" => candor_update::get::run(&args),
+        "update-put" => candor_update::put::run(),
         "sound-server" => candor_sound::run(),
         // the second is what programs from elsewhere call it
         "open" | "xdg-open" => why::open(&args),

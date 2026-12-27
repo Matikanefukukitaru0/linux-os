@@ -5,6 +5,7 @@ use candor_core::graphics::{self, Drawer};
 use candor_core::keys::layouts;
 use candor_core::proto::{Act, Link, ToSteward};
 use candor_core::settings::Settings;
+use candor_core::update::{Version, ABOUT};
 use candor_core::words;
 use candor_ui::canvas::{rgb, Color};
 use candor_ui::client::App;
@@ -13,7 +14,7 @@ use candor_ui::text::{self, Font};
 use candor_ui::ui::{id_of, Align, Kind, Ui};
 use std::time::Duration;
 
-const PAGES: [(&str, &str); 8] = [
+const PAGES: [(&str, &str); 9] = [
     ("Look", "palette"),
     ("Keyboard", "keyboard"),
     ("Clock", "clock"),
@@ -21,8 +22,11 @@ const PAGES: [(&str, &str); 8] = [
     ("Sound", "volume-2"),
     ("Bluetooth", "bluetooth"),
     ("Speed", "gauge"),
+    ("Updates", "package"),
     ("About this PC", "info"),
 ];
+
+const UPDATES: usize = 7;
 
 pub struct SettingsApp {
     s: Settings,
@@ -30,6 +34,7 @@ pub struct SettingsApp {
     find: String,
     failed: bool,
     trying: bool,
+    updates: crate::updates::Page,
 }
 
 impl SettingsApp {
@@ -40,11 +45,14 @@ impl SettingsApp {
             Some("sound") => 4,
             Some("bluetooth") => 5,
             Some("speed") => 6,
-            Some("about") => 7,
+            Some("updates") => UPDATES,
+            Some("about") => 8,
             _ => 0,
         };
         let trying = std::path::Path::new("/run/candor/trying").exists();
-        SettingsApp { s: Settings::load(), page, find: String::new(), failed: false, trying }
+        let mut updates = crate::updates::Page::default();
+        updates.attend(page == UPDATES);
+        SettingsApp { s: Settings::load(), page, find: String::new(), failed: false, trying, updates }
     }
 
     fn save(&mut self) {
@@ -236,7 +244,7 @@ impl SettingsApp {
         };
         let kernel = read("/proc/sys/kernel/osrelease");
         let h = r.cut_top(40);
-        ui.text(h, "Candor 0.1", Font::Bold, 26.0, ui.th.text, Align::Left);
+        ui.text(h, &format!("Candor {}", Version::read(ABOUT).unwrap_or_default().name), Font::Bold, 26.0, ui.th.text, Align::Left);
         ui.dim(r.cut_top(26), "The computer that tells you the truth");
         r.cut_top(10);
         for (k, v) in [
@@ -305,7 +313,7 @@ fn title(ui: &mut Ui, r: &mut Rect, t: &str) {
     ui.text(rect(c.x, c.y, c.w, 24), t, Font::Bold, 15.0, ui.th.text, Align::Left);
 }
 
-fn row(ui: &mut Ui, r: &mut Rect, name: &str, about: &str, on: &mut bool) -> bool {
+pub fn row(ui: &mut Ui, r: &mut Rect, name: &str, about: &str, on: &mut bool) -> bool {
     let w = r.w - 76;
     let lines = if about.is_empty() { 0 } else { text::wrap(Font::Ui, 13.0, about, (w - 14) as f32).len() as i32 };
     let mut c = r.cut_top(44 + lines * text::line_height(13.0));
@@ -342,6 +350,12 @@ impl App for SettingsApp {
     fn wait(&self) -> Option<Duration> {
         (self.page == 2).then_some(Duration::from_secs(10))
     }
+    fn fds(&self) -> Vec<(i32, bool)> {
+        self.updates.fd().map(|f| (f, false)).into_iter().collect()
+    }
+    fn ready(&mut self) -> bool {
+        self.updates.read()
+    }
     fn tick(&mut self) -> bool {
         true
     }
@@ -357,6 +371,7 @@ impl App for SettingsApp {
             if ui.item(id_of(("page", i)), c, self.page == i).click && self.page != i {
                 self.page = i;
                 self.find.clear();
+                self.updates.attend(i == UPDATES);
                 ui.mem.focus = 0;
             }
             let k = c.cut_left(38);
@@ -383,6 +398,7 @@ impl App for SettingsApp {
                 false
             }
             6 => self.speed(ui, r),
+            UPDATES => self.updates.ui(ui, r, &mut self.s),
             _ => {
                 self.about(ui, r);
                 false

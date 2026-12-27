@@ -19,6 +19,7 @@ pub mod pulse;
 pub mod sbc;
 pub mod settings;
 pub mod sound;
+pub mod update;
 pub mod why;
 pub mod words;
 pub mod x11;

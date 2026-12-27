@@ -183,17 +183,18 @@ fn work(disk: &str) -> Res<()> {
 
     plain(mount_dir(&esp, "/run/install/boot", "vfat"), "opening the new system partition")?;
     let to = "/run/install/boot";
-    for dir in ["candor", "EFI", "EFI/BOOT"] {
+    for dir in ["candor", "candor/a", "EFI", "EFI/BOOT"] {
         plain(std::fs::create_dir(format!("{to}/{dir}")), "making folders")?;
     }
     let files = ["linux", "start.img", "system.img"];
-    let from = "/run/medium/candor";
+    // from a stick, or from a disk that Candor is installed on already
+    let from = &candor_core::update::place(&read("/proc/cmdline")).map_or(candor_core::update::MEDIUM.into(), |p| p.folder());
     let total: u64 = files.iter().map(|n| std::fs::metadata(format!("{from}/{n}")).map_or(0, |m| m.len())).sum();
     let mut done = 0;
     for n in files {
         let mut buf = vec![0; MB as usize];
         let mut a = plain(File::open(format!("{from}/{n}")), "reading Candor from the stick")?;
-        let mut b = plain(File::create(format!("{to}/candor/{n}")), "copying the system")?;
+        let mut b = plain(File::create(format!("{to}/candor/a/{n}")), "copying the system")?;
         loop {
             let got = plain(a.read(&mut buf), "reading Candor from the stick")?;
             if got == 0 {
@@ -205,10 +206,11 @@ fn work(disk: &str) -> Res<()> {
         }
         plain(b.sync_all(), "copying the system")?;
     }
-    for (a, b) in [("bootx64.efi", "EFI/BOOT/BOOTX64.EFI"), ("grub.cfg", "candor/grub.cfg")] {
+    for (a, b) in [("bootx64.efi", "EFI/BOOT/BOOTX64.EFI"), ("grub.cfg", "candor/grub.cfg"), ("menu.cfg", "candor/a/menu.cfg")] {
         plain(std::fs::copy(format!("{BOOT_FILES}/{a}"), format!("{to}/{b}")), "copying the boot loader")?;
     }
-    plain(std::fs::copy(format!("{from}/sums"), format!("{to}/candor/sums")), "copying the system")?;
+    plain(std::fs::copy(candor_core::update::ABOUT, format!("{to}/candor/a/version.json")), "copying the system")?;
+    plain(candor_core::update::Boot::default().write(&format!("{to}/candor/state")), "telling the boot loader")?;
     sys::sync_at(to);
 
     // Read it back from the disk itself, not from memory.
@@ -216,7 +218,7 @@ fn work(disk: &str) -> Res<()> {
     unmount(to, false);
     plain(mount_dir(&esp, to, "vfat"), "reading the copy back")?;
     for (i, n) in files.iter().enumerate() {
-        let (a, b) = (format!("{from}/{n}"), format!("{to}/candor/{n}"));
+        let (a, b) = (format!("{from}/{n}"), format!("{to}/candor/a/{n}"));
         if !plain(same(&a, &b), "checking the copy")? {
             return Err("What was read back from the disk is not what was written to it. The disk is probably failing; please use another one.".into());
         }

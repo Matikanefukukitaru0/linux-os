@@ -120,6 +120,7 @@ dependencies = [
  "candor-shell",
  "candor-sound",
  "candor-steward",
+ "candor-update",
  "libc",
  "serde_json",
 ]
@@ -159,6 +160,7 @@ dependencies = [
 name = "candor-init"
 version = "0.1.0"
 dependencies = [
+ "candor-core",
  "candor-shell",
  "libc",
 ]
@@ -212,6 +214,18 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "zune-jpeg",
+]
+
+[[package]]
+name = "candor-update"
+version = "0.1.0"
+dependencies = [
+ "candor-apps",
+ "candor-core",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

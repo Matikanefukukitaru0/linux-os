@@ -14,6 +14,7 @@ mod measure;
 mod net;
 mod sound;
 mod sys;
+mod update;
 mod wifi;
 
 use apps::Apps;
@@ -52,6 +53,8 @@ pub enum Done {
     Sound(Box<ToSound>, Option<std::os::fd::OwnedFd>),
     Reached { round: u32, reach: candor_core::net::Reach },
     Image { app: String, folder: Result<String, String> },
+    /// The note for the boot loader as it is now, and whether changing it worked.
+    Boot(candor_core::update::Boot, bool),
 }
 
 /// How helper threads reach the main loop.
@@ -114,6 +117,7 @@ struct Steward {
     sent: Option<(State, Instant)>,
     trying: bool,
     napped_before: bool,
+    updates: update::Updates,
 }
 
 pub fn run() -> ! {
@@ -157,6 +161,7 @@ pub fn run() -> ! {
         sent: None,
         trying: std::path::Path::new("/run/candor/trying").exists(),
         napped_before: false,
+        updates: update::Updates::start(bell.clone()),
     };
     s.apps.limit(s.meter.memory_total);
     s.first_words();
@@ -186,6 +191,7 @@ pub fn run() -> ! {
             (high.as_ref().map_or(-1, |f| f.as_raw_fd()), libc::POLLPRI),
             (s.install.as_ref().map_or(-1, |i| i.fd()), libc::POLLIN),
             (s.sound.fd(), libc::POLLIN),
+            (s.updates.fd(), libc::POLLIN),
         ];
         let clients_at = fds.len();
         fds.extend(s.clients.iter().map(|c| (c.link.fd(), libc::POLLIN | if c.link.wants_write() { libc::POLLOUT } else { 0 })));
@@ -233,6 +239,9 @@ pub fn run() -> ! {
         }
         if ready[8] != 0 {
             s.sound_news();
+        }
+        if ready[9] != 0 {
+            s.updates.read();
         }
         for i in 0..s.clients.len().min(ready.len() - clients_at) {
             if ready[clients_at + i] & libc::POLLOUT != 0 {
@@ -383,6 +392,12 @@ impl Steward {
             // Nor whether a program may listen.
             ToSteward::Sound(_) if self.clients[i].app.as_deref().is_some_and(|a| a.starts_with("program-")) => {}
             ToSteward::Sound(a) => self.sound.send(&ToSound::Ask(a)),
+            // Nor which version of Candor there is.
+            ToSteward::Update(_) if self.clients[i].app.as_deref().is_some_and(|a| a.starts_with("program-")) => {}
+            ToSteward::Update(a) => {
+                self.updates.ask(a);
+                self.show(true);
+            }
             ToSteward::Music(k) if self.clients[i].desktop => {
                 for c in self.clients.iter_mut().filter(|c| c.app.as_deref().is_some_and(|a| a.starts_with("music-"))) {
                     c.link.send(&FromSteward::Music(k));
@@ -434,8 +449,10 @@ impl Steward {
                 }
             }
             ToSteward::SetClock => self.net.set_clock(),
-            ToSteward::PowerOff => sys::ask_init(libc::SIGUSR1),
-            ToSteward::Restart => sys::ask_init(libc::SIGUSR2),
+            ToSteward::PowerOff | ToSteward::Restart => {
+                self.updates.leaving();
+                sys::ask_init(if matches!(m, ToSteward::Restart) { libc::SIGUSR2 } else { libc::SIGUSR1 });
+            }
             ToSteward::Sleep => {
                 unsafe { libc::sync() };
                 if !sys::set("/sys/power/state", "mem") {
@@ -523,6 +540,7 @@ impl Steward {
             }
             Done::Sound(m, file) => return self.sound.send_with(&m, file),
             Done::Reached { round, reach } => self.net.reached(round, reach),
+            Done::Boot(b, ok) => self.updates.wrote(b, ok),
             Done::Image { app, folder } => {
                 for c in self.clients.iter_mut().filter(|c| c.app.as_ref() == Some(&app)) {
                     c.link.send(&FromSteward::Image(folder.clone()));
@@ -537,6 +555,7 @@ impl Steward {
             self.net.reaped(pid);
             self.bus.reaped(pid);
             self.sound.reaped(pid);
+            self.updates.reaped(pid);
             self.radio.ask(wifi::Ask::Ended(pid));
             self.bluez.ask(bluetooth::Ask::Ended(pid));
             if self.install.as_ref().is_some_and(|i| i.pid == pid) {
@@ -696,6 +715,20 @@ impl Steward {
         if self.sound.tick() {
             self.bluez.ask(bluetooth::Ask::Again);
         }
+        let (total, free) = (self.meter.memory_total, self.meter.memory_free);
+        self.updates.tick(update::Now {
+            online: self.net.reach("").0 == candor_core::net::Reach::Online,
+            phone: update::by_phone(&sys::read("/proc/net/route"), |a| std::path::Path::new(&format!("/run/net/{a}.phone")).exists()),
+            by_itself: self.settings.updates,
+            desktop: self.clients.iter().any(|c| c.desktop),
+            memory: self.apps.states().is_empty().then(|| (total.saturating_sub(free) >> 20) as u32),
+        });
+        if std::mem::take(&mut self.updates.clock) {
+            self.net.set_clock();
+        }
+        for e in self.updates.news() {
+            self.note(e);
+        }
         let mut snap = self.meter.snapshot(self.apps.samples(), self.install.is_some().then(|| "installing itself on a disk".to_string()));
         let (name, bars) = self.wifi.joined().map_or(("", None), |j| (j.1, Some(j.2)));
         (snap.reach, snap.via) = self.net.reach(name);
@@ -743,6 +776,7 @@ impl Steward {
             sound: self.sound.view.clone(),
             bluetooth: self.bluetooth.clone(),
             trying: self.trying,
+            updates: self.updates.view.clone(),
         }
     }
 
@@ -761,6 +795,10 @@ impl Steward {
             }
             for d in &mut s.drives {
                 d.free = 0;
+            }
+            // the desktop only shows whether a restart changes something
+            if s.updates.after_restart().is_none() {
+                s.updates.stage = Default::default();
             }
             serde_json::to_string(&s).unwrap_or_default()
         };

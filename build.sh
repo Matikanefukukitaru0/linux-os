@@ -7,6 +7,8 @@
 #
 # Steps: fetch kernel musl busybox e2fsprogs grub wifi glibc gcc libraries userland image iso
 #        testtools (what tests/run.py needs for the Wi-Fi tests, not in the image)
+#        key (once: makes the key that new versions are signed with)
+#        release (signs what image and iso made, and puts it into out/release)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 TOP=$PWD OUT=$PWD/out
@@ -226,7 +228,7 @@ image() {
 
 	# The boot loader, ready for the installer to put on a disk.
 	local g=$PRE/grub b=$r/usr/lib/candor/boot
-	local mods="part_gpt part_msdos fat iso9660 normal configfile linux all_video search search_label test echo halt reboot keystatus"
+	local mods="part_gpt part_msdos fat iso9660 normal configfile linux all_video search search_label test echo halt reboot keystatus loadenv"
 	cat > "$OUT/early.cfg" <<-'X'
 		search --no-floppy --label CANDOR-BOOT --set root
 		set prefix=($root)/candor/grub
@@ -242,7 +244,12 @@ image() {
 	sed 's/CANDOR-BOOT/CANDOR/' "$OUT/early.cfg" > "$OUT/early-iso.cfg"
 	loader i386-pc-eltorito "$OUT/early-iso.cfg" "$m/candor/bios.img" biosdisk
 	loader x86_64-efi "$OUT/early-iso.cfg" "$OUT/bootx64-iso.efi" "efi_gop efi_uga"
-	sed "s|@FROM@|candor.installed|; s|@CMDLINE@|quiet loglevel=3 $CMDLINE|" image/grub.cfg > "$b/grub.cfg"
+	cp image/grub.cfg "$b/grub.cfg"
+	sed "s|@CMDLINE@|quiet loglevel=3 $CMDLINE|" image/menu.cfg > "$b/menu.cfg"
+	python3 -I tools/release.py version CHANGES.md > "$r/usr/share/candor/version.json"
+	cp image/updates.json "$r/usr/share/candor/updates.json"
+	local v; v=$(python3 -I -c 'import json, sys; print(json.load(sys.stdin)["name"])' < "$r/usr/share/candor/version.json")
+	printf 'NAME="Candor"\nID=candor\nPRETTY_NAME="Candor %s"\nVERSION_ID=%s\n' "$v" "$v" > "$r/etc/os-release"
 
 	# The memory disk that finds the rest.
 	mkdir -p "$OUT/start"/{bin,dev,proc,sys,medium,newroot}
@@ -252,7 +259,7 @@ image() {
 	cp "$OUT/linux" "$m/candor/linux"
 	# lz4 because it unpacks fastest on a slow processor
 	mkfs.erofs -zlz4hc,12 -C65536 -T"$SOURCE_DATE_EPOCH" --all-root -Efragments,dedupe --quiet "$m/candor/system.img" "$r"
-	(cd "$m/candor" && sha256sum linux start.img system.img > sums)
+	cp "$b/menu.cfg" "$OUT/menu.cfg"
 }
 
 # Drivers for Wi-Fi, Bluetooth and sound, and the programs that they load into cards.
@@ -297,7 +304,8 @@ licences() {
 # One file that starts from a disc or a stick, on old PCs (BIOS) and new ones (UEFI).
 iso() {
 	local m=$OUT/medium efi=$OUT/efi.img iso=$OUT/${1:-candor.iso}
-	sed "s|candor.installed ||" "$OUT/root/usr/lib/candor/boot/grub.cfg" > "$m/candor/grub.cfg"
+	# a stick has one place and no choice
+	sed 's|/candor/$place/|/candor/|; s|candor.installed=$place $trial ||; /^if .*other/,/^fi/d' "$OUT/root/usr/lib/candor/boot/menu.cfg" > "$m/candor/grub.cfg"
 	rm -f "$efi" "$iso"
 	truncate -s 2880K "$efi"
 	mformat -i "$efi" -f 2880 -N 0ca4d042 ::
@@ -308,6 +316,29 @@ iso() {
 		-b candor/bios.img -c candor/boot.cat -no-emul-boot -boot-load-size 4 -boot-info-table --grub2-boot-info \
 		-eltorito-alt-boot -append_partition 2 0xef "$efi" -e --interval:appended_partition_2:all:: -no-emul-boot \
 		"$m"
+}
+
+# Where the key for signing lives: outside of the sources and of out/, because
+# whoever has it can put a new version on every PC with Candor.
+KEY=${CANDOR_KEY:-$HOME/.config/candor/release.pem}
+
+key() {
+	if [ -e "$KEY" ]; then echo "There is a key already: $KEY"; else
+		mkdir -p "$(dirname "$KEY")"
+		(umask 077; openssl genpkey -algorithm ed25519 -out "$KEY")
+	fi
+	# from now on, images believe what is signed with it
+	python3 -I tools/release.py trust "$KEY" image/updates.json
+}
+
+# Everything that belongs to a version, ready to be put on the internet.
+release() {
+	local r=$OUT/release from=$OUT/root/usr/share/candor
+	if grep -q candor.serial "$OUT/menu.cfg"; then echo "This image was made for tests. Build it again without CANDOR_CMDLINE." >&2; return 1; fi
+	cmp "$from/updates.json" image/updates.json || { echo "Run “./build.sh image iso” first: updates.json has changed since." >&2; return 1; }
+	rm -rf "$r"; mkdir -p "$r"
+	cp "$OUT/linux" "$OUT/medium/candor/start.img" "$OUT/medium/candor/system.img" "$OUT/menu.cfg" "$OUT/candor.iso" "$r/"
+	python3 -I tools/release.py make "$r" "$KEY" "$from/version.json" "$from/updates.json" "$r"/{linux,start.img,system.img,menu.cfg}
 }
 
 step() {

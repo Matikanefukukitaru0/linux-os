@@ -4,7 +4,6 @@ use crate::sys::{log, mount, read, unmount};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const IMAGE: &str = "candor/system.img";
 pub const DATA_LABEL: &str = "CANDOR-DATA";
 
 pub fn run() -> ! {
@@ -15,10 +14,14 @@ pub fn run() -> ! {
     let start = Instant::now();
     // An installed Candor and a stick can both be plugged in; the boot loader
     // knows which one it came from.
-    let installed = read("/proc/cmdline").split(' ').any(|w| w == "candor.installed");
+    let line = read("/proc/cmdline");
+    let place = candor_core::update::place(&line);
+    let installed = place.is_some();
+    // The disk has two places, for this version and the one before or after.
+    let image = place.map_or("candor/system.img".into(), |p| format!("candor/{}/system.img", p.name()));
     let kinds: &[&str] = if installed { &["vfat"] } else { &["iso9660", "vfat"] };
     let dev = loop {
-        if let Some(d) = devices().into_iter().find(|d| holds_image(d, kinds)) {
+        if let Some(d) = devices().into_iter().find(|d| holds_image(d, kinds, &image)) {
             break d;
         }
         // slow USB sticks can take a while to show up
@@ -32,7 +35,7 @@ pub fn run() -> ! {
         std::thread::sleep(Duration::from_millis(100));
     };
     log(&format!("system image is on {dev}"));
-    let img = format!("/medium/{IMAGE}");
+    let img = format!("/medium/{image}");
     let root = "/newroot";
     if let Err(e) = mount(&img, root, "erofs", libc::MS_RDONLY, "") {
         log(&format!("system image: {e}"));
@@ -92,6 +95,12 @@ fn stop(title: &str, text: &str) -> ! {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // A new version that gets no further than this: after the next try, the
+    // boot loader returns to the one before.
+    if candor_core::update::trial(&read("/proc/cmdline")) {
+        std::thread::sleep(Duration::from_secs(5));
+        unsafe { libc::reboot(libc::RB_AUTOBOOT) };
+    }
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
@@ -123,7 +132,7 @@ fn label(dev: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&b[0x478..0x488]).trim_end_matches('\0').to_string())
 }
 
-fn holds_image(dev: &str, kinds: &[&str]) -> bool {
+fn holds_image(dev: &str, kinds: &[&str], image: &str) -> bool {
     let Some(b) = head(dev) else { return false };
     let kind = if &b[0x8001..0x8006] == b"CD001" {
         "iso9660"
@@ -138,7 +147,7 @@ fn holds_image(dev: &str, kinds: &[&str]) -> bool {
     if mount(&format!("/dev/{dev}"), "/medium", kind, libc::MS_RDONLY, "").is_err() {
         return false;
     }
-    if Path::new("/medium").join(IMAGE).exists() {
+    if Path::new("/medium").join(image).exists() {
         return true;
     }
     let _ = unmount("/medium", false);

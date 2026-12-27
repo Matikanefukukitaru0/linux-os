@@ -118,20 +118,31 @@ impl Web {
 
     /// A small text file.
     pub fn text(&self, url: &str) -> Result<String, Fault> {
+        String::from_utf8(self.bytes(url, 16 << 20)?).map_err(|_| Fault::Said("The answer makes no sense.".into()))
+    }
+
+    /// A small file of any kind, up to so many bytes.
+    pub fn bytes(&self, url: &str, most: u64) -> Result<Vec<u8>, Fault> {
         let mut r = self.agent.get(url).call().map_err(fault)?;
         let mut b = Vec::new();
-        r.body_mut().as_reader().take(16 << 20).read_to_end(&mut b).map_err(|_| Fault::NoAnswer)?;
-        String::from_utf8(b).map_err(|_| Fault::Said("The answer makes no sense.".into()))
+        r.body_mut().as_reader().take(most).read_to_end(&mut b).map_err(|_| Fault::NoAnswer)?;
+        Ok(b)
     }
 
     /// A large file, to be read as it arrives. If the connection breaks, it
     /// goes on where it was; `tell` hears about both.
     pub fn stream<'a>(&self, url: &str, stop: &'a AtomicBool, tell: &'a dyn Fn(Flow)) -> Result<Stream<'a>, Fault> {
+        self.part(url, 0, u64::MAX, stop, tell)
+    }
+
+    /// The same for a piece out of the middle: the bytes from `at` up to `end`.
+    pub fn part<'a>(&self, url: &str, at: u64, end: u64, stop: &'a AtomicBool, tell: &'a dyn Fn(Flow)) -> Result<Stream<'a>, Fault> {
         let mut s = Stream {
             web: self.clone(),
             url: url.into(),
             body: None,
-            at: 0,
+            at,
+            end,
             skip: 0,
             total: 0,
             hash: digest::Context::new(&digest::SHA512),
@@ -157,6 +168,7 @@ pub struct Stream<'a> {
     url: String,
     body: Option<ureq::BodyReader<'static>>,
     at: u64,
+    end: u64,
     /// Bytes to pass over, if the server can only start from the beginning.
     skip: u64,
     pub total: u64,
@@ -169,7 +181,9 @@ pub struct Stream<'a> {
 impl Stream<'_> {
     fn connect(&mut self) -> Result<(), Fault> {
         let mut q = self.web.agent.get(&self.url);
-        if self.at > 0 {
+        if self.end < u64::MAX {
+            q = q.header("Range", format!("bytes={}-{}", self.at, self.end - 1));
+        } else if self.at > 0 {
             q = q.header("Range", format!("bytes={}-", self.at));
         }
         let r = q.call().map_err(fault)?;
@@ -181,10 +195,13 @@ impl Stream<'_> {
             (206, Some(r)) => r,
             _ => (0, length.ok_or(Fault::Said("The server does not say how large the file is.".into()))?),
         };
-        if from > self.at || self.at > 0 && all != self.total {
+        if from > self.at || self.total > 0 && all != self.total {
             return Err(Fault::Said("The file on the server changed in the middle of the download. Please start again.".into()));
         }
         self.total = all;
+        if self.end < u64::MAX && self.end > all {
+            return Err(Fault::Said("The file on the server is shorter than it should be.".into()));
+        }
         self.skip = self.at - from;
         self.body = Some(r.into_body().into_reader());
         Ok(())
@@ -214,7 +231,7 @@ impl Read for Stream<'_> {
             if self.stop.load(Relaxed) {
                 return Err(Error::other("stopped"));
             }
-            if self.at == self.total || b.is_empty() {
+            if self.at >= self.end.min(self.total) || b.is_empty() {
                 return Ok(0);
             }
             let Some(body) = &mut self.body else {
@@ -225,7 +242,7 @@ impl Read for Stream<'_> {
                 }
                 continue;
             };
-            let most = if self.skip > 0 { b.len().min(self.skip as usize) } else { b.len().min((self.total - self.at) as usize) };
+            let most = if self.skip > 0 { b.len().min(self.skip as usize) } else { b.len().min((self.end.min(self.total) - self.at) as usize) };
             match body.read(&mut b[..most]) {
                 Ok(n) if n > 0 => {
                     if self.skip > 0 {

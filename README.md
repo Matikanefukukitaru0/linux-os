@@ -111,6 +111,25 @@ have none), or press Windows+K, and click what you want to connect. "Could not c
 
 The buttons and the volume on the headphones work as well. In a terminal, `bluetooth` does the same.
 
+### And new versions
+
+Candor gets them by itself, while you work, and never restarts on its own. A new version is written next to the one that runs, and
+takes over the next time you switch on, which takes no longer than any other start.
+
+- Only the parts that differ are fetched. Between two builds of this system, that was 18 to 29 MB of 141 MB.
+- **If a new version does not start on your PC, the old one is back by itself** after two tries at most, and Candor says so. That it
+  "starts" means that the desktop came and stayed.
+- You can go back to the version before with two clicks (Settings > Updates). Your files stay as they are.
+- **Did it get slower?** Candor measures how long this PC takes to start and how much memory is in use, and shows both next to the version
+  before. If something got worse, it says so without being asked.
+- If the internet comes from a phone, it asks before it fetches anything.
+- Each version is signed. What is not signed by the right key is not touched, wherever it came from.
+
+![A new version, ready for the next start](docs/updates.png)
+
+In a terminal, `update` does the same. So far there is no place on the internet with new versions; whoever publishes Candor
+sets that up once, see [Build it](#build-it).
+
 ### And a browser
 
 Candor comes without one, which keeps it small. **Get Firefox**, in the Start menu and on the taskbar,
@@ -202,6 +221,25 @@ checksums, and ends with `out/candor.iso`. The first time takes a while, because
 and about 90 libraries as well. Single steps work too, for example
 `./build.sh userland image iso`.
 
+### New versions
+
+Installed PCs fetch new versions from the address in `image/updates.json`, and believe those that are signed with a key they know.
+Make that key once, on a PC that is yours alone. It ends up in `~/.config/candor/release.pem`. Keep a copy somewhere safe, and never
+put it into this repository: whoever has it can change every PC with Candor, and without it these PCs take no new version from you again.
+
+```bash
+./build.sh key
+```
+
+For each version, write what is new at the top of `CHANGES.md`, and then:
+
+```bash
+./build.sh userland image iso release
+```
+
+`out/release` then holds everything that belongs on the internet. On GitHub, that is a release with the tag `v` and the number, for example `v0.3`.
+The repository has to be public, because PCs fetch from it without an account.
+
 ## What it cannot do
 
 This is a first version, and it would be odd for it to hide its limits.
@@ -228,7 +266,9 @@ This is a first version, and it would be odd for it to hide its limits.
   resolution and without sleep. Intel graphics have a real driver.
 - **One screen**, one user, no login password. Do not use it for secrets on a PC
   that others can reach.
-- The disk is not encrypted, and there are no automatic updates.
+- The disk is not encrypted.
+- **New versions** replace everything except the small boot loader, which stays as it was installed. If a version starts, but something else in
+  it is wrong, only you can notice, and go back.
 - It has been tested in virtual machines (BIOS and UEFI), **not yet on real PCs**. The Intel 3D drivers have
   only been started against a pretended chip, which draws nothing.
   Expect surprises there, above all with sleep and graphics.

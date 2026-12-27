@@ -12,4 +12,5 @@ candor-apps = { path = "../apps" }
 candor-sound = { path = "../sound" }
 candor-steward = { path = "../steward" }
 candor-init = { path = "../init" }
+candor-update = { path = "../update" }
 serde_json.workspace = true

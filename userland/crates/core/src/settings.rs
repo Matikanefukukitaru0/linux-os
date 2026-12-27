@@ -21,6 +21,8 @@ pub struct Settings {
     /// Pointer speed, 1.0 is normal.
     pub pointer_speed: f32,
     pub welcomed: bool,
+    /// Fetch new versions of Candor without being asked.
+    pub updates: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +39,7 @@ impl Default for Settings {
             tap_to_click: true,
             pointer_speed: 1.0,
             welcomed: false,
+            updates: true,
         }
     }
 }

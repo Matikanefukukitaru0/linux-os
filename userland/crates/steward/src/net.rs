@@ -89,7 +89,7 @@ impl Net {
             if a.up.is_some() && a.pid == 0 {
                 // a cable is preferred to Wi-Fi
                 let metric = if a.wireless { "600" } else { "100" };
-                a.pid = start(&["udhcpc", "-f", "-i", &a.name, "-s", DHCP_SCRIPT, "-A", "4", "-x", "hostname:candor"], metric);
+                a.pid = start(&["udhcpc", "-f", "-i", &a.name, "-s", DHCP_SCRIPT, "-A", "4", "-x", "hostname:candor", "-O", "43"], metric);
             }
         }
         self.follow();

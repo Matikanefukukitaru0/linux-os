@@ -2,7 +2,8 @@
 //! playing, who is listening, and why there is nothing to hear.
 
 use crate::panels::{Do, PanelId};
-use candor_core::proto::{State, ToSteward};
+use candor_core::proto::{Act, State, ToSteward};
+use candor_core::why::Fix;
 use candor_core::sound::{Ask, Doing, Kind as Place, Listening, Meters, Port, Sound, Step};
 use candor_core::{clock, words};
 use candor_ui::canvas::scale;
@@ -71,6 +72,7 @@ fn state_of(p: &Port) -> String {
     match p.plugged {
         Some(false) => "Nothing is plugged in".into(),
         _ if p.used => "In use".into(),
+        _ if p.air && p.kind == Place::Microphone => "While it is in use, its headphones sound like a telephone.".into(),
         _ => String::new(),
     }
 }
@@ -200,6 +202,17 @@ pub fn draw(all: &State, ui: &mut Ui, v: &mut View, out: &mut Vec<Do>) {
         if !s.outputs.is_empty() {
             title(ui, &mut r, "Comes out of");
             ports(ui, &mut r, &s.outputs, out);
+            if let Some(name) = &s.like_a_phone {
+                let who = s.listening.first().map_or("A program", |l| &l.name);
+                let text = format!("“{name}” sounds like a telephone because {who} listens through its microphone. Bluetooth cannot do that and good sound at once.");
+                let other = s.inputs.iter().find(|p| !p.used && !p.air && p.plugged != Some(false) && p.problem.is_none());
+                let fix = other.map(|p| Fix { label: format!("Listen with {} instead", candor_core::sound::lower(&p.name)), act: Act::Sound(Ask::Use(p.key.clone())) });
+                let s = Step { ok: false, text, fix };
+                let c = r.cut_top(steps_height(std::slice::from_ref(&s), r.w - 24) + 14);
+                ui.cv.round_rect(c, 10, th.busy_soft);
+                steps(ui, &mut c.inset(12), &[s], out);
+                r.cut_top(4);
+            }
         }
 
         if !s.inputs.is_empty() || !s.listening.is_empty() {

@@ -7,7 +7,7 @@ use candor_core::proto::{Disk, FromSteward};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -228,12 +228,20 @@ fn work(disk: &str) -> Res<()> {
     let home = "/run/install/data/home/you";
     plain(std::fs::create_dir_all(home), "making your home folder")?;
     sys::chown(home, crate::USER);
-    plain(copy_tree(Path::new(crate::HOME), Path::new(home)), "copying your files")?;
-    if Path::new(crate::wifi::SAVED).exists() {
-        let to = "/run/install/data/wifi.json";
-        // empty and closed to others first: there are passwords in it
-        let secret = File::options().write(true).create(true).truncate(true).mode(0o600).open(to);
-        plain(secret.and_then(|mut f| std::io::copy(&mut File::open(crate::wifi::SAVED)?, &mut f)), "copying your Wi-Fi networks")?;
+    plain(copy_tree(Path::new(crate::HOME), Path::new(home), Some(crate::USER)), "copying your files")?;
+    // what the PC has learned so far. Copies are made with the rights of the
+    // original: there are passwords and keys in some of it
+    for (what, doing) in [("wifi.json", "copying your Wi-Fi networks"), ("bluetooth.json", "copying your Bluetooth devices")] {
+        let from = format!("/data/{what}");
+        if Path::new(&from).exists() {
+            plain(std::fs::copy(from, format!("/run/install/data/{what}")), doing)?;
+        }
+    }
+    for (what, doing) in [("lib", "copying your Bluetooth devices"), ("sound", "copying your sound settings")] {
+        let from = format!("/data/{what}");
+        if Path::new(&from).exists() {
+            plain(copy_tree(Path::new(&from), &Path::new("/run/install/data").join(what), None), doing)?;
+        }
     }
 
     step(0.95, "Making sure everything is on the disk");
@@ -282,19 +290,26 @@ fn same(a: &str, b: &str) -> std::io::Result<bool> {
     }
 }
 
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+/// `owner` is who gets it, if not the one who has it now.
+fn copy_tree(from: &Path, to: &Path, owner: Option<u32>) -> std::io::Result<()> {
+    if owner.is_none() {
+        std::fs::create_dir_all(to)?;
+        let m = from.metadata()?;
+        std::fs::set_permissions(to, m.permissions())?;
+        sys::chown(&to.to_string_lossy(), m.uid());
+    }
     for e in std::fs::read_dir(from)?.flatten() {
         let (a, b) = (e.path(), to.join(e.file_name()));
         let t = e.file_type()?;
         if t.is_dir() {
             std::fs::create_dir_all(&b)?;
-            copy_tree(&a, &b)?;
+            copy_tree(&a, &b, owner)?;
         } else if t.is_file() {
             std::fs::copy(&a, &b)?;
         } else {
             continue;
         }
-        sys::chown(&b.to_string_lossy(), crate::USER);
+        sys::chown(&b.to_string_lossy(), owner.unwrap_or(e.metadata()?.uid()));
     }
     Ok(())
 }

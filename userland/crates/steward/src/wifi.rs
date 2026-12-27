@@ -276,25 +276,24 @@ impl Worker {
         self.view.radio = radio;
     }
 
-    /// Everything but Wi-Fi and sound is part of the kernel, so a device
-    /// without a driver is one of those or something we have nothing for.
+    /// Everything but Wi-Fi, Bluetooth and sound is part of the kernel, so a
+    /// device without a driver is one of those or something we have nothing for.
     fn load_drivers(&mut self) {
         let mut wanted = vec![];
         // some Broadcom cards are a small bus of their own
-        for bus in ["pci", "usb", "sdio", "bcma"] {
+        for bus in ["pci", "usb", "sdio", "bcma", "serial", "hid"] {
             for d in names(&format!("/sys/bus/{bus}/devices")) {
                 let p = format!("/sys/bus/{bus}/devices/{d}");
                 let alias = read(&format!("{p}/modalias"));
-                if !alias.is_empty() && !Path::new(&format!("{p}/driver")).exists() && self.tried.insert(format!("{p} {alias}")) {
+                // any keyboard works somehow, and some better with a driver of their own
+                let bare = bus == "hid" || !Path::new(&format!("{p}/driver")).exists();
+                if !alias.is_empty() && bare && self.tried.insert(format!("{p} {alias}")) {
                     wanted.push(alias);
                 }
             }
         }
         if !wanted.is_empty() {
-            let mut c = Command::new("/bin/busybox");
-            c.args(["modprobe", "-q", "-a"]).args(wanted);
-            // the main thread may have collected it already, which is as good
-            let _ = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|mut p| p.wait());
+            sys::modprobe(&wanted);
             self.loaded = Instant::now();
         }
     }
@@ -595,9 +594,9 @@ fn unusable(waited: bool) -> Option<Option<String>> {
         let driver = std::fs::read_link(format!("{p}/driver")).ok().and_then(|l| Some(l.file_name()?.to_string_lossy().into_owned()));
         return Some(match driver {
             Some(_) if !waited => None,
-            Some(name) if missing_file().is_some() => Some(format!(
+            Some(name) if missing_file(false).is_some() => Some(format!(
                 "{what} needs a file that Candor does not have ({}). Usually that is because its maker does not allow anyone else to hand it out. A small USB Wi-Fi adapter works instead. (Card {number}, driver {name})",
-                missing_file().unwrap_or_default()
+                missing_file(false).unwrap_or_default()
             )),
             Some(name) => Some(format!("{what} was found, but it did not start. Shutting the PC down completely and switching it on again sometimes helps. (Card {number}, driver {name})")),
             None if maker == "Broadcom" => Some(format!(
@@ -609,8 +608,10 @@ fn unusable(waited: bool) -> Option<Option<String>> {
     None
 }
 
-/// The last program for a card that the kernel looked for in vain.
-fn missing_file() -> Option<String> {
+/// The last program for a card that the kernel looked for in vain, for
+/// Bluetooth or for Wi-Fi.
+pub fn missing_file(bluetooth: bool) -> Option<String> {
+    let theirs = |n: &str| ["intel/ibt", "rtl_bt/", "brcm/BCM", "qca/", "ar3k/", "BT_RAM", "/BT", "uart"].iter().any(|w| n.contains(w));
     let mut f = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/kmsg").ok()?;
     let mut last = None;
     let mut b = [0; 8192];
@@ -619,7 +620,7 @@ fn missing_file() -> Option<String> {
             Ok(0) => return last,
             Ok(n) => {
                 let l = String::from_utf8_lossy(&b[..n]);
-                if let Some(name) = l.split_once("Direct firmware load for ").and_then(|l| l.1.split_once(" failed")) {
+                if let Some(name) = l.split_once("Direct firmware load for ").and_then(|l| l.1.split_once(" failed")).filter(|n| theirs(n.0) == bluetooth) {
                     last = Some(name.0.rsplit('/').next().unwrap_or(name.0).to_string());
                 }
             }

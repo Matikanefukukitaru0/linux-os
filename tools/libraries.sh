@@ -200,6 +200,7 @@ recipes() {
 	# sound, as programs play it, and the films they show with it
 	lib libsndfile ""
 	lib pulseaudio "libsndfile glib"
+	lib bluez "glib dbus"
 	lib alsa-plugins "alsa-lib pulseaudio"
 	lib ffmpeg ""
 	# small ones that every system is said to have
@@ -406,6 +407,12 @@ make_libthai() { # its list of words is made with a tool from the one above
 make_p11_kit() { mes p11-kit -Dtrust_module=disabled -Dsystemd=disabled -Dman=false -Dnls=false -Dgtk_doc=false -Dtest=false -Dbash_completion=disabled; }
 make_glu() { mes glu -Dgl_provider=glvnd; }
 make_libxcrypt() { conf libxcrypt --enable-obsolete-api=glibc --disable-werror; }
+# Talks to Bluetooth devices. Not a library, but it needs some. The music goes
+# past it, and what no PC of this kind has is left out.
+make_bluez() {
+	local x opts=(); for x in bap bass mcp ccp vcp micp csip tmap gmap asha network cups obex client tools monitor udev systemd manpages datafiles; do opts+=("--disable-$x"); done
+	CPPFLAGS="-ffile-prefix-map=$(src bluez)/=" conf bluez "${opts[@]}" --localstatedir=/data --with-dbusconfdir=/etc --with-dbussystembusdir=/usr/share/dbus-1/system-services --with-dbussessionbusdir=/usr/share/dbus-1/services
+}
 make_nettle() { # goes into the server, as it needs one function
 	conf nettle --disable-public-key --disable-shared --enable-static --disable-documentation --disable-openssl --disable-assembler
 }
@@ -474,7 +481,8 @@ shared() {
 	# what programs for X11 draw to, what reads the keyboard for it, and what it
 	# asks about the ways to draw in 3D when the processor does that
 	for f in bash dbus-daemon Xwayland xkbcomp; do $HOSTED-strip -o "$r/bin/$f" "$SYS/usr/bin/$f"; chmod 755 "$r/bin/$f"; done
-	if grep -rlE "$SYS/(usr/(share|lib)|etc|var)" "$l" "$r/bin" | sed 's|^|looks for files in the build folder: |' | grep .; then return 1; fi
+	$HOSTED-strip -o "$r/sbin/bluetoothd" "$SYS/usr/libexec/bluetooth/bluetoothd"; chmod 755 "$r/sbin/bluetoothd"
+	if grep -rlE "$SYS/(usr/(share|lib)|etc|var)" "$l" "$r/bin" "$r/sbin/bluetoothd" | sed 's|^|looks for files in the build folder: |' | grep .; then return 1; fi
 	# starts whatever opens a file, for programs that have one opened
 	mkdir -p "$r/usr/libexec"; $HOSTED-strip -o "$r/usr/libexec/gio-launch-desktop" "$SYS/usr/libexec/gio-launch-desktop"; chmod 755 "$r/usr/libexec/gio-launch-desktop"
 	mkdir -p "$l/dri"; $HOSTED-strip --strip-unneeded -o "$l/dri/swrast_dri.so" "$SYS/usr/lib64/dri/libdril_dri.so"; chmod 755 "$l/dri/swrast_dri.so"

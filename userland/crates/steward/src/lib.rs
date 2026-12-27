@@ -3,9 +3,11 @@
 //! processor and who takes a nap, looks after USB sticks, and explains.
 
 mod apps;
+mod bluetooth;
 mod bus;
 mod diary;
 mod drives;
+mod headset;
 mod images;
 mod install;
 mod measure;
@@ -45,6 +47,9 @@ pub enum Done {
     Synced { dev: String, began: Instant, ok: bool, leftover: u64 },
     Reclaimed,
     Wifi(Box<candor_core::net::Wifi>),
+    Bluetooth(Box<candor_core::bluetooth::Bluetooth>),
+    /// For the sound server, perhaps with the way to a pair of headphones.
+    Sound(Box<ToSound>, Option<std::os::fd::OwnedFd>),
     Reached { round: u32, reach: candor_core::net::Reach },
     Image { app: String, folder: Result<String, String> },
 }
@@ -69,7 +74,12 @@ struct Client {
     app: Option<String>,
     desktop: bool,
     watching: bool,
+    /// Whether it wants to know what Wi-Fi and what Bluetooth is around.
+    looks: [bool; 2],
 }
+
+const WIFI: usize = 0;
+const BLUETOOTH: usize = 1;
 
 /// A finding, with how many looks in a row it was there and then was not, so
 /// that the taskbar does not flicker.
@@ -89,6 +99,10 @@ struct Steward {
     net: net::Net,
     radio: wifi::Wifi,
     wifi: candor_core::net::Wifi,
+    bluez: bluetooth::Service,
+    bluetooth: candor_core::bluetooth::Bluetooth,
+    /// Somebody is looking at what there is around.
+    choosing: bool,
     sound: sound::Server,
     /// Pointed out that there are networks to choose from.
     offered: bool,
@@ -130,6 +144,9 @@ pub fn run() -> ! {
         net: net::Net::new(bell.clone()),
         radio: wifi::Wifi::start(bell.clone()),
         wifi: Default::default(),
+        bluez: bluetooth::Service::start(bell.clone()),
+        bluetooth: Default::default(),
+        choosing: false,
         sound: sound::Server::start(),
         offered: false,
         diary: Diary::open("/data/diary.jsonl"),
@@ -178,7 +195,7 @@ pub fn run() -> ! {
             while let Ok((stream, _)) = listener.accept() {
                 let app = apps::of_process(sys::peer(stream.as_raw_fd()));
                 if let Ok(link) = Link::new(stream) {
-                    s.clients.push(Client { link, app, desktop: false, watching: false });
+                    s.clients.push(Client { link, app, desktop: false, watching: false, looks: [false; 2] });
                 }
             }
         }
@@ -225,6 +242,15 @@ pub fn run() -> ! {
                 for m in s.clients[i].link.receive::<ToSteward>() {
                     s.hear(i, m);
                 }
+            }
+        }
+        for i in (0..s.clients.len()).filter(|&i| s.clients[i].link.closed).collect::<Vec<_>>() {
+            // it may not have said that it no longer looks around
+            if s.clients[i].looks[WIFI] {
+                s.hear(i, ToSteward::Wifi(candor_core::net::WifiAsk::Watch(false)));
+            }
+            if s.clients[i].looks[BLUETOOTH] {
+                s.hear(i, ToSteward::Bluetooth(candor_core::bluetooth::Ask::Watch(false)));
             }
         }
         s.clients.retain(|c| !c.link.closed);
@@ -309,6 +335,13 @@ impl Steward {
         }
     }
 
+    /// Remembers whether a client looks around. False if that changes nothing,
+    /// because others still do.
+    fn looks(&mut self, i: usize, what: usize, on: bool) -> bool {
+        self.clients[i].looks[what] = on;
+        on || !self.clients.iter().any(|c| c.looks[what])
+    }
+
     fn hear(&mut self, i: usize, m: ToSteward) {
         match m {
             ToSteward::IAmTheDesktop => {
@@ -325,18 +358,29 @@ impl Steward {
                 self.clients[i].link.send(&s);
             }
             ToSteward::Do(Act::Sound(a)) => self.hear(i, ToSteward::Sound(a)),
+            ToSteward::Do(Act::Bluetooth(a)) => self.hear(i, ToSteward::Bluetooth(a)),
             ToSteward::Do(a) => self.act(a),
             ToSteward::Focus { front, visible, open } => {
                 self.apps.focus(front, &visible, &open, &self.settings);
                 self.show(true);
             }
             ToSteward::NotAnswering { app, seconds } => self.apps.silent(&app, seconds),
+            ToSteward::Wifi(candor_core::net::WifiAsk::Watch(on)) if !self.looks(i, WIFI, on) => {}
             ToSteward::Wifi(a) => {
                 self.net.check();
                 self.offered = true; // they found it
                 self.radio.ask(wifi::Ask::User(a));
             }
-            // Whether a program may listen is not for programs to say.
+            // What this PC is connected to is not for programs to say.
+            ToSteward::Bluetooth(_) if self.clients[i].app.as_deref().is_some_and(|a| a.starts_with("program-")) => {}
+            ToSteward::Bluetooth(candor_core::bluetooth::Ask::Watch(on)) if !self.looks(i, BLUETOOTH, on) => {}
+            ToSteward::Bluetooth(a) => {
+                if let candor_core::bluetooth::Ask::Watch(on) = a {
+                    self.choosing = on;
+                }
+                self.bluez.ask(bluetooth::Ask::User(a));
+            }
+            // Nor whether a program may listen.
             ToSteward::Sound(_) if self.clients[i].app.as_deref().is_some_and(|a| a.starts_with("program-")) => {}
             ToSteward::Sound(a) => self.sound.send(&ToSound::Ask(a)),
             ToSteward::Music(k) if self.clients[i].desktop => {
@@ -417,6 +461,12 @@ impl Steward {
                     c.link.send(&FromSteward::ShowNetworks);
                 }
             }
+            Act::ShowBluetooth => {
+                for c in self.clients.iter_mut().filter(|c| c.desktop) {
+                    c.link.send(&FromSteward::ShowBluetooth);
+                }
+            }
+            Act::Bluetooth(a) => self.bluez.ask(bluetooth::Ask::User(a)),
             Act::ShowSound => {
                 for c in self.clients.iter_mut().filter(|c| c.desktop) {
                     c.link.send(&FromSteward::ShowSound);
@@ -457,6 +507,21 @@ impl Steward {
                 self.net.tick(self.wifi.joined().map(|j| j.0));
                 self.offer_networks();
             }
+            Done::Bluetooth(b) => {
+                let failed = b.failed.clone().filter(|f| self.bluetooth.failed.as_ref() != Some(f) && !self.choosing);
+                self.bluetooth = *b;
+                if let Some(f) = failed {
+                    self.note(Entry {
+                        time: clock::now(),
+                        level: Level::Trouble,
+                        title: format!("“{}” is not connected", f.name),
+                        text: f.words(),
+                        fix: Some(candor_core::bluetooth::show()),
+                        show: true,
+                    });
+                }
+            }
+            Done::Sound(m, file) => return self.sound.send_with(&m, file),
             Done::Reached { round, reach } => self.net.reached(round, reach),
             Done::Image { app, folder } => {
                 for c in self.clients.iter_mut().filter(|c| c.app.as_ref() == Some(&app)) {
@@ -473,6 +538,7 @@ impl Steward {
             self.bus.reaped(pid);
             self.sound.reaped(pid);
             self.radio.ask(wifi::Ask::Ended(pid));
+            self.bluez.ask(bluetooth::Ask::Ended(pid));
             if self.install.as_ref().is_some_and(|i| i.pid == pid) {
                 self.install_news();
                 if self.install.take().is_some_and(|i| !i.ended) {
@@ -494,6 +560,7 @@ impl Steward {
         sys::hand_over_devices();
         self.net.look();
         self.radio.ask(wifi::Ask::Look);
+        self.bluez.ask(bluetooth::Ask::Look);
         self.sound.send(&ToSound::Look);
         for (name, files) in self.drives.scan() {
             let text = match files.as_slice() {
@@ -520,6 +587,8 @@ impl Steward {
                     self.sound.view = *s;
                     self.apps.sounding = self.sound.busy();
                 }
+                FromSound::Line { id, what } => self.bluez.ask(bluetooth::Ask::Line { id, what }),
+                FromSound::AirVolume { id, volume } => self.bluez.ask(bluetooth::Ask::Volume { id, volume }),
                 FromSound::Meters(m) => {
                     for c in self.clients.iter_mut().filter(|c| c.desktop) {
                         c.link.send(&FromSteward::Meters(m.clone()));
@@ -528,7 +597,7 @@ impl Steward {
                 FromSound::Pulled { what, to } => self.note(Entry {
                     time: clock::now(),
                     level: Level::Good,
-                    title: format!("{what} came out"),
+                    title: what,
                     text: format!("Something was playing, so {} stay quiet until you say otherwise.", candor_core::sound::lower(&to)),
                     fix: Some(Fix { label: "Play anyway".into(), act: Act::Sound(Ask::PlayAnyway) }),
                     show: true,
@@ -624,12 +693,17 @@ impl Steward {
         self.meter.tick(&self.drives);
         self.apps.tick();
         self.bus.tick(self.apps.any_from_elsewhere());
-        self.sound.tick();
+        if self.sound.tick() {
+            self.bluez.ask(bluetooth::Ask::Again);
+        }
         let mut snap = self.meter.snapshot(self.apps.samples(), self.install.is_some().then(|| "installing itself on a disk".to_string()));
         let (name, bars) = self.wifi.joined().map_or(("", None), |j| (j.1, Some(j.2)));
         (snap.reach, snap.via) = self.net.reach(name);
         snap.bars = bars.filter(|_| snap.via.contains(name));
-        let found = why::explain(&snap);
+        let mut found = why::explain(&snap);
+        found.extend(candor_core::bluetooth::findings(&self.bluetooth));
+        // looking for devices takes the time away that sound needs
+        found.extend(candor_core::sound::findings(&self.sound.view).into_iter().filter(|f| f.key != "weak-air" || !self.bluetooth.looking));
 
         self.steady = settle(std::mem::take(&mut self.steady), found, |app| self.apps.exists(app));
         let findings = self.findings();
@@ -667,6 +741,7 @@ impl Steward {
             reach: self.net.reach("").0,
             brightness: m.brightness,
             sound: self.sound.view.clone(),
+            bluetooth: self.bluetooth.clone(),
             trying: self.trying,
         }
     }

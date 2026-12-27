@@ -39,9 +39,9 @@ One file means one copy in memory. An empty Notepad adds about 3 MB.
 | core | what they share: the reasoning behind "Why?", the protocol, keyboards, copying and unpacking files | `userland/crates/core` |
 
 From others, built from source by `build.sh`: Linux 6.18 LTS, BusyBox, musl,
-e2fsprogs, GRUB and, for Wi-Fi, wpa_supplicant with OpenSSL and libnl. For programs from
+e2fsprogs, GRUB, for Wi-Fi wpa_supplicant with OpenSSL and libnl, and for Bluetooth BlueZ. For programs from
 elsewhere, glibc and [about 50 shared libraries](#the-shared-libraries). The firmware for
-Wi-Fi cards comes ready-made from linux-firmware, as their makers publish it.
+Wi-Fi cards and Bluetooth adapters comes ready-made from linux-firmware, as their makers publish it.
 
 The system is a single compressed, read-only file. It cannot be half updated or slowly
 fall apart, and a power cut cannot damage it. Your files live on a partition of their own.
@@ -164,9 +164,34 @@ What was tried, and what was not: Intel's HD Audio and a USB device as QEMU pret
 the microphone. The tests record what the chip is told to play and check its pitch, its strength and that there
 are no gaps. How real chips, sockets and speakers behave, only a real PC can tell.
 
-Not there: Bluetooth, the firmware for the digital signal processors in newer laptops, JACK and PipeWire programs, more than two speakers,
+Not there: the firmware for the digital signal processors in newer laptops, JACK and PipeWire programs, more than two speakers,
 an output for each program, and recording what the PC plays. The play, pause and skip keys of a keyboard reach the Music app, but not a
 browser or other programs.
+
+## Bluetooth
+
+The part that speaks with the devices is `bluetoothd` from BlueZ, as everywhere on Linux. It expects two companions that Candor does not have:
+
+- **A message bus.** BlueZ can only be spoken to over D-Bus. Instead of the usual server for that, the steward itself
+  sits at the other end of the wire (`core/src/dbus.rs`), and takes no wishes from programs from elsewhere. So those cannot pair or remove a device.
+- **A sound server that knows Bluetooth.** Candor's own learned it: packing music as SBC (`core/src/sbc.rs`), and the two ways in which
+  voices travel. The steward does the talking with headsets about calls (`steward/src/headset.rs`), and hands the open line to the sound server.
+
+How it behaves:
+
+- The service only runs if the PC has an adapter that is switched on, and something is paired or the panel is open. Otherwise Bluetooth costs no memory at all.
+- `bluetoothd` listens to strangers, so it runs as a user of its own, with rights over the network but not over your files. New devices only get in
+  while the panel is open.
+- BlueZ reports things like `br-connection-page-timeout`. `Trouble` in `core/src/bluetooth.rs` turns that into a reason and a remedy.
+- Music is sent ahead by about 150 ms. If packets do not get away in time for a while, a finding says that the connection is weak.
+- Calls use mSBC (16,000 Hz) if the headset can do it, and else what telephones have used since the seventies (8,000 Hz).
+- If the service falls over, it is started again, and the devices come back.
+
+What was tried, and what was not: the tests plug an imitated USB adapter into the virtual PC (`tests/bluetooth/dongle.py`), so that Linux uses the driver
+of a real one. Behind it is the emulator that comes with BlueZ, and in the same air are imitated headphones, headsets, keyboards, mice and phones.
+[Bumble](https://github.com/google/bumble) plays those, which shares no code with what runs on the PC. What the headphones receive is
+unpacked by a decoder of its own (`tests/bluetooth/sbc.py`) and checked for its pitch and for gaps. Pairing with a code that is typed on a keyboard is imitated by the adapter, because
+the emulator does not know it. How real adapters, distance and other radios nearby behave, only a real PC can tell.
 
 ## Programs from elsewhere
 
@@ -316,7 +341,7 @@ In QEMU without hardware help (a slow, emulated PC), by `tests/run.py`:
 
 | What | Result |
 |---|---|
-| Image | 129 MB, of which 46 MB firmware and 6 MB drivers for Wi-Fi, and about 53 MB shared libraries and what belongs to them, half of it for 3D graphics. Sound made it 5 MB larger, with its drivers and film formats |
+| Image | 152 MB, of which 45 MB firmware and 6 MB drivers for Wi-Fi, 17 MB firmware for Bluetooth, and about 57 MB shared libraries and what belongs to them, half of it for 3D graphics. Sound made it 5 MB larger, with its drivers and film formats |
 | Playing an MP3 | 2.7 MB of memory for the sound server, 1.7 MB for the Music app, 25 wake-ups a second for both; no gap in the sound while three programs take all the processor they can get and the steward is killed |
 | Drawing 3D pictures with the processor, 1366 × 768, two see-through layers (on a server's processor, not in the emulator) | about 150 a second |
 | Memory in use at the desktop, on a PC with 256 MB | 26 to 32 MB |
@@ -362,7 +387,7 @@ tests/run.py
 
 The first runs the unit tests. The second builds an image with a root shell on
 the serial port, which `tests/run.py` needs, and the third the access point for its Wi-Fi
-tests. `tests/run.py` starts virtual PCs and uses them with a mouse and a keyboard, pulls
+tests and the air between its Bluetooth devices. `tests/run.py` starts virtual PCs and uses them with a mouse and a keyboard, pulls
 sticks out in the middle of a copy, switches routers off, cuts the power, and checks the
 filesystems afterwards. Run `./build.sh image iso` again before giving the image to
 anyone, so that the root shell is gone.

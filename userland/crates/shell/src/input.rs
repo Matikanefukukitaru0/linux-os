@@ -33,6 +33,9 @@ const BTN_TOUCH: u16 = 0x14a;
 const BTN_TOOL_FINGER: u16 = 0x145;
 const BTN_TOOL_DOUBLETAP: u16 = 0x14d;
 const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
+const BTN_JOYSTICK: usize = 0x120;
+const BTN_GAMEPAD: usize = 0x130;
+const INPUT_PROP_ACCELEROMETER: usize = 6;
 const INPUT_PROP_BUTTONPAD: usize = 2;
 
 #[repr(C)]
@@ -179,7 +182,11 @@ impl Device {
                 ..Default::default()
             }))
         } else {
-            Kind::Plain { abs: two.then(|| (abs(0), abs(1))), x: 0, y: 0, moved: false, rel: (0, 0) }
+            // the sticks of a game controller, and what feels a laptop being tilted, do not point at anything
+            let points = two && !has(&keys, BTN_JOYSTICK) && !has(&keys, BTN_GAMEPAD) && !has(&props, INPUT_PROP_ACCELEROMETER);
+            let abs = points.then(|| (abs(0), abs(1)));
+            let (x, y) = abs.map_or((0, 0), |a| (a.0.value, a.1.value));
+            Kind::Plain { abs, x, y, moved: false, rel: (0, 0) }
         };
         Some(Device { file, kind })
     }
@@ -205,8 +212,16 @@ impl Device {
                         (EV_REL, 8) => out.push(Input::Scroll(r.value as f32 * if s.natural_scroll { 3.0 } else { -3.0 })),
                         (EV_ABS, 0) => (*x, *moved) = (r.value, true),
                         (EV_ABS, 1) => (*y, *moved) = (r.value, true),
-                        (EV_KEY, BTN_TOUCH) => out.push(Input::Button(BTN_LEFT, r.value != 0)),
-                        (EV_KEY, 0x110..=0x117) => out.push(Input::Button(r.code, r.value != 0)),
+                        // Linux does not repeat a place that is the same as last time, though a mouse
+                        // may have moved the pointer since: say it again with every press
+                        (EV_KEY, BTN_TOUCH) => {
+                            *moved |= r.value != 0;
+                            out.push(Input::Button(BTN_LEFT, r.value != 0));
+                        }
+                        (EV_KEY, 0x110..=0x117) => {
+                            *moved |= r.value != 0;
+                            out.push(Input::Button(r.code, r.value != 0));
+                        }
                         (EV_KEY, c) => out.push(Input::Key(c, r.value)),
                         (EV_SW, 0) if r.value == 1 => out.push(Input::LidClosed),
                         (EV_SYN, 0) => {
@@ -320,6 +335,28 @@ mod tests {
 
     fn ev(kind: u16, code: u16, value: i32) -> Raw {
         Raw { kind, code, value, ..Default::default() }
+    }
+
+    #[test]
+    fn a_tap_where_the_last_one_was_is_still_there() {
+        let file = |evs: &[(u16, u16, i32)]| {
+            use std::io::{Seek, Write};
+            let fd = unsafe { libc::memfd_create(c"events".as_ptr(), 0) };
+            let mut f: File = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
+            for e in evs {
+                let r = ev(e.0, e.1, e.2);
+                f.write_all(unsafe { std::slice::from_raw_parts((&raw const r).cast(), 24) }).unwrap();
+            }
+            f.rewind().unwrap();
+            f
+        };
+        let a = AbsInfo { max: 1000, ..Default::default() };
+        let kind = Kind::Plain { abs: Some((a, a)), x: 250, y: 500, moved: false, rel: (0, 0) };
+        // nothing but the press: Linux keeps quiet about a place that is the same
+        let mut d = Device { file: file(&[(EV_KEY, BTN_TOUCH, 1), (EV_SYN, 0, 0), (EV_KEY, BTN_TOUCH, 0), (EV_SYN, 0, 0)]), kind };
+        let mut out = Vec::new();
+        d.read(&Settings::default(), &mut out);
+        assert!(matches!(out[..], [Input::MoveTo(0.25, 0.5), Input::Button(BTN_LEFT, true), Input::Button(BTN_LEFT, false)]));
     }
 
     fn pad() -> Pad {

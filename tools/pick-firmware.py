@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Pick the firmware that our Wi-Fi drivers ask for out of linux-firmware.
+"""Pick the firmware that our Wi-Fi and Bluetooth drivers ask for out of
+linux-firmware.
 
-Many Wi-Fi cards are small computers that forget their program when switched
+Many Wi-Fi and Bluetooth cards are small computers that forget their program when switched
 off, so the driver has to bring it along. All of linux-firmware is close to two
 gigabytes; the drivers name what they want, and in several versions they take
 the newest one they know. Everything is packed with xz, which the kernel
-unpacks by itself.
+unpacks by itself, and what is there twice becomes a link.
 
 pick-firmware.py MODULES LINUX-FIRMWARE OUT LICENCES
 """
-import fnmatch, os, re, shutil, subprocess, sys
+import fnmatch, hashlib, os, re, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 modules, source, out, licences = sys.argv[1:]
@@ -19,6 +20,11 @@ UNDECLARED = {
     "r8723bs": ["rtlwifi/rtl8723bs_nic.bin"],
     "ath11k_pci": [f"ath11k/{d}/hw2.1/*" for d in ("QCA2066", "QCA6698AQ")],
     "ath12k": ["ath12k/WCN7850/hw2.0/*"],
+    # these put the names together from what the chip says it is
+    "btintel": ["intel/ibt-*"],
+    "hci_uart": ["qca/htbtfw20.tlv", "qca/htnv20.bin", "qca/hpbtfw21.tlv", "qca/hpnv21*.bin"],
+    "btusb": ["qca/*_usb_*", "qca/*/*_usb_*", "ar3k/*.dfu"],
+    "btmtk": ["mediatek/BT_RAM_CODE_*", "mediatek/mt7925/BT_RAM_CODE_*", "mediatek/mt7927/BT_RAM_CODE_*"],
 }
 # For routers, not for PCs.
 NOT_PCS = ("ath11k/QCN9074/",)
@@ -117,13 +123,15 @@ picked = newest_only(picked)
 # ---- put it there ----
 if os.path.exists(out):
     shutil.rmtree(out)
-real = set()
-for f in picked:
+real, same = set(), {}
+for f in sorted(picked):
     to = f
     while to in links:
         to = links[to]
     if to not in files:
         sys.exit(f"{f} leads to {to}, which linux-firmware does not have")
+    # Intel ships one program under the name of every chip that it is for
+    to = same.setdefault(hashlib.sha256(open(f"{source}/{to}", "rb").read()).digest(), to)
     real.add(to)
     if to != f:
         os.makedirs(os.path.dirname(f"{out}/{f}") or out, exist_ok=True)
@@ -143,9 +151,9 @@ with ThreadPoolExecutor(os.cpu_count()) as pool:
 # ---- and its licences ----
 os.makedirs(licences, exist_ok=True)
 with open(f"{licences}/README.txt", "w") as o:
-    print("Programs for Wi-Fi cards, from linux-firmware, unchanged. They run on the card,\n"
-          "not on the PC. Their makers allow passing them on, under these licences:\n", file=o)
-    for f in sorted(real | (picked & links.keys())):
+    print("Programs for Wi-Fi and Bluetooth cards, from linux-firmware, unchanged. They run\n"
+          "on the card, not on the PC. Their makers allow passing them on, under these licences:\n", file=o)
+    for f in sorted(real | picked):
         words = " ".join((licence_of.get(f) or "").split())
         if not words:
             sys.exit(f"{f} has no licence in WHENCE")

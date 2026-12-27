@@ -113,6 +113,14 @@ impl Server {
         }
     }
 
+    pub fn send_with(&mut self, m: &ToSound, file: Option<std::os::fd::OwnedFd>) {
+        match (&mut self.link, file) {
+            (Some(l), Some(f)) => l.send_with(m, f),
+            (Some(l), None) => l.send(m),
+            _ => {}
+        }
+    }
+
     pub fn news(&mut self) -> Vec<FromSound> {
         let Some(l) = &mut self.link else { return vec![] };
         l.flush();
@@ -124,11 +132,14 @@ impl Server {
         v
     }
 
-    pub fn tick(&mut self) {
-        if self.link.is_none() && self.again <= Instant::now() {
+    /// True if it had to be started again.
+    pub fn tick(&mut self) -> bool {
+        let gone = self.link.is_none() && self.again <= Instant::now();
+        if gone {
             self.connect();
             self.send(&ToSound::Look);
         }
+        gone
     }
 
     pub fn reaped(&mut self, pid: i32) {

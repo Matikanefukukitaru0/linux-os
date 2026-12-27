@@ -6,6 +6,7 @@ mod desk;
 mod dma;
 mod games;
 mod input;
+mod devices;
 mod networks;
 mod sounds;
 mod out;

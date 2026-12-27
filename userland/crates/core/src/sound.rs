@@ -3,7 +3,7 @@
 //! nothing in here is a guess.
 
 use crate::proto::Act;
-use crate::why::Fix;
+use crate::why::{Finding, Fix, Level};
 use crate::words;
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +40,8 @@ pub enum Ask {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Key {
     PlayPause,
+    Play,
+    Pause,
     Next,
     Previous,
     Stop,
@@ -54,6 +56,40 @@ pub enum ToSound {
     /// and a key that stays the same every time it is opened.
     Program { id: String, key: String, name: String },
     Ask(Ask),
+    /// Headphones and the like that are connected through the air right now.
+    Air(Vec<Air>),
+    /// The way to one of them is open, or why it is not. If it is, a file
+    /// came along with this message.
+    Line { id: String, what: Use, mtu: usize, wide: bool, error: Option<String> },
+    /// Somebody turned the wheel on the headphones themselves. 0 to 127
+    AirVolume { id: String, volume: u8 },
+}
+
+/// Something that sound reaches by Bluetooth.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Air {
+    pub id: String,
+    pub name: String,
+    pub kind: Kind,
+    /// How music has to be packed for it, in the words of the standard. None
+    /// while that is not agreed on, or if it only does calls.
+    pub music: Option<Vec<u8>>,
+    /// It has a microphone.
+    pub mic: bool,
+    /// It turns itself up and down, when told to.
+    pub own_volume: bool,
+    /// Milliseconds until something that it was sent can be heard.
+    pub late: u32,
+}
+
+/// What the way to such a thing is used for. It can only be one at a time.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Use {
+    Nothing,
+    /// In good quality, and in one direction.
+    Music,
+    /// As on the phone, in both directions.
+    Call,
 }
 
 /// And back.
@@ -64,6 +100,9 @@ pub enum FromSound {
     Meters(Meters),
     /// The headphones went away while something was playing.
     Pulled { what: String, to: String },
+    /// Open the way to these headphones for this, or close it.
+    Line { id: String, what: Use },
+    AirVolume { id: String, volume: u8 },
 }
 
 /// How loud it is right now, 0 to 1.
@@ -117,6 +156,9 @@ pub struct Port {
     pub plugged: Option<bool>,
     /// Why nothing can be heard there, if that is known.
     pub problem: Option<String>,
+    /// It is connected by Bluetooth.
+    #[serde(default)]
+    pub air: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -186,7 +228,7 @@ pub struct Sound {
     pub inputs: Vec<Port>,
     pub volume: u8,
     pub muted: bool,
-    /// Silent because the headphones were pulled out; what they were called.
+    /// Silent because the headphones were pulled out or went away: which of both.
     pub hushed: Option<String>,
     pub mic_volume: u8,
     pub mic_muted: bool,
@@ -197,6 +239,13 @@ pub struct Sound {
     pub noises: Vec<Noise>,
     /// What we know about a sound chip that does not work.
     pub no_driver: Option<String>,
+    /// Bluetooth headphones whose connection is so bad that sound gets lost.
+    #[serde(default)]
+    pub weak: Option<String>,
+    /// Bluetooth headphones that sound like a phone, because their microphone
+    /// is in use.
+    #[serde(default)]
+    pub like_a_phone: Option<String>,
 }
 
 /// One link of the chain from a program to the ear.
@@ -265,7 +314,7 @@ impl Sound {
             return vec![bad(self.no_driver.clone().unwrap_or("This PC has no sound output that Candor can find.".into()), None)];
         };
         let volume = if let Some(what) = &self.hushed {
-            bad(format!("{what} came out while something was playing, so {} stay quiet until you say otherwise.", lower(&o.name)), fix("Play anyway", Ask::PlayAnyway))
+            bad(format!("{what} while something was playing, so {} stay quiet until you say otherwise.", lower(&o.name)), fix("Play anyway", Ask::PlayAnyway))
         } else if self.muted {
             bad("The sound is muted.".into(), fix("Unmute", Ask::Mute(false)))
         } else if self.volume == 0 {
@@ -341,6 +390,22 @@ impl Sound {
     }
 }
 
+/// What a person should know without asking.
+pub fn findings(s: &Sound) -> Vec<Finding> {
+    s.weak
+        .iter()
+        .map(|name| Finding {
+            key: "weak-air".into(),
+            level: Level::Busy,
+            short: "Weak Bluetooth".into(),
+            title: format!("The connection to “{name}” is weak"),
+            text: "Sound gets lost on the way, so it stutters. Come closer, and mind what is in between: a body is enough. An adapter does better in a socket at the front than behind the PC, and away from USB 3 sticks.".into(),
+            facts: vec!["Candor already sends less detail, so that less has to get through.".into()],
+            fixes: vec![],
+        })
+        .collect()
+}
+
 /// "Speakers" in the middle of a sentence: "the speakers".
 pub fn lower(name: &str) -> String {
     let own = ["Speakers", "Headphones", "Headset", "Line out", "Microphone", "Optical output", "Internal", "Front", "Rear", "Line in"];
@@ -365,7 +430,7 @@ mod tests {
     use super::*;
 
     fn pc() -> Sound {
-        let port = |key: &str, name: &str, used, plugged| Port { key: key.into(), name: name.into(), kind: Kind::Speakers, used, plugged, problem: None };
+        let port = |key: &str, name: &str, used, plugged| Port { key: key.into(), name: name.into(), kind: Kind::Speakers, used, plugged, problem: None, air: false };
         let p = Playing { id: "program-1".into(), key: "/x/firefox".into(), name: "Firefox".into(), title: Some("A song".into()), doing: Doing::Playing, volume: 100, muted: false, own: 100 };
         Sound {
             ready: true,
@@ -395,7 +460,7 @@ mod tests {
         assert!(why(&|s| s.playing[0].own = 0).0.contains("turned itself down"));
         assert!(why(&|s| s.playing[0].doing = Doing::Silence(20)).0.contains("nothing but silence for 20 seconds"));
         assert_eq!(why(&|s| s.outputs[0].plugged = Some(false)), ("Sound goes to the speakers, but nothing is plugged in there.".into(), act(Ask::Use("b".into()))));
-        assert_eq!(why(&|s| s.hushed = Some("The headphones".into())).1, act(Ask::PlayAnyway));
+        assert_eq!(why(&|s| s.hushed = Some("The headphones came out".into())).1, act(Ask::PlayAnyway));
         assert!(why(&|s| s.outputs.clear()).0.contains("no sound output"));
         assert!(why(&|s| s.ready = false).0.contains("not running"));
         // several reasons: the one that would silence everybody

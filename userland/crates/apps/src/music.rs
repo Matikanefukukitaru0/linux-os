@@ -429,7 +429,11 @@ impl Music {
 
     fn pressed(&mut self, k: Pressed) {
         match k {
-            Pressed::PlayPause => self.toggle(),
+            // Some headphones only ever say "play", and mean the button.
+            Pressed::PlayPause | Pressed::Play => self.toggle(),
+            // others say this by themselves when they are taken off
+            Pressed::Pause if !self.playing => {}
+            Pressed::Pause => self.pause(),
             Pressed::Next => self.step(1),
             Pressed::Previous => self.step(-1),
             Pressed::Stop => {

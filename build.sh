@@ -162,6 +162,13 @@ testtools() {
 	cd "$SRC"/iw-*/
 	make -s CC="$PRE/musl/bin/musl-gcc" PKG_CONFIG="pkg-config --static" LDFLAGS=-static
 	strip -o "$OUT/iw" iw
+	# Bluetooth chips that exist only in memory, and what is behind them
+	local b x f=(); b=$(echo "$SRC"/bluez-*); x=$OUT/air.d; rm -rf "$x"; mkdir -p "$x"
+	ln -s "$b"/lib/bluetooth "$x/bluetooth"
+	for x in emulator/{server,btdev} src/shared/{mainloop,mainloop-notify,timeout-mainloop,io-mainloop,util,queue} lib/bluetooth/{hci,bluetooth}; do f+=("$b/$x.c"); done
+	"$PRE/musl/bin/musl-gcc" -static -O1 -w -D_GNU_SOURCE -DHAVE_SYS_RANDOM_H -I"$b" -I"$b/lib" -I"$OUT/air.d" -I"$PRE/wifi/include" -s -o "$OUT/air" "$TOP/tests/bluetooth/air.c" "${f[@]}" \
+		-L"$PRE/wifi/lib" -L"$PRE/wifi/lib64" -lcrypto
+	rm -r "$OUT/air.d"
 }
 
 grub() {
@@ -248,7 +255,7 @@ image() {
 	(cd "$m/candor" && sha256sum linux start.img system.img > sums)
 }
 
-# Wi-Fi drivers, and the programs that they load into their cards.
+# Drivers for Wi-Fi, Bluetooth and sound, and the programs that they load into cards.
 drivers() {
 	mkdir -p "$1/lib/firmware"
 	cp -r "$OUT/modules/lib/modules" "$1/lib/"
@@ -264,8 +271,8 @@ drivers() {
 	done
 }
 
-# Everything that runs on the PC is free software. The programs for Wi-Fi cards
-# run on the cards; their makers allow handing them out, but keep the source.
+# Everything that runs on the PC is free software. The programs for Wi-Fi and
+# Bluetooth cards run on the cards; their makers allow handing them out, but keep the source.
 # All licences travel with the image.
 licences() {
 	mkdir -p "$1"

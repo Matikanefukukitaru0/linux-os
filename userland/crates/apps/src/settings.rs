@@ -13,12 +13,13 @@ use candor_ui::text::{self, Font};
 use candor_ui::ui::{id_of, Align, Kind, Ui};
 use std::time::Duration;
 
-const PAGES: [(&str, &str); 7] = [
+const PAGES: [(&str, &str); 8] = [
     ("Look", "palette"),
     ("Keyboard", "keyboard"),
     ("Clock", "clock"),
     ("Mouse and touchpad", "mouse-pointer"),
     ("Sound", "volume-2"),
+    ("Bluetooth", "bluetooth"),
     ("Speed", "gauge"),
     ("About this PC", "info"),
 ];
@@ -37,8 +38,9 @@ impl SettingsApp {
             Some("keyboard") => 1,
             Some("clock") => 2,
             Some("sound") => 4,
-            Some("speed") => 5,
-            Some("about") => 6,
+            Some("bluetooth") => 5,
+            Some("speed") => 6,
+            Some("about") => 7,
             _ => 0,
         };
         let trying = std::path::Path::new("/run/candor/trying").exists();
@@ -275,9 +277,24 @@ fn sound(ui: &mut Ui, mut r: Rect) {
         14.0,
         ui.th.dim,
     );
+    open(ui, r, Act::ShowSound);
+}
+
+fn bluetooth(ui: &mut Ui, mut r: Rect) {
+    title(ui, &mut r, "It is all behind the Bluetooth symbol in the taskbar");
+    ui.para(
+        r.cut_top(90),
+        "Headphones, speakers, keyboards and mice without a cable: connect them, see how full their batteries are, and why one does not work. A PC that has no Bluetooth has no such symbol. A small USB adapter adds both.",
+        14.0,
+        ui.th.dim,
+    );
+    open(ui, r, Act::ShowBluetooth);
+}
+
+fn open(ui: &mut Ui, mut r: Rect, what: Act) {
     if ui.button(r.cut_top(34).cut_left(Ui::button_width("Open it")), "Open it", Kind::Main) {
         if let Ok(mut l) = Link::connect() {
-            l.send(&ToSteward::Do(Act::ShowSound));
+            l.send(&ToSteward::Do(what));
             l.flush();
         }
     }
@@ -361,7 +378,11 @@ impl App for SettingsApp {
                 sound(ui, r);
                 false
             }
-            5 => self.speed(ui, r),
+            5 => {
+                bluetooth(ui, r);
+                false
+            }
+            6 => self.speed(ui, r),
             _ => {
                 self.about(ui, r);
                 false

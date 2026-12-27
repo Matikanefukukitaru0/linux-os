@@ -23,9 +23,11 @@ pub fn run(args: &[String]) {
         ["mute"] => Ask::Mute(true),
         ["unmute"] => Ask::Mute(false),
         ["test"] => Ask::Test,
-        ["use", ..] => {
+        ["use", _, ..] => {
             let name = words[1..].join(" ").to_lowercase();
-            let port = s.outputs.iter().chain(&s.inputs).find(|p| p.name.to_lowercase().starts_with(&name));
+            // a headset is there twice, and whoever names it again means its microphone
+            let named = || s.outputs.iter().chain(&s.inputs).filter(|p| p.name.to_lowercase().starts_with(&name));
+            let port = named().find(|p| !p.used).or(named().next());
             Ask::Use(port.unwrap_or_else(|| fail("There is no such place. `sound` lists them.")).key.clone())
         }
         [v] if v.starts_with(['+', '-']) => Ask::Nudge(v.parse().unwrap_or_else(|_| usage())),

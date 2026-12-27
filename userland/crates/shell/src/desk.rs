@@ -1566,7 +1566,7 @@ impl Desktop {
 
         let on = self.on.clone();
         // clicking elsewhere closes what had popped up
-        for id in [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Sound, PanelId::Menu] {
+        for id in [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Menu] {
             let keep = on == Target::Panel(id) || (on == Target::Panel(PanelId::Bar) && id != PanelId::Menu);
             if self.panels[&id].open && !keep {
                 self.open_panel(id, false);
@@ -1772,7 +1772,7 @@ impl Desktop {
             return;
         }
         // panels that are being typed into
-        for id in [PanelId::Menu, PanelId::Start, PanelId::Net, PanelId::Sound, PanelId::Why] {
+        for id in [PanelId::Menu, PanelId::Start, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Why] {
             if self.panels[&id].open {
                 if down {
                     if key == Key::Escape {
@@ -1816,6 +1816,7 @@ impl Desktop {
                 Key::Char(' ') => self.next_layout(),
                 Key::Char('w') => self.toggle(PanelId::Why),
                 Key::Char('n') => self.toggle(PanelId::Net),
+                Key::Char('k') => self.toggle(PanelId::Devices),
                 Key::Char('e') => self.launch("files", &[]),
                 Key::Char('i') => self.launch("settings", &[]),
                 Key::Char('r') | Key::Char('s') => self.open_panel(PanelId::Start, true),
@@ -1880,6 +1881,12 @@ impl Desktop {
                 self.open_panel(PanelId::Net, true);
                 true
             }
+            Key::Other(237) if !repeat => {
+                let on = self.state.bluetooth.radio == candor_core::bluetooth::Radio::Off;
+                self.tell(ToSteward::Bluetooth(candor_core::bluetooth::Ask::Switch(on)));
+                self.open_panel(PanelId::Devices, true);
+                true
+            }
             Key::Other(113) if !repeat => self.loud(Ask::ToggleMute),
             Key::Other(114) => self.loud(Ask::Nudge(-5)),
             Key::Other(115) => self.loud(Ask::Nudge(5)),
@@ -1887,6 +1894,13 @@ impl Desktop {
                 use candor_core::sound::Key as Music;
                 self.tell(ToSteward::Music([Music::Next, Music::PlayPause, Music::Previous, Music::Stop][c as usize - 163]));
                 false // programs may know what to do with it, too
+            }
+            // Headphones say which of the two they mean, and some pause by
+            // themselves when they are taken off.
+            Key::Other(c @ (200 | 201 | 207)) if !repeat => {
+                use candor_core::sound::Key as Music;
+                self.tell(ToSteward::Music(if c == 201 { Music::Pause } else { Music::Play }));
+                false
             }
             // the crossed-out microphone on laptops
             Key::Other(248) | Key::Other(190) if !repeat => self.loud(Ask::ToggleMicMute),
@@ -2032,9 +2046,14 @@ impl Desktop {
                 let question = asking(&self.state) != asking(&s);
                 let trying = self.state.trying != s.trying;
                 self.data.net.news(&self.state.wifi, &s.wifi);
+                let asked = self.data.devices.news(&self.state.bluetooth, &s.bluetooth);
                 self.state = *s;
                 self.panel_changed(PanelId::Bar);
                 self.panel_changed(PanelId::Net);
+                self.panel_changed(PanelId::Devices);
+                if asked && !self.panels[&PanelId::Devices].open {
+                    self.open_panel(PanelId::Devices, true);
+                }
                 self.panel_changed(PanelId::Why);
                 self.sound_changed();
                 if question {
@@ -2055,6 +2074,10 @@ impl Desktop {
             FromSteward::ShowNetworks => {
                 self.open_panel(PanelId::Why, false);
                 self.open_panel(PanelId::Net, true);
+            }
+            FromSteward::ShowBluetooth => {
+                self.open_panel(PanelId::Why, false);
+                self.open_panel(PanelId::Devices, true);
             }
             FromSteward::ShowSound => {
                 self.open_panel(PanelId::Why, false);

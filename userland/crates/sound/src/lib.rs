@@ -8,6 +8,7 @@
 //! busy, and therefore never waits for anything: not for a disk, not for a
 //! program that has stopped reading.
 
+mod air;
 mod alsa;
 mod cards;
 mod client;
@@ -25,10 +26,12 @@ use cards::{Card, Way};
 use client::{about, Client};
 use device::Device;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// What programs call the one output and the one input there are.
@@ -79,6 +82,50 @@ struct Voice {
     at: usize,
 }
 
+/// Something that is connected through the air.
+struct Aired {
+    who: Air,
+    /// So that two of them can be told apart.
+    number: u32,
+    /// What the steward was asked to open the way for.
+    asked: Use,
+    since: Instant,
+    line: Option<Line>,
+    /// Not before this, after it went wrong.
+    again: Instant,
+    /// How loud it was told to be, from 0 to 127.
+    volume: Option<u8>,
+}
+
+#[derive(Clone)]
+enum Line {
+    Music(Rc<RefCell<air::Music>>),
+    Call(Rc<RefCell<air::Call>>),
+}
+
+/// The volume as headphones count it. The way back gives the same again.
+fn of_127(percent: u8) -> u8 {
+    ((percent as u32 * 127 + 50) / 100) as u8
+}
+
+impl Aired {
+    fn key(&self) -> String {
+        format!("air-{}", self.who.id)
+    }
+
+    fn way(&self, out: bool) -> Way {
+        let kind = if out { self.who.kind } else { Kind::Microphone };
+        let key = if out { self.key() } else { format!("{}/mic", self.key()) };
+        Way {
+            port: Port { key, name: self.who.name.clone(), kind, used: false, plugged: Some(true), problem: None, air: true },
+            place: cards::Place { card: u32::MAX, device: self.number, usb: false, air: true },
+            select: None,
+            // A microphone that spoils the music is the last one to pick.
+            rank: if out { 90 } else { 0 },
+        }
+    }
+}
+
 pub struct Server {
     listener: UnixListener,
     control: Option<UnixListener>,
@@ -89,6 +136,11 @@ pub struct Server {
     next: u32,
 
     cards: Vec<Card>,
+    airs: Vec<Aired>,
+    /// Which of them the microphone is needed of.
+    air_mic: Option<u32>,
+    /// Something is to be played, or was a moment ago.
+    in_use: bool,
     outputs: Vec<Way>,
     inputs: Vec<Way>,
     out_key: Option<String>,
@@ -201,6 +253,9 @@ impl Server {
             apps: vec![],
             next: 0,
             cards: vec![],
+            airs: vec![],
+            air_mic: None,
+            in_use: false,
             outputs: vec![],
             inputs: vec![],
             out_key: None,
@@ -239,7 +294,12 @@ impl Server {
 
     /// Wait for something to do, and do it.
     pub fn turn(&mut self) {
-        let wait = self.play().min(self.listen()).min(self.housekeeping());
+        self.calls();
+        let mut wait = self.play().min(self.listen());
+        if self.tune() {
+            wait = Duration::ZERO;
+        }
+        let wait = wait.min(self.housekeeping());
         let f = |fd: i32, events| libc::pollfd { fd, events, revents: 0 };
         let (i, o) = (libc::POLLIN, libc::POLLOUT);
         let mut fds = vec![
@@ -249,6 +309,8 @@ impl Server {
         ];
         let cards_at = fds.len();
         fds.extend(self.cards.iter().map(|c| f(c.ctl.fd, i)));
+        let calls_at = fds.len();
+        fds.extend(self.airs.iter().filter_map(|a| if let Some(Line::Call(c)) = &a.line { Some(f(c.borrow().fd(), i)) } else { None }));
         let clients_at = fds.len();
         let now = Instant::now();
         fds.extend(self.clients.iter().map(|c| f(if c.rest.is_some_and(|r| r > now) { -1 } else { c.wire.fd() }, i | if c.wire.waiting() > 0 { o } else { 0 })));
@@ -264,7 +326,7 @@ impl Server {
         }
         self.farewells();
         let mut look = false;
-        for (k, p) in fds[cards_at..clients_at].iter().enumerate() {
+        for (k, p) in fds[cards_at..calls_at].iter().enumerate() {
             if p.revents != 0 {
                 match self.cards[k].ctl.changes() {
                     Some(c) => look |= self.cards[k].concerns(&c),
@@ -382,6 +444,7 @@ impl Server {
         let Some(s) = &mut self.steward else { return };
         s.flush();
         let messages = s.receive::<ToSound>();
+        let mut files = std::mem::take(&mut s.brought);
         if s.closed {
             self.steward = None;
         }
@@ -398,8 +461,153 @@ impl Server {
                     }
                 }
                 ToSound::Ask(a) => self.asked(a),
+                ToSound::Air(list) => self.air(list),
+                ToSound::Line { id, what, mtu, wide, error } => {
+                    let file = if error.is_none() { files.pop_front() } else { None };
+                    self.line(&id, what, mtu, wide, file, error);
+                }
+                ToSound::AirVolume { id, volume } => self.turned(&id, volume),
             }
         }
+    }
+
+    // ---- through the air ----
+
+    /// Who is connected now.
+    fn air(&mut self, list: Vec<Air>) {
+        self.airs.retain(|a| list.iter().any(|w| w.id == a.who.id));
+        for who in list {
+            match self.airs.iter_mut().find(|a| a.who.id == who.id) {
+                Some(a) => a.who = who,
+                None => {
+                    self.next += 1;
+                    let now = Instant::now();
+                    self.airs.push(Aired { who, number: self.next, asked: Use::Nothing, since: now, line: None, again: now, volume: None });
+                }
+            }
+        }
+        self.look();
+    }
+
+    /// Ask for the way to be opened that is needed now, and for others to be
+    /// closed. True if that changes something for us.
+    fn tune(&mut self) -> bool {
+        let now = Instant::now();
+        let mut say = vec![];
+        let mut changed = false;
+        for a in &mut self.airs {
+            let playing = self.in_use && self.out_key.as_deref() == Some(&*a.key());
+            let mut want = match (self.air_mic == Some(a.number), playing) {
+                (true, _) => Use::Call,
+                (_, true) if a.who.music.is_some() => Use::Music,
+                (_, true) if a.who.mic => Use::Call,
+                _ => Use::Nothing,
+            };
+            if want == a.asked && want != Use::Nothing && a.line.is_none() && a.since.elapsed() > Duration::from_secs(12) {
+                a.again = now + Duration::from_secs(2);
+                self.trouble = Some("It is connected, but does not take any sound.".into());
+                want = Use::Nothing;
+            }
+            if want == a.asked || want != Use::Nothing && a.again > now {
+                continue;
+            }
+            (a.asked, a.since, a.line) = (want, now, None);
+            say.push(FromSound::Line { id: a.who.id.clone(), what: want });
+            if self.place.is_some_and(|p| p.air && p.device == a.number) {
+                self.out = None;
+                self.running = false;
+                self.retry = now;
+                changed = true;
+            }
+            if matches!(self.mic, Some(Device::Call(_))) {
+                self.mic = None;
+                changed = true;
+            }
+        }
+        // how loud, for those that see to it themselves
+        let v = of_127(self.volume());
+        if let Some(k) = &self.out_key {
+            for a in self.airs.iter_mut().filter(|a| a.key() == *k && a.who.own_volume && a.volume.is_some_and(|o| o != v)) {
+                a.volume = Some(v);
+                say.push(FromSound::AirVolume { id: a.who.id.clone(), volume: v });
+            }
+        }
+        if !say.is_empty() {
+            self.tell_at = now;
+        }
+        say.iter().for_each(|m| self.say(m));
+        changed
+    }
+
+    /// The way is open, or it could not be opened.
+    fn line(&mut self, id: &str, what: Use, mtu: usize, wide: bool, file: Option<std::os::fd::OwnedFd>, error: Option<String>) {
+        let Some(a) = self.airs.iter_mut().find(|a| a.who.id == id && a.asked == what) else { return };
+        let now = Instant::now();
+        let setup = a.who.music.as_ref().and_then(|m| candor_core::sbc::Setup::from_config(m));
+        a.line = match (what, file, setup) {
+            (Use::Music, Some(f), Some(s)) => Some(Line::Music(Rc::new(RefCell::new(air::Music::new(f, s, mtu, a.who.late))))),
+            (Use::Call, Some(f), _) => Some(Line::Call(Rc::new(RefCell::new(air::Call::new(f, wide))))),
+            _ => None,
+        };
+        if a.line.is_none() {
+            // not again and again, as that keeps it from doing anything else
+            (a.asked, a.again) = (Use::Nothing, now + Duration::from_secs(3));
+            self.trouble = Some(error.unwrap_or("It is connected, but does not take any sound.".into()));
+        } else {
+            self.trouble = None;
+        }
+        self.retry = now;
+        self.tell_at = now;
+    }
+
+    /// Keep calls going, whether or not anybody plays or listens this moment.
+    fn calls(&mut self) {
+        let mut over = vec![];
+        for a in &mut self.airs {
+            if let Some(Line::Call(c)) = &a.line {
+                if c.borrow_mut().pump().is_err() {
+                    over.push(a.number);
+                }
+            }
+        }
+        over.into_iter().for_each(|n| self.hung_up(n));
+    }
+
+    /// The other end closed the way.
+    fn hung_up(&mut self, number: u32) {
+        let Some(a) = self.airs.iter_mut().find(|a| a.number == number) else { return };
+        (a.line, a.asked, a.again) = (None, Use::Nothing, Instant::now() + Duration::from_secs(1));
+        let m = FromSound::Line { id: a.who.id.clone(), what: Use::Nothing };
+        if self.place.is_some_and(|p| p.air && p.device == number) {
+            self.out = None;
+            self.running = false;
+            self.retry = Instant::now() + Duration::from_millis(200);
+        }
+        if matches!(self.mic, Some(Device::Call(_))) {
+            self.mic = None;
+        }
+        self.say(&m);
+    }
+
+    /// Somebody turned the wheel on the headphones, or they have just said
+    /// how loud they are.
+    fn turned(&mut self, id: &str, v: u8) {
+        let known = |s: &Server, k: &str| s.saved.ports.get(k).copied();
+        let Some(i) = self.airs.iter().position(|a| a.who.id == id) else { return };
+        let (key, first) = (self.airs[i].key(), self.airs[i].volume.is_none());
+        let mut p = ((v as u32 * 100 + 63) / 127).min(100) as u8;
+        let muted = known(self, &key).is_some_and(|k| k.1);
+        if first {
+            // As loud as last time. Somebody new should not get a fright.
+            p = known(self, &key).map_or(p.min(40), |k| k.0);
+            self.airs[i].volume = Some(v);
+        } else {
+            self.airs[i].volume = Some(of_127(p));
+        }
+        self.saved.ports.insert(key, (p, muted && first));
+        self.save_soon();
+        self.tell_at = Instant::now();
+        self.tell(about::SINK | about::CHANGE, 0, None);
     }
 
     pub fn asked(&mut self, a: Ask) {
@@ -547,21 +755,31 @@ impl Server {
     /// See what sound hardware there is now.
     fn look(&mut self) {
         let numbers = cards::numbers();
-        self.cards.retain(|c| numbers.contains(&c.number) && c.ctl.changes().is_some());
+        self.cards.retain(|c| {
+            let there = numbers.contains(&c.number) && c.ctl.changes().is_some();
+            if !there {
+                eprintln!("card {} ({}) is gone", c.number, c.name);
+            }
+            there
+        });
         for n in numbers {
             if !self.cards.iter().any(|c| c.number == n) {
                 self.cards.extend(Card::open(n));
             }
         }
+        // Of equals, the first is taken: what is built in, and not what
+        // happened to be ready first.
+        self.cards.sort_by_key(|c| c.number);
         self.cards.iter_mut().for_each(|c| c.reread());
-        let outputs = cards::told_apart(self.cards.iter().map(|c| (c.name.as_str(), c.outputs())));
-        let inputs = cards::told_apart(self.cards.iter().map(|c| (c.name.as_str(), c.inputs())));
+        let airs = |out: bool| self.airs.iter().filter(move |a| if out { a.who.music.is_some() || a.who.mic } else { a.who.mic }).map(move |a| ("Bluetooth", vec![a.way(out)]));
+        let outputs = cards::told_apart(self.cards.iter().map(|c| (c.name.as_str(), c.outputs())).chain(airs(true)));
+        let inputs = cards::told_apart(self.cards.iter().map(|c| (c.name.as_str(), c.inputs())).chain(airs(false)));
         // Whoever plugs something in wants to use it, even if they chose
         // something else at some other time.
         if self.looked {
             let new = |old: &[Way], w: &Way| w.port.plugged == Some(true) && !old.iter().any(|o| o.port.key == w.port.key && o.port.plugged == Some(true));
-            let mut wanted: Vec<String> = outputs.iter().filter(|w| new(&self.outputs, w) && (w.port.kind.private() || w.place.usb)).map(|w| w.port.key.clone()).collect();
-            wanted.extend(inputs.iter().filter(|w| new(&self.inputs, w) && w.port.kind == Kind::Microphone).map(|w| w.port.key.clone()));
+            let mut wanted: Vec<String> = outputs.iter().filter(|w| new(&self.outputs, w) && (w.port.kind.private() || w.place.usb || w.place.air)).map(|w| w.port.key.clone()).collect();
+            wanted.extend(inputs.iter().filter(|w| new(&self.inputs, w) && w.port.kind == Kind::Microphone && !w.place.air).map(|w| w.port.key.clone()));
             wanted.iter().for_each(|k| self.prefer(k));
         }
         self.looked |= !outputs.is_empty();
@@ -605,19 +823,23 @@ impl Server {
 
     fn move_to(&mut self, key: Option<String>) {
         let was = self.told.as_ref().and_then(|s| s.output().cloned());
-        let playing = self.running && self.clients.iter().flat_map(|c| &c.playing).any(|s| !s.corked && s.loud.is_some_and(|l| l.elapsed() < Duration::from_secs(5)));
+        // (the device itself may have stopped already: Bluetooth headphones hang up before they are gone)
+        let playing = self.clients.iter().flat_map(|c| &c.playing).any(|s| !s.corked && s.loud.is_some_and(|l| l.elapsed() < Duration::from_secs(5)));
         self.out_key = key;
         let now = self.output().map(|w| w.port.clone());
+        let here = |p: &Port| self.outputs.iter().any(|w| w.port.key == p.key && w.port.plugged != Some(false)) && !self.broken.iter().any(|b| b.0 == p.key);
         match (&was, &now) {
-            // the whole bus was about to hear it
-            (Some(was), Some(now)) if was.kind.private() && !now.kind.private() && playing && !self.outputs.iter().any(|w| w.port.key == was.key && w.port.plugged != Some(false)) => {
-                self.hushed = Some(was.name.clone());
+            // The whole bus was about to hear it. Playing may fail a moment before
+            // it is known that the headphones are gone.
+            (Some(was), Some(now)) if was.kind.private() && !now.kind.private() && playing && !here(was) => {
+                let what = if was.air { format!("“{}” went away", was.name) } else { format!("{} came out", was.name) };
+                self.hushed = Some(what.clone());
                 self.gain = 0.0;
                 if let Some(d) = &mut self.out {
                     d.stop();
                 }
                 self.running = false;
-                let m = FromSound::Pulled { what: was.name.clone(), to: now.name.clone() };
+                let m = FromSound::Pulled { what, to: now.name.clone() };
                 self.say(&m);
             }
             (_, Some(now)) if now.kind.private() => self.hushed = None,
@@ -681,6 +903,7 @@ impl Server {
             }
         }
         let wanted = !rates.is_empty() || !self.voices.is_empty();
+        self.in_use = wanted || self.out.is_some();
         target = target.max(self.floor);
 
         if wanted && !self.running {
@@ -693,7 +916,12 @@ impl Server {
                 self.out = None;
             }
             if self.out.is_none() && !self.open(rate) {
-                return if self.trouble.is_some() { Duration::from_secs(1) } else { Duration::ZERO };
+                return match (&self.trouble, self.output().is_some_and(|w| w.place.air)) {
+                    (Some(_), _) => Duration::from_secs(1),
+                    // the way is being opened, and we wake up when it is
+                    (_, true) => Duration::from_millis(200),
+                    _ => Duration::ZERO,
+                };
             }
             self.gain = self.wanted_gain();
         }
@@ -741,6 +969,11 @@ impl Server {
             let left = self.out.as_ref().and_then(|d| d.queued().ok()).unwrap_or(0).saturating_sub(again);
             wait = Duration::from_secs_f64((left as f64 / rate as f64).max(0.001));
         }
+        match self.out.as_mut().map(|d| d.pump()) {
+            Some(Ok(w)) => wait = wait.min(w),
+            Some(Err(e)) => self.stumbled(&e),
+            None => {}
+        }
         self.drained();
         if !self.running && !wanted {
             // the chip can go to sleep
@@ -761,15 +994,28 @@ impl Server {
 
     fn open(&mut self, rate: u32) -> bool {
         let place = self.output().map(|w| w.place);
-        let opened = match self.keep.as_ref().and_then(|k| k.try_clone().ok()) {
-            Some(k) => Ok(Device::nowhere(rate, Some(k))),
-            None => Device::open(place, true, rate),
+        let air = place.filter(|p| p.air).and_then(|p| self.airs.iter().find(|a| a.number == p.device));
+        let opened = match (self.keep.as_ref().and_then(|k| k.try_clone().ok()), air.map(|a| a.line.clone())) {
+            (Some(k), _) => Ok(Device::nowhere(rate, Some(k))),
+            (_, Some(Some(l))) => {
+                let mut d = match l {
+                    Line::Music(m) => Device::Music(m),
+                    Line::Call(c) => Device::Call(c),
+                };
+                d.stop();
+                Ok(d)
+            }
+            (_, Some(None)) => {
+                self.place = place;
+                return false;
+            }
+            _ => Device::open(place, true, rate),
         };
         self.asked_rate = rate;
         self.place = place;
         match opened {
             Ok(d) => {
-                if place.is_some_and(|p| p.usb) {
+                if place.is_some_and(|p| p.usb || p.air) {
                     // several milliseconds at a time are under way on the wire
                     self.floor = self.floor.max(0.04);
                 }
@@ -808,6 +1054,9 @@ impl Server {
     /// pulled out.
     fn stumbled(&mut self, e: &std::io::Error) {
         self.running = false;
+        if let Some(p) = self.place.filter(|p| p.air && !matches!(e.raw_os_error(), Some(libc::EPIPE))) {
+            return self.hung_up(p.device);
+        }
         let Some(d) = &mut self.out else { return };
         match e.raw_os_error() {
             Some(libc::EPIPE) => {
@@ -824,7 +1073,14 @@ impl Server {
     }
 
     fn wanted_gain(&self) -> f32 {
-        if self.muted() || self.hushed.is_some() { 0.0 } else { strength(self.volume()) }
+        let theirs = || matches!(self.out, Some(Device::Music(_))) && self.airs.iter().any(|a| a.who.own_volume && a.volume.is_some() && Some(a.key()) == self.out_key);
+        if self.muted() || self.hushed.is_some() {
+            0.0
+        } else if theirs() {
+            1.0
+        } else {
+            strength(self.volume())
+        }
     }
 
     /// Mix this many frames and hand them over.
@@ -950,14 +1206,23 @@ impl Server {
         if !self.clients.iter().flat_map(|c| &c.recording).any(active) {
             // nobody listens, so it is off
             self.mic = None;
+            self.air_mic = None;
             return Duration::from_secs(3600);
         }
         let muted = self.mic_muted();
         let may: Vec<bool> = self.clients.iter().map(|c| self.key(&c.app).is_some_and(|k| self.program(&k).listen == Some(true))).collect();
         let real = !muted && may.iter().zip(&self.clients).any(|(m, c)| *m && c.recording.iter().any(active)) && self.keep.is_none();
+        let place = self.input().map(|w| w.place).filter(|_| real);
+        self.air_mic = place.filter(|p| p.air).map(|p| p.device);
+        // through the air it takes a moment to get there
+        let line = self.air_mic.and_then(|n| self.airs.iter().find(|a| a.number == n)).and_then(|a| if let Some(Line::Call(c)) = &a.line { Some(c.clone()) } else { None });
+        let real = real && (self.air_mic.is_none() || line.is_some());
         if self.mic.is_none() || real != self.mic_real {
-            let place = self.input().map(|w| w.place).filter(|_| real);
-            self.mic = match Device::open(place, false, 48_000) {
+            let opened = match line {
+                Some(c) => Ok(Device::Call(c)),
+                None => Device::open(place.filter(|_| real), false, 48_000),
+            };
+            self.mic = match opened {
                 Ok(d) => Some(d),
                 Err(e) => {
                     eprintln!("microphone: {e}");
@@ -965,7 +1230,7 @@ impl Server {
                 }
             };
             self.mic_real = real;
-            if let Some(Err(e)) = self.mic.as_mut().map(|m| m.start()) {
+            if let Some(Err(e)) = self.mic.as_mut().filter(|m| !matches!(m, Device::Call(_))).map(|m| m.start()) {
                 eprintln!("microphone: {e}");
             }
         }
@@ -1136,8 +1401,12 @@ impl Server {
                 }
             }
         }
+        let weak = |a: &&Aired| if let Some(Line::Music(m)) = &a.line { m.borrow_mut().weak() } else { false };
+        let phone = |a: &&Aired| a.asked == Use::Call && a.who.music.is_some() && self.out_key.as_deref() == Some(&*a.key());
         Sound {
             ready: true,
+            weak: self.airs.iter().find(weak).map(|a| a.who.name.clone()),
+            like_a_phone: self.airs.iter().find(phone).map(|a| a.who.name.clone()),
             outputs,
             inputs: list(&self.inputs, &self.in_key),
             volume: self.volume(),

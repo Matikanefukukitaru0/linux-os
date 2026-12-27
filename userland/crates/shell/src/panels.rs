@@ -2,6 +2,7 @@
 //! menu, the Why panel, notices, desktop icons and small menus.
 
 use crate::desk::{Place, Desktop, BAR};
+use candor_core::bluetooth::Ask as Look;
 use candor_core::net::WifiAsk;
 use candor_core::proto::{Act, DriveState, Entry, RunState, Span, ToSteward};
 use candor_core::settings::home;
@@ -23,6 +24,8 @@ pub enum PanelId {
     Start,
     Why,
     Net,
+    /// Bluetooth.
+    Devices,
     Sound,
     Toasts,
     /// What the volume keys show for a moment.
@@ -32,10 +35,10 @@ pub enum PanelId {
 }
 
 impl PanelId {
-    pub const TOP_DOWN: [PanelId; 9] =
-        [PanelId::Menu, PanelId::Flash, PanelId::Toasts, PanelId::Why, PanelId::Net, PanelId::Sound, PanelId::Start, PanelId::Bar, PanelId::Icons];
+    pub const TOP_DOWN: [PanelId; 10] =
+        [PanelId::Menu, PanelId::Flash, PanelId::Toasts, PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Start, PanelId::Bar, PanelId::Icons];
     /// Those that share a corner of the screen.
-    const CORNER: [PanelId; 3] = [PanelId::Why, PanelId::Net, PanelId::Sound];
+    const CORNER: [PanelId; 4] = [PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound];
 }
 
 #[derive(Default)]
@@ -88,6 +91,7 @@ pub struct Data {
     icons: Vec<Icon>,
     icon_chosen: Option<usize>,
     pub net: crate::networks::View,
+    pub devices: crate::devices::View,
     pub sound: crate::sounds::View,
     /// Since when the volume is shown, and whether it is the microphone's.
     pub flash: Option<(Instant, bool)>,
@@ -193,6 +197,10 @@ impl Desktop {
                 let h = self.data.net.want.clamp(120, room.h - 16);
                 rect(self.w - 408.min(self.w - 8), room.h - h - 8, 400.min(self.w - 16), h)
             }
+            PanelId::Devices => {
+                let h = self.data.devices.want.clamp(120, room.h - 16);
+                rect(self.w - 408.min(self.w - 8), room.h - h - 8, 400.min(self.w - 16), h)
+            }
             PanelId::Sound => {
                 let h = self.data.sound.want.clamp(120, room.h - 16);
                 rect(self.w - 408.min(self.w - 8), room.h - h - 8, 400.min(self.w - 16), h)
@@ -208,7 +216,7 @@ impl Desktop {
                 let beside = match () {
                     _ if self.w < 880 => 0,
                     _ if self.panels[&PanelId::Why].open => 468,
-                    _ if self.panels[&PanelId::Net].open || self.panels[&PanelId::Sound].open => 408,
+                    _ if [PanelId::Net, PanelId::Devices, PanelId::Sound].iter().any(|p| self.panels[p].open) => 408,
                     _ => 0,
                 };
                 rect(self.w - 398 - beside, room.h - h - 2, 390, h)
@@ -249,6 +257,10 @@ impl Desktop {
                     self.data.net = crate::networks::View::new(&self.state);
                     self.tell(ToSteward::Wifi(WifiAsk::Watch(true)));
                 }
+                PanelId::Devices => {
+                    self.data.devices = crate::devices::View::new(&self.state);
+                    self.tell(ToSteward::Bluetooth(Look::Watch(true)));
+                }
                 PanelId::Sound => {
                     self.data.sound = crate::sounds::View::new();
                     self.tell(ToSteward::Sound(Ask::Meters(true)));
@@ -267,6 +279,9 @@ impl Desktop {
         } else if id == PanelId::Net && self.panels[&id].open {
             self.data.net = Default::default(); // there may be a password in it
             self.tell(ToSteward::Wifi(WifiAsk::Watch(false)));
+        } else if id == PanelId::Devices && self.panels[&id].open {
+            self.data.devices = Default::default();
+            self.tell(ToSteward::Bluetooth(Look::Watch(false)));
         } else if id == PanelId::Sound && self.panels[&id].open {
             self.data.sound = Default::default();
             self.tell(ToSteward::Sound(Ask::Meters(false)));
@@ -298,7 +313,7 @@ impl Desktop {
 
     /// Has somebody asked for something that lies above all windows?
     pub fn panels_called(&self) -> bool {
-        self.switch.is_some() || [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Sound, PanelId::Menu].iter().any(|p| self.panels[p].open)
+        self.switch.is_some() || [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Menu].iter().any(|p| self.panels[p].open)
     }
 
     /// A film or a game that has the whole screen has the taskbar's part too.
@@ -368,6 +383,7 @@ impl Desktop {
             PanelId::Start => self.start(ui, d, out),
             PanelId::Why => self.why(ui, d, out),
             PanelId::Net => crate::networks::draw(&self.state, ui, &mut d.net, out),
+            PanelId::Devices => crate::devices::draw(&self.state, ui, &mut d.devices, out),
             PanelId::Sound => crate::sounds::draw(&self.state, ui, &mut d.sound, out),
             PanelId::Flash => crate::sounds::flash(&self.state.sound, d.flash.is_some_and(|f| f.1), ui),
             PanelId::Toasts => self.toasts(ui, d, out),
@@ -433,6 +449,13 @@ impl Desktop {
             out.push(Do::Toggle(PanelId::Net));
         }
         crate::networks::symbol(&self.state, ui, b);
+        if self.state.bluetooth.there() {
+            let b = r.cut_right(32).inset2(1, 7);
+            if bar_button(ui, "bluetooth", b, self.panels.get(&PanelId::Devices).is_some_and(|p| p.open)).click {
+                out.push(Do::Toggle(PanelId::Devices));
+            }
+            crate::devices::symbol(&self.state.bluetooth, ui, b);
+        }
         if self.settings.layouts.len() > 1 {
             let k = r.cut_right(38).inset2(2, 7);
             if bar_button(ui, "layout", k, false).click {
@@ -690,6 +713,7 @@ impl Desktop {
             App(&'a apps::AppInfo),
             Program(&'a Installed),
             Networks,
+            Devices,
             Sound,
             File(&'a Path),
             Sum(String),
@@ -705,6 +729,9 @@ impl Desktop {
         let q = d.query.trim().to_lowercase();
         if ["wi-fi", "wifi", "internet", "network", "wireless"].iter().any(|w| w.starts_with(&q)) {
             hits.push(Hit::Networks);
+        }
+        if ["bluetooth", "headphones", "headset", "keyboard", "mouse", "wireless", "pair"].iter().any(|w| w.starts_with(&q)) {
+            hits.push(Hit::Devices);
         }
         if ["sound", "volume", "audio", "speakers", "headphones", "microphone", "mute"].iter().any(|w| w.starts_with(&q)) {
             hits.push(Hit::Sound);
@@ -749,6 +776,10 @@ impl Desktop {
                         tile(&mut ui.cv, pic, "wifi", 0x3E6FB5);
                         ("Wi-Fi and internet".into(), "Join a network, or see why there is no internet".into())
                     }
+                    Hit::Devices => {
+                        tile(&mut ui.cv, pic, "bluetooth", 0x3E6FB5);
+                        ("Bluetooth".into(), "Connect headphones, a keyboard or a mouse without a cable".into())
+                    }
                     Hit::Sound => {
                         tile(&mut ui.cv, pic, "volume-2", 0x3E6FB5);
                         ("Sound and microphone".into(), "How loud, where it comes out, and why there is nothing to hear".into())
@@ -769,13 +800,14 @@ impl Desktop {
             }
         });
         if let Some(h) = go.and_then(|g| hits.get(g)) {
-            if matches!(h, Hit::Networks | Hit::Sound) {
+            if matches!(h, Hit::Networks | Hit::Devices | Hit::Sound) {
                 out.push(Do::Hide(PanelId::Start));
             }
             out.push(match h {
                 Hit::App(a) => open(a.id, &[]),
                 Hit::Program(p) => Do::Launch("program".into(), p.args(None)),
                 Hit::Networks => Do::Toggle(PanelId::Net),
+                Hit::Devices => Do::Toggle(PanelId::Devices),
                 Hit::Sound => Do::Toggle(PanelId::Sound),
                 Hit::File(p) => {
                     let (app, args) = open_file(p);

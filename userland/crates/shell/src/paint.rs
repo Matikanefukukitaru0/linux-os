@@ -74,7 +74,7 @@ impl Desktop {
         for f in &self.floats {
             self.surface(cv, &f.surf, f.at.x, f.at.y);
         }
-        for (id, shade) in [(PanelId::Start, 110), (PanelId::Why, 110), (PanelId::Net, 110), (PanelId::Sound, 110), (PanelId::Toasts, 0), (PanelId::Flash, 60), (PanelId::Menu, 90)] {
+        for (id, shade) in [(PanelId::Start, 110), (PanelId::Why, 110), (PanelId::Net, 110), (PanelId::Devices, 110), (PanelId::Sound, 110), (PanelId::Toasts, 0), (PanelId::Flash, 60), (PanelId::Menu, 90)] {
             self.panel(cv, id, shade);
         }
         self.switcher(cv);

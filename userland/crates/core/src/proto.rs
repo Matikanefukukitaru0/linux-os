@@ -4,8 +4,9 @@
 use crate::net::{Reach, Wifi, WifiAsk};
 use crate::why::{Finding, Level};
 use serde::{Deserialize, Serialize};
-use std::io::{ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::io::{ErrorKind, Write};
+use std::collections::VecDeque;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 pub const SOCKET: &str = "/run/candor/steward.sock";
@@ -33,6 +34,9 @@ pub enum Act {
     /// Something about sound, and the panel for it.
     Sound(crate::sound::Ask),
     ShowSound,
+    /// Something about Bluetooth, and the panel for it.
+    Bluetooth(crate::bluetooth::Ask),
+    ShowBluetooth,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -56,6 +60,7 @@ pub enum ToSteward {
     Sleep,
     Brightness(f32),
     Wifi(WifiAsk),
+    Bluetooth(crate::bluetooth::Ask),
     Sound(crate::sound::Ask),
     /// One of the keys for music was pressed.
     Music(crate::sound::Key),
@@ -81,6 +86,7 @@ pub enum FromSteward {
     ShowWindow(String),
     ShowNetworks,
     ShowSound,
+    ShowBluetooth,
     /// How loud everything is, while somebody wants to know.
     Meters(crate::sound::Meters),
     /// For whoever plays music.
@@ -180,6 +186,8 @@ pub struct State {
     pub wifi: Wifi,
     pub wifi_address: Option<String>,
     pub reach: Reach,
+    #[serde(default)]
+    pub bluetooth: crate::bluetooth::Bluetooth,
     /// None where the screen's brightness cannot be set.
     pub brightness: Option<f32>,
     pub sound: crate::sound::Sound,
@@ -247,6 +255,10 @@ pub struct Link {
     stream: UnixStream,
     inbox: Vec<u8>,
     outbox: Vec<u8>,
+    /// Open files to go along, and before which byte.
+    files: VecDeque<(usize, OwnedFd)>,
+    /// Those that arrived, in the order of the messages that brought them.
+    pub brought: VecDeque<OwnedFd>,
     pub closed: bool,
 }
 
@@ -258,7 +270,7 @@ impl Link {
 
     pub fn new(stream: UnixStream) -> std::io::Result<Link> {
         stream.set_nonblocking(true)?;
-        Ok(Link { stream, inbox: Vec::new(), outbox: Vec::new(), closed: false })
+        Ok(Link { stream, inbox: Vec::new(), outbox: Vec::new(), files: VecDeque::new(), brought: VecDeque::new(), closed: false })
     }
 
     pub fn fd(&self) -> RawFd {
@@ -283,11 +295,73 @@ impl Link {
         self.flush();
     }
 
+    /// A message, and an open file for the other side to use.
+    pub fn send_with<T: Serialize>(&mut self, msg: &T, file: OwnedFd) {
+        self.files.push_back((self.outbox.len(), file));
+        self.send(msg);
+    }
+
+    /// Write as much as fits. A file goes with the first byte of its message.
+    fn put(&mut self) -> std::io::Result<usize> {
+        let (file, upto) = match self.files.front() {
+            Some((0, f)) => (Some(f.as_raw_fd()), self.files.get(1).map_or(self.outbox.len(), |f| f.0)),
+            Some((n, _)) => (None, *n),
+            None => (None, self.outbox.len()),
+        };
+        let Some(file) = file else { return self.stream.write(&self.outbox[..upto]) };
+        let mut iov = libc::iovec { iov_base: self.outbox.as_mut_ptr().cast(), iov_len: upto };
+        let mut control = [0u64; 4];
+        let n = unsafe {
+            let mut h: libc::msghdr = std::mem::zeroed();
+            (h.msg_iov, h.msg_iovlen) = (&mut iov, 1);
+            (h.msg_control, h.msg_controllen) = (control.as_mut_ptr().cast(), libc::CMSG_SPACE(4) as _);
+            let c = libc::CMSG_FIRSTHDR(&h);
+            ((*c).cmsg_level, (*c).cmsg_type, (*c).cmsg_len) = (libc::SOL_SOCKET, libc::SCM_RIGHTS, libc::CMSG_LEN(4) as _);
+            libc::CMSG_DATA(c).cast::<i32>().write_unaligned(file);
+            libc::sendmsg(self.stream.as_raw_fd(), &h, libc::MSG_NOSIGNAL)
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        self.files.pop_front();
+        Ok(n as usize)
+    }
+
+    /// Read some, and take what files come with it.
+    fn take(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        let mut control = [0u64; 32];
+        unsafe {
+            let mut h: libc::msghdr = std::mem::zeroed();
+            (h.msg_iov, h.msg_iovlen) = (&mut iov, 1);
+            (h.msg_control, h.msg_controllen) = (control.as_mut_ptr().cast(), std::mem::size_of_val(&control) as _);
+            let n = libc::recvmsg(self.stream.as_raw_fd(), &mut h, libc::MSG_CMSG_CLOEXEC);
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut c = libc::CMSG_FIRSTHDR(&h);
+            while !c.is_null() {
+                if ((*c).cmsg_level, (*c).cmsg_type) == (libc::SOL_SOCKET, libc::SCM_RIGHTS) {
+                    let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / 4;
+                    let from = libc::CMSG_DATA(c).cast::<i32>();
+                    self.brought.extend((0..count).map(|i| OwnedFd::from_raw_fd(from.add(i).read_unaligned())));
+                }
+                c = libc::CMSG_NXTHDR(&h, c);
+            }
+            // nobody asked for them, so they must not pile up either
+            self.brought.truncate(16);
+            Ok(n as usize)
+        }
+    }
+
     pub fn flush(&mut self) {
         while !self.outbox.is_empty() {
-            match self.stream.write(&self.outbox) {
+            match self.put() {
                 Ok(0) => return self.closed = true,
-                Ok(n) => drop(self.outbox.drain(..n)),
+                Ok(n) => {
+                    self.outbox.drain(..n);
+                    self.files.iter_mut().for_each(|f| f.0 -= n);
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => return self.closed = true,
@@ -300,7 +374,7 @@ impl Link {
     pub fn receive<T: for<'a> Deserialize<'a>>(&mut self) -> Vec<T> {
         let mut buf = [0u8; 16384];
         loop {
-            match self.stream.read(&mut buf) {
+            match self.take(&mut buf) {
                 Ok(0) => {
                     self.closed = true;
                     break;
@@ -327,6 +401,28 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_go_along_with_their_message() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (mut a, mut b) = (Link::new(a).unwrap(), Link::new(b).unwrap());
+        // more than fits at once, so that the file has to wait its turn
+        let long = "x".repeat(600_000);
+        a.send(&ToSteward::Do(Act::Pause(long.clone())));
+        for word in [&b"one"[..], b"two"] {
+            let (mut w, r) = std::io::pipe().map(|(r, w)| (w, r)).unwrap();
+            w.write_all(word).unwrap();
+            a.send_with(&ToSteward::Watch, r.into());
+        }
+        let mut got: Vec<ToSteward> = vec![];
+        while got.len() < 3 {
+            got.extend(b.receive());
+            a.flush();
+        }
+        assert!(matches!(&got[0], ToSteward::Do(Act::Pause(x)) if *x == long));
+        let words: Vec<String> = b.brought.drain(..).map(|f| std::io::read_to_string(std::fs::File::from(f)).unwrap()).collect();
+        assert_eq!(words, ["one", "two"]);
+    }
 
     #[test]
     fn messages_cross_and_junk_is_skipped() {

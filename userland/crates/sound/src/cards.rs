@@ -12,6 +12,8 @@ pub struct Place {
     pub card: u32,
     pub device: u32,
     pub usb: bool,
+    /// Not a card at all: `device` says which of those connected by Bluetooth.
+    pub air: bool,
 }
 
 /// A port, and what it takes to use it.
@@ -208,8 +210,8 @@ impl Card {
 
     pub fn outputs(&self) -> Vec<Way> {
         let mut out = vec![];
-        let port = |what: &str, name: String, kind, plugged| Port { key: format!("{}/{what}", self.key), name, kind, used: false, plugged, problem: None };
-        let place = |device| Place { card: self.number, device, usb: self.usb };
+        let port = |what: &str, name: String, kind, plugged| Port { key: format!("{}/{what}", self.key), name, kind, used: false, plugged, problem: None, air: false };
+        let place = |device| Place { card: self.number, device, usb: self.usb, air: false };
         let mut plain = false;
         for (device, name) in &self.play {
             let n = name.to_lowercase();
@@ -273,8 +275,8 @@ impl Card {
 
     pub fn inputs(&self) -> Vec<Way> {
         let Some((device, _)) = self.record.iter().find(|d| !d.1.to_lowercase().contains("digital")) else { return vec![] };
-        let place = Place { card: self.number, device: *device, usb: self.usb };
-        let port = |what: &str, name: String, kind, plugged| Port { key: format!("{}/in-{what}", self.key), name, kind, used: false, plugged, problem: None };
+        let place = Place { card: self.number, device: *device, usb: self.usb, air: false };
+        let port = |what: &str, name: String, kind, plugged| Port { key: format!("{}/in-{what}", self.key), name, kind, used: false, plugged, problem: None, air: false };
         if self.usb {
             return vec![Way { port: port("usb", self.name.clone(), Kind::Microphone, Some(true)), place, select: None, rank: 60 }];
         }
@@ -340,8 +342,8 @@ mod tests {
     #[test]
     fn two_of_a_name_are_told_apart() {
         let way = |name: &str| Way {
-            port: Port { key: name.into(), name: name.into(), kind: Kind::Speakers, used: false, plugged: None, problem: None },
-            place: Place { card: 0, device: 0, usb: false },
+            port: Port { key: name.into(), name: name.into(), kind: Kind::Speakers, used: false, plugged: None, problem: None, air: false },
+            place: Place { card: 0, device: 0, usb: false, air: false },
             select: None,
             rank: 1,
         };

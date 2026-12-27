@@ -2,13 +2,20 @@
 //! Programs that play a film need a clock that ticks even on a PC without
 //! any sound hardware, and so do tests.
 
+use crate::air::{Call, Music};
 use crate::alsa::Pcm;
 use crate::cards::Place;
+use std::cell::RefCell;
 use std::io::{Result, Write};
-use std::time::Instant;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 pub enum Device {
     Real(Pcm),
+    /// Headphones that are connected through the air, for music or for a call.
+    /// The connection outlives the device.
+    Music(Rc<RefCell<Music>>),
+    Call(Rc<RefCell<Call>>),
     /// Takes what it is given and forgets it, at the right speed.
     Nowhere { rate: u32, began: Instant, moved: u64, keep: Option<std::fs::File> },
 }
@@ -35,6 +42,8 @@ impl Device {
     pub fn rate(&self) -> u32 {
         match self {
             Real(p) => p.rate,
+            Self::Music(m) => m.borrow().rate(),
+            Self::Call(c) => c.borrow().rate(),
             Nowhere { rate, .. } => *rate,
         }
     }
@@ -43,13 +52,21 @@ impl Device {
     pub fn buffer(&self) -> usize {
         match self {
             Real(p) => p.buffer,
-            Nowhere { rate, .. } => *rate as usize / 2,
+            _ => self.rate() as usize / 2,
         }
     }
 
     pub fn start(&mut self) -> Result<()> {
         match self {
             Real(p) => p.start(),
+            Self::Music(m) => {
+                m.borrow_mut().start();
+                Ok(())
+            }
+            Self::Call(c) => {
+                c.borrow_mut().start();
+                Ok(())
+            }
             Nowhere { began, .. } => {
                 *began = Instant::now();
                 Ok(())
@@ -61,6 +78,8 @@ impl Device {
     pub fn stop(&mut self) {
         match self {
             Real(p) => p.stop(),
+            Self::Music(m) => m.borrow_mut().stop(),
+            Self::Call(c) => c.borrow_mut().stop(),
             Nowhere { moved, .. } => *moved = 0,
         }
     }
@@ -69,6 +88,8 @@ impl Device {
     pub fn queued(&self) -> Result<usize> {
         match self {
             Real(p) => p.queued(),
+            Self::Music(m) => m.borrow().queued(),
+            Self::Call(c) => c.borrow().queued(),
             Nowhere { rate, began, moved, .. } => {
                 moved.checked_sub(since(began, *rate)).map(|n| n as usize).ok_or(std::io::Error::from_raw_os_error(libc::EPIPE))
             }
@@ -78,6 +99,7 @@ impl Device {
     pub fn delay(&self) -> usize {
         match self {
             Real(p) => p.delay(),
+            Self::Music(m) => m.borrow().delay(),
             _ => self.queued().unwrap_or(0),
         }
     }
@@ -85,6 +107,14 @@ impl Device {
     pub fn write(&mut self, pairs: &[f32]) -> Result<()> {
         match self {
             Real(p) => p.write(pairs),
+            Self::Music(m) => {
+                m.borrow_mut().write(pairs);
+                Ok(())
+            }
+            Self::Call(c) => {
+                c.borrow_mut().write(pairs);
+                Ok(())
+            }
             Nowhere { moved, keep, .. } => {
                 *moved += (pairs.len() / 2) as u64;
                 if let Some(f) = keep {
@@ -96,8 +126,21 @@ impl Device {
         }
     }
 
+    /// Hand over what is due, where somebody has to. Returns when to come back.
+    pub fn pump(&mut self) -> Result<Duration> {
+        match self {
+            Self::Music(m) => m.borrow_mut().pump(),
+            _ => Ok(Duration::from_secs(3600)),
+        }
+    }
+
     pub fn read(&mut self, out: &mut Vec<f32>) -> Result<()> {
         match self {
+            Self::Music(_) => Ok(()),
+            Self::Call(c) => {
+                c.borrow_mut().read(out);
+                Ok(())
+            }
             Real(p) => {
                 // asking first is what notices that it has stopped
                 p.queued()?;

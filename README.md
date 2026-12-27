@@ -5,7 +5,7 @@
 Candor is a Linux distribution made from scratch: its own desktop, its own system
 service, its own apps and installer, on top of the plain Linux kernel. It uses no
 other distribution's packages. It looks and works like Windows where that helps,
-fits on a 129 MB image (46 MB of that are the makers' files for Wi-Fi cards, and about 53 MB
+fits on a 152 MB image (62 MB of that are the makers' files for Wi-Fi cards and Bluetooth adapters, and about 57 MB
 libraries for programs you download, half of it for 3D graphics), and uses about 30 MB of
 memory at the desktop.
 
@@ -91,6 +91,25 @@ Click the speaker in the taskbar, use the volume keys, or turn the wheel over it
 **Music** plays MP3, FLAC, Ogg Vorbis, WAV, AIFF and M4A, a folder at a time and without gaps.
 
 ![Why there is no sound](docs/silent.png)
+
+### And Bluetooth
+
+Headphones, speakers, keyboards and mice without a cable. Click the Bluetooth symbol in the taskbar (PCs without Bluetooth
+have none), or press Windows+K, and click what you want to connect. "Could not connect" is not an answer there:
+
+- Candor says **why something does not connect**, and what to do: it is not in pairing mode, it is busy with your phone, or it
+  has forgotten this PC since. How to put it into pairing mode, which most attempts fail at, is written below the list.
+- The list only shows what has a name. A phone in it is told apart from headphones, with the reason why connecting it would be of no use.
+- **Why do my headphones suddenly sound like a telephone?** Because a program listens through their microphone, and Bluetooth cannot do that and
+  good sound at once. Candor says which program it is, and offers the other microphone. It never picks the one on the headphones by itself
+  if the PC has another.
+- If your headphones run empty on the bus, the speakers stay quiet until you say otherwise.
+- It shows how full the batteries are, if the device tells, and warns before the mouse stops in the middle of something.
+- If the only mouse is a Bluetooth mouse, it asks before you switch Bluetooth off.
+
+![Headphones that sound like a telephone, explained](docs/bluetooth.png)
+
+The buttons and the volume on the headphones work as well. In a terminal, `bluetooth` does the same.
 
 ### And a browser
 
@@ -187,7 +206,7 @@ and about 90 libraries as well. Single steps work too, for example
 
 This is a first version, and it would be odd for it to hide its limits.
 
-- **Sound** comes from the sockets and speakers of the PC, from monitors, and from USB. There is no Bluetooth. The built-in speakers and
+- **Sound** comes from the sockets and speakers of the PC, from monitors, from USB and from Bluetooth. The built-in speakers and
   microphones of many laptops made since about 2019 need extra files from their makers, and stay silent; Candor says so. Sound goes to one
   place at a time, in stereo. The Music app does not play Opus and Windows Media files, and there is no video player yet. Browsers play films.
 - **3D graphics** (OpenGL) come from the graphics chip only on PCs with Intel graphics from about 2007
@@ -202,6 +221,9 @@ This is a first version, and it would be odd for it to hide its limits.
   Ralink and some from Broadcom and Marvell, but has only been tested with simulated radios so far. Not
   supported: many Broadcom cards in older laptops and Macs, company and university logins
   (802.1X), and WEP. Signing in on a network's web page needs Firefox, so get it at home first.
+- **Bluetooth** has only been tested with an imitated adapter and imitated devices so far. Music travels as SBC, which every pair of headphones
+  understands, and not in the finer ways that some know besides (AAC, aptX, LDAC, LE Audio). Phones, printers, game controllers and
+  sending files are not supported.
 - **AMD and Nvidia graphics** use the plain picture the firmware sets up, at one
   resolution and without sleep. Intel graphics have a real driver.
 - **One screen**, one user, no login password. Do not use it for secrets on a PC
@@ -217,6 +239,6 @@ and the sources for the problems above.
 ## Licence
 
 GPL-3.0-or-later, except the kernel patch (GPL-2.0, as the kernel). Fonts and
-icons have their own free licences, in `userland/assets`. The files that Wi-Fi cards
+icons have their own free licences, in `userland/assets`. The files that Wi-Fi cards and Bluetooth adapters
 need (firmware) are their makers' and mostly not free software: they may be passed on, but come
 without source code. Their licences are in the image, in `/usr/share/licences/firmware`.

@@ -22,6 +22,15 @@ pub fn set(path: &str, value: &str) -> bool {
     std::fs::write(path, value).is_ok()
 }
 
+/// Load drivers, by their names or by those of the devices they are for.
+pub fn modprobe(what: &[impl AsRef<std::ffi::OsStr>]) {
+    let mut c = std::process::Command::new("/bin/busybox");
+    let none = std::process::Stdio::null;
+    c.args(["modprobe", "-q", "-a"]).args(what).stdin(none()).stdout(none()).stderr(none());
+    // the main thread may have collected it already, which is as good
+    let _ = c.spawn().map(|mut p| p.wait());
+}
+
 pub fn chown(path: &str, id: u32) {
     unsafe { libc::chown(c(path).as_ptr(), id, id) };
 }

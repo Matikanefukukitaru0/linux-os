@@ -2,15 +2,15 @@
 """Tests Candor as a whole, on PCs inside QEMU. Build with a root shell first:
 
     CANDOR_CMDLINE="console=ttyS0 candor.serial" ./build.sh userland image iso
-    ./build.sh testtools         an access point for the Wi-Fi tests
+    ./build.sh testtools         an access point for the Wi-Fi tests, and the air between Bluetooth devices
     tests/run.py                 all tests, two at a time
     tests/run.py stick nap       only these
     tests/run.py -j1 --keep DIR  one at a time, screenshots kept in DIR
 
 Each test runs in a process of its own and takes about a minute at most, even
 without hardware help. Needs qemu-system-x86, qemu-system-gui,
-qemu-system-modules-opengl, xvfb, imagemagick, ovmf, dosfstools, exfatprogs, mtools
-and e2fsprogs."""
+qemu-system-modules-opengl, xvfb, imagemagick, ovmf, dosfstools, exfatprogs, mtools,
+e2fsprogs and python3-cryptography."""
 import array, glob, json, math, os, re, shutil, struct, subprocess, sys, tempfile, time, wave, zipfile, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -109,6 +109,8 @@ def install(uefi):
     with start(memory=1024, uefi=uefi, vars_file=vf, disks=[d], usb_iso=uefi) as v:
         v.sh('echo "bring me along" > /home/you/Documents/note.txt; chown 1000:1000 /home/you/Documents/note.txt')
         v.sh("""umask 077; echo '{"networks":[{"id":"486f6d65","lock":"Password","password":"correct horse"}]}' > /data/wifi.json""")
+        # as if headphones had been paired while trying it
+        v.sh("umask 077; mkdir -p /data/lib/bluetooth/00:11/22:33; echo '[LinkKey]' > /data/lib/bluetooth/00:11/22:33/info; chown -R 902:902 /data/lib/bluetooth; chmod 755 /data/lib")
         v.open("install")
         shot(v, "install")
         v.click(845, 525)
@@ -128,6 +130,8 @@ def install(uefi):
         assert v.sh("cat /home/you/Documents/note.txt") == "bring me along"
         assert "ext4" in v.sh("mount | grep /home")
         assert "correct horse" in v.sh("cat /data/wifi.json") and v.sh("stat -c '%a %u' /data/wifi.json") == "600 0"
+        assert "LinkKey" in v.sh("cat /data/lib/bluetooth/*/*/info")
+        assert v.sh("stat -c '%a %u' /data/lib /data/lib/bluetooth /data/lib/bluetooth/*/*/info").split("\n") == ["755 0", "700 902", "600 902"]
     return d
 
 
@@ -960,14 +964,14 @@ def seconds_heard(name):
 class Sounding:
     """A PC with a sound chip and a USB socket for another one, whose sound is written down."""
 
-    def __init__(self, files, chip="hda-duplex", **k):
+    def __init__(self, files, chip="hda-duplex", extra=(), **k):
         """`files` puts what the PC shall find on a disk into a folder."""
         d = f"{WORK}/songs"
         os.makedirs(d)
         files(d)
         subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", d, f"{d}.img", "24M"], check=True)
         out = lambda n: ["-audiodev", f"wav,id={n},path={WORK}/{n}.wav,out.frequency=48000"]
-        self.v = v = start(disks=[f"{d}.img"], extra=[*out("chip"), *out("usb"), "-device", "intel-hda", "-device", f"{chip},audiodev=chip"], **k)
+        self.v = v = start(disks=[f"{d}.img"], extra=[*out("chip"), *out("usb"), "-device", "intel-hda", "-device", f"{chip},audiodev=chip", *extra], **k)
         v.sh("mkdir -p /run/songs; mount -o ro /dev/sda /run/songs")
 
     def __enter__(self):
@@ -1066,7 +1070,7 @@ def sound_plays():
         time.sleep(1)
         usb_sound(v, False)
         s = sound(v, out_of("Speakers"))
-        assert s["hushed"] == "Loud Headphones", s
+        assert s["hushed"] == "Loud Headphones came out", s
         time.sleep(1.5)
         shot(v, "sound-pulled")
         was = seconds_heard("chip")
@@ -1125,15 +1129,19 @@ int main(int n, char **v) {
 """
 
 
+def small_program(d, name, source, libs):
+    env = {**os.environ, "PATH": f"{OUT}/tools/gcc/bin:{os.environ['PATH']}"}
+    with open(f"{WORK}/{name}.c", "w") as f:
+        f.write(source)
+    subprocess.run(["x86_64-candor-linux-gnu-gcc", "-w", "-o", f"{d}/{name}", f"{WORK}/{name}.c", *libs], check=True, env=env)
+
+
 @test
 def sound_listens():
     """A program hears silence until it may use the microphone; none gets past the question; every noise has a name."""
     def files(d):
-        env = {**os.environ, "PATH": f"{OUT}/tools/gcc/bin:{os.environ['PATH']}"}
         for name, source, libs in (("ears", ASKS, ["-lpulse-simple", "-lpulse"]), ("beeps", BEEPS, ["-lasound", "-lm"])):
-            with open(f"{WORK}/{name}.c", "w") as f:
-                f.write(source)
-            subprocess.run(["x86_64-candor-linux-gnu-gcc", "-w", "-o", f"{d}/{name}", f"{WORK}/{name}.c", *libs], check=True, env=env)
+            small_program(d, name, source, libs)
         shutil.copy(glob.glob(f"{OUT}/modules/lib/modules/*/kernel/sound/drivers/snd-aloop.ko")[0], d)
     with Sounding(files) as v:
         home = "/home/you"
@@ -1639,6 +1647,290 @@ def wifi_cards():
         pretend("8086", "iwlwifi")
         r = said(v, lambda w: why(w) and "Intel" in why(w), 25)["radio"]["Unusable"]
         assert "did not start" in r and "driver iwlwifi" in r, r
+
+
+# ---- Bluetooth ----
+
+class Nearby(Sounding):
+    """A PC with a Bluetooth adapter in its USB socket, and a room around it for
+    devices that Bumble plays. Between them is the emulator that comes with BlueZ."""
+
+    def __init__(self, files=lambda d: None):
+        sys.path[:0] = [f"{os.path.dirname(os.path.abspath(__file__))}/bluetooth", *glob.glob(f"{OUT}/src/bumble-*"), *glob.glob(f"{OUT}/src/pyee-*")]
+        import sbc, things
+        self.sbc, self.things, usb = sbc, things, f"{WORK}/usb"
+        super().__init__(files, extra=["-chardev", f"socket,id=bt,path={usb},server=on,wait=off", "-device", "usb-redir,chardev=bt,bus=usb.0,id=adapter"])
+        self.room = things.Room(WORK, f"{OUT}/air", usb)
+        self.do = self.room.do
+        assert self.v.state()["bluetooth"]["radio"] == "None"
+        self.room.plug()
+        self.said(lambda b: b["radio"] == "On", 20)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, error, *e):
+        if error and self.room.dongle:
+            d = self.room.dongle
+            print(f"voices: alt {d.alt}, speaking {d.speaking}, {len(d.voice_in)} bytes wait for the PC, {len(d.voice_out)} for the air; isochronous packets from the PC: {d.voices}")
+            print(self.v.sh("tail -20 /run/log/sound*; tail -10 /run/log/bluetooth.log; dmesg | tail -8; sound"))
+            print("The last words between the PC and its adapter:")
+            print("\n".join(f"{t % 1000:.3f} {who} {what}" for t, who, what in [p for p in self.room.dongle.past if not p[2].startswith("1305")][-60:]))
+        return super().__exit__(error, *e)
+
+    def said(self, what, seconds=30):
+        """Wait until the Bluetooth state is like this."""
+        r = wait(lambda: (b := self.v.state()["bluetooth"]) and what(b) and b, seconds)
+        assert r, json.dumps(self.v.state()["bluetooth"]) + "\n" + self.v.sh("tail -40 /run/log/bluetooth.log; dmesg | tail -5")
+        return r
+
+    def on(self, thing, yes=True, seconds=20):
+        return self.said(lambda b: [d for d in b["devices"] if d["name"] == thing.name and d["connected"] == yes], seconds)
+
+    def connect(self, thing):
+        out = self.v.sh(f"bluetooth connect '{thing.name}'", 80)
+        assert "is connected" in out, out + self.v.sh("tail -20 /run/log/bluetooth.log")
+
+    def pc(self):
+        from bumble.hci import Address
+        return Address("00:AA:01:00:00:42", Address.PUBLIC_DEVICE_ADDRESS)
+
+
+def near(b):
+    return [d["name"] for d in b["devices"]]
+
+
+@test
+def bluetooth_headphones():
+    """Pairs a headset with the mouse, plays without gaps, listens to its buttons and its wheel, and does not go on aloud when it is gone."""
+    def files(d):
+        tone(f"{d}/3.wav", 441, 60)
+    with Nearby(files) as n:
+        v, room, T = n.v, n.room, n.things
+        assert v.sh("pidof bluetoothd") == "", "the service runs though nobody needs it"
+        ears = room.add(T.Ears("Aria 5", mic=True, kind=T.HEADSET, battery=80))
+        room.add(T.Thing("Robin's phone", T.PHONE))
+        room.add(T.Thing("", T.PHONE))
+        v.click(1183, 745)
+        b = n.said(lambda b: len(near(b)) > 1)
+        assert near(b) == ["Aria 5", "Robin's phone"], near(b)
+        time.sleep(0.8)
+        shot(v, "bluetooth-found")
+        v.click(1150, 333)
+        time.sleep(0.6)
+        v.click(1268, 371)
+        n.on(ears)
+        n.said(lambda b: b["devices"][0]["battery"] == 80, 10)
+        time.sleep(0.5)
+        shot(v, "bluetooth-connected")
+        v.keys("esc")
+        s = sound(v, out_of("Aria 5"))
+        assert any(i["used"] and "Aria" not in i["name"] for i in s["inputs"]), "took the bad microphone of the headset though there is another"
+        # what listens to strangers has few rights, and what it remembers is for nobody else
+        status = v.sh("cat /proc/$(pidof bluetoothd)/status")
+        assert re.search(r"Uid:\s+902\s+902\s+902", status) and re.search(r"CapEff:\s+0000000000001400", status) and "NoNewPrivs:\t1" in status, status
+        assert v.sh("setuidgid you ls /data/lib/bluetooth 2>&1").endswith("Permission denied")
+        assert "handsfree" not in v.sh("setuidgid you ls /run/bluetooth 2>&1")
+
+        v.sh("cp /run/songs/3.wav /home/you/; chown 1000:1000 /home/you/3.wav; open /home/you/3.wav")
+        assert wait(lambda: ears.packets > 200, 20), (ears.packets, ears.log, v.sh("sound"))
+        # the wheel on it, and the keys here, turn the same thing
+        n.do(ears.turn(100))
+        sound(v, lambda s: 77 <= s["volume"] <= 80)
+        ears.log.clear()
+        v.keys("volumeup")
+        assert wait(lambda: any(w.startswith("volume 1") for _, w in ears.log), 5), ears.log
+        for key, there in (("PAUSE", False), ("PLAY", True)):
+            time.sleep(1)
+            n.do(ears.press(key))
+            assert wait(lambda: ears.playing == there, 10), (key, ears.log)
+        del ears.music[:]
+        time.sleep(6)
+        music = bytes(ears.music)
+        assert ears.lost == 0, f"{ears.lost} packets were lost"
+
+        # nobody wants the whole bus to hear it
+        n.do(ears.off())
+        n.on(ears, False)
+        s = sound(v, lambda s: s["hushed"])
+        assert "Aria 5" in s["hushed"] and out_of("Speakers")(s), s
+        time.sleep(1.5)
+        shot(v, "bluetooth-gone")
+        assert not heard("chip"), "went on aloud"
+        n.do(ears.around(True))
+        n.connect(ears)
+        sound(v, lambda s: not s["hushed"] and out_of("Aria 5")(s))
+        assert wait(lambda: ears.playing, 10), ears.log
+
+        # the adapter is pulled out, and put back
+        room.pull()
+        n.said(lambda b: b["radio"] == "None" and not b["devices"], 10)
+        assert wait(lambda: not v.sh("pidof bluetoothd"), 10)
+        assert out_of("Speakers")(v.state()["sound"])
+        samples, rate, bad = n.sbc.unpack(music[:len(music) // 119 * 119])
+        hz, strength, hole = n.sbc.about(samples, rate)
+        assert bad == 0 and len(samples) / rate > 5 and abs(hz - 441) < 1 and hole < 2, (len(samples) / rate, bad, hz, strength, hole)
+
+
+@test
+def bluetooth_listens():
+    """The microphone of a headset, in both of the ways that there are, and what that does to its sound."""
+    def files(d):
+        small_program(d, "ears", ASKS, ["-lpulse-simple", "-lpulse"])
+        tone(f"{d}/3.wav", 441, 60)
+    with Nearby(files) as n:
+        v, room, T = n.v, n.room, n.things
+        home = "/home/you"
+        wide = room.add(T.Ears("Aria 5", mic=True, kind=T.HEADSET))
+        old = room.add(T.Ears("Old Faithful", mic=True, kind=T.HEADSET, wide=False))
+        n.connect(wide)
+        v.sh(f"cp /run/songs/ears /run/songs/3.wav {home}/; chown 1000:1000 {home}/*; open {home}/3.wav")
+        assert wait(lambda: wide.packets > 50, 20), wide.log
+        v.sh(f"open {home}/ears")
+        assert wait(lambda: any(a["name"] == "ears" and a["open"] for a in v.state()["apps"]), 15), v.state()["apps"]
+        time.sleep(1)
+        v.keys("ret")
+        sound(v, lambda s: s["listening"])
+        v.sh("sound ears listen")
+        sound(v, lambda s: s["listening"][0]["allowed"])
+        time.sleep(1)
+        assert wide.call is None and not v.state()["sound"]["like_a_phone"], "makes the music worse without need"
+        levels = lambda: [tuple(map(int, l.split())) for l in v.sh(f"tail -n +2 {home}/heard.txt").split("\n") if l]
+        voices = {}
+        for ears, spare in ((wide, 20), (old, 20)):
+            if ears is old:
+                n.connect(ears)
+            del ears.voice[:]
+            v.sh(f"sound use '{ears.name}'; sound use '{ears.name}'")
+            s = sound(v, lambda s: s["like_a_phone"] == ears.name and any(i["used"] and i["name"] == ears.name for i in s["inputs"]), spare)
+            count = len(levels()) + 4
+            assert wait(lambda: len(levels()) >= count, 20), levels()[-5:]
+            since = time.time()
+            assert wait(lambda: len(levels()) >= count + 10, 20), levels()[-5:]
+            # ten halves of a second
+            assert 3.5 < time.time() - since < 6.5, (ears.name, time.time() - since)
+            got = levels()[count:]
+            # Every few seconds, QEMU throws some milliseconds of the voice away ("bufpq overflow" with
+            # debug=4 for usb-redir), which clicks. Measured: every strange piece came right after that.
+            assert sum(most > 3000 and abs(hz - 500) <= 6 for most, hz in got) >= len(got) - 2, (ears.name, got)
+            assert wait(lambda: len(ears.voice) > 100000, 20), len(ears.voice)
+            voices[ears.name] = bytes(ears.voice[-80000:])
+            if ears is wide:
+                v.click(1253, 745)
+                time.sleep(1)
+                shot(v, "bluetooth-telephone")
+                v.keys("esc")
+        # back to good sound as soon as nobody listens
+        v.sh("sound ears deaf")
+        assert wait(lambda: old.call is None and old.playing, 15), (old.log, v.sh("sound"))
+        assert not v.state()["sound"]["like_a_phone"]
+
+        packed, wrong = n.sbc.voice(voices["Aria 5"])
+        samples, rate, bad = n.sbc.unpack(packed)
+        hz, strength, hole = n.sbc.about(samples, rate)
+        # (what does not arrive is not answered, so the same milliseconds are missing here)
+        assert wrong <= 60 and bad == 0 and rate == 16000 and abs(hz - 441) < 2 and hole < 12, (wrong, bad, rate, hz, strength, hole)
+        plain = voices["Old Faithful"]
+        hz, strength, hole = n.sbc.about(struct.unpack(f"<{len(plain) // 2}h", plain), 8000)
+        assert abs(hz - 441) < 2 and hole < 12, (hz, strength, hole)
+
+
+H, E, L, O, SPACE = 0x0B, 0x08, 0x0F, 0x12, 0x2C
+
+
+@test
+def bluetooth_hands():
+    """A keyboard with its code typed wrong and right, a modern mouse, what comes back by itself, and nobody who locks themselves out."""
+    with Nearby() as n:
+        v, room, T = n.v, n.room, n.things
+        keys, mouse = room.add(T.Hands("Type One")), room.add(T.LowMouse("Swift"))
+        phone = room.add(T.Thing("Robin's phone", T.PHONE))
+        v.sh("(bluetooth connect 'Type One' > /tmp/said 2>&1; echo over >> /tmp/said) &")
+        code = lambda: n.said(lambda b: b["question"], 30)["question"]["Type"]["code"]
+        assert code() == "427093"
+        time.sleep(0.8)
+        shot(v, "bluetooth-code")
+        n.do(keys.type_code(room.dongle, "111111"))
+        n.said(lambda b: b["failed"] and b["failed"]["why"] == "WrongCode")
+        assert wait(lambda: "over" in v.sh("cat /tmp/said"), 10) and "did not agree" in v.sh("cat /tmp/said"), v.sh("cat /tmp/said")
+        v.keys("esc")
+        v.sh("(bluetooth connect 'Type One' > /tmp/said 2>&1; echo over >> /tmp/said) &")
+        n.do(keys.type_code(room.dongle, code()))
+        n.on(keys)
+        v.keys("esc")
+        n.connect(mouse)
+        n.said(lambda b: [d for d in b["devices"] if d["name"] == "Swift" and d["battery"] == 66], 10)
+        out = v.sh("bluetooth connect \"Robin's phone\"", 60)
+        assert "cannot do anything with a phone" in out, out
+
+        v.sh("echo > /home/you/a.txt; chown 1000:1000 /home/you/a.txt; open /home/you/a.txt")
+        assert wait(lambda: any(a["open"] and a["front"] for a in v.state()["apps"]), 15)
+        time.sleep(1)
+        def types(what=(H, E, L, L, O)):
+            n.do(keys.type(what))
+            time.sleep(0.3)
+            v.keys("ctrl", "s")
+            time.sleep(1)
+            return v.sh("cat /home/you/a.txt")
+        assert types() == "hello"
+        # switched off and on, and after the service fell over
+        for how in ("off", "crash"):
+            if how == "off":
+                n.do(keys.off())
+                n.do(mouse.off())
+            else:
+                v.sh("kill -9 $(pidof bluetoothd)")
+            n.on(keys, False)
+            n.on(mouse, False)
+            n.said(lambda b: b["radio"] == "On", 15)
+            assert wait(lambda: not keys.link and not mouse.link, 20), "the devices were not hung up on"
+            n.do(mouse.around(True, False))
+            n.do(keys.wake(n.pc()))
+            n.on(mouse)
+            n.on(keys)
+            time.sleep(0.5)
+        assert types() == "hellohello", v.sh("cat /home/you/a.txt")
+
+        # now this mouse is the only one, and it does the clicking
+        v.sh("echo -n serio1 > /sys/bus/serio/drivers/psmouse/unbind; cd /sys/bus/usb/drivers/usbhid; for i in *:1.0; do echo -n $i > unbind; done")
+        def click(x, y):
+            for _ in range(12):
+                n.do(mouse.move(120, 120))  # into the corner
+            px, py = 1359.0, 767.0
+            while abs(px - x) > 6 or abs(py - y) > 6:
+                dx, dy = (0 if abs(d) <= 6 else max(-14, min(14, round(d / 1.85))) or (1 if d > 0 else -1) for d in (x - px, y - py))
+                size = math.hypot(dx, dy)
+                k = 0.85 + min(size / 14, 1.6)
+                px, py = min(px + dx * k, 1359), min(py + dy * k, 767)
+                n.do(mouse.move(dx, dy))
+            time.sleep(0.2)
+            n.do(mouse.move(0, 0, 1))
+            time.sleep(0.1)
+            n.do(mouse.move(0, 0, 0))
+            time.sleep(0.8)
+        click(1183, 745)
+        n.said(lambda b: b["looking"], 10)
+        click(1314, 262)
+        shot(v, "bluetooth-last-mouse")
+        assert v.state()["bluetooth"]["radio"] == "On", "switched off, and now nobody can switch it on again"
+
+        # it was paired with another PC in between, and has forgotten this one
+        from bumble.keys import MemoryKeyStore
+        mouse.d.keystore = MemoryKeyStore()
+        n.do(mouse.off())
+        n.on(mouse, False)
+        n.do(mouse.around(True, False))
+        f = n.said(lambda b: b["failed"] and b["failed"]["name"] == "Swift", 20)["failed"]
+        assert f["why"] == "Forgotten", f
+        assert wait(lambda: any("cannot connect" in f["title"] for f in v.state()["findings"]), 10), v.state()["findings"]
+        shot(v, "bluetooth-forgotten")
+        v.sh("bluetooth forget Swift")
+        n.said(lambda b: "Swift" not in [d["name"] for d in b["devices"] if d["paired"]])
+        n.do(mouse.around(True))
+        n.connect(mouse)
+        v.sh("bluetooth off")
+        n.said(lambda b: b["radio"] == "Off")
+        assert wait(lambda: not v.sh("pidof bluetoothd"), 10)
 
 
 def place(v):

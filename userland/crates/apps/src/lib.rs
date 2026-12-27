@@ -17,6 +17,7 @@ mod song;
 mod taskmanager;
 mod terminal;
 mod troublemaker;
+mod x11;
 
 use candor_ui::client::run as window;
 
@@ -37,7 +38,10 @@ pub fn run(name: &str, args: &[String]) -> bool {
         "program" => program::run(args),
         "settings" => window(settings::SettingsApp::new(args)),
         "taskmanager" => window(taskmanager::TaskManager::new(args)),
-        "terminal" => window(terminal::Terminal::new(args)),
+        "terminal" => {
+            x11::attend();
+            window(terminal::Terminal::new(args))
+        }
         "troublemaker" => window(troublemaker::Troublemaker::new(args)),
         _ => return false,
     }

@@ -113,6 +113,13 @@ programs count on shared libraries, parts that they do not bring along. The usua
 there, up to GTK 3, and AppImages open directly. Firefox, Visual Studio Code, Inkscape and GIMP
 run just as their makers offer them.
 
+Older programs, and most games, only know X11, the way Linux showed windows until a few years ago. They run too,
+in windows like all others. Each gets an X server of its own the moment it asks for one, about 10 MB of memory,
+and that ends with the program. So a PC that runs none of them pays nothing for it, and copy and paste works
+between all of them.
+
+![The Arduino editor, a Java program that only knows X11](docs/x11.png)
+
 ![Visual Studio Code on Candor](docs/vscode.png)
 
 So do programs that draw with 3D graphics, such as Blender, Krita and Telegram. If the PC has no graphics chip
@@ -173,7 +180,7 @@ rustup target add x86_64-unknown-linux-musl
 
 This downloads the sources listed in `sources.txt` (about 1.2 GB, half of it firmware), checks them against their
 checksums, and ends with `out/candor.iso`. The first time takes a while, because it builds a compiler
-and about 55 libraries as well. Single steps work too, for example
+and about 90 libraries as well. Single steps work too, for example
 `./build.sh userland image iso`.
 
 ## What it cannot do
@@ -187,8 +194,8 @@ This is a first version, and it would be odd for it to hide its limits.
   on, except for the first Atom netbooks. Everywhere else, AMD and Nvidia included, the processor draws them:
   right, but slowly. Enough for Krita or Telegram, not for most games. There is no Vulkan, which newer games need.
 - **Programs from elsewhere.** It runs Linux programs for 64-bit PCs, AppImages, scripts for
-  the shell and Bash, and 32-bit programs that bring everything with them. Not those that only
-  know X11, the older way to show windows, which includes many games.
+  the shell and Bash, and 32-bit programs that bring everything with them. Programs that only know X11 can do
+  without two things here: icons next to the clock, and dragging something from one program into another.
   Windows programs (.exe), packages (.deb, .rpm) and Python do not run either.
   Files cannot unpack `.7z`, `.rar` and files with a password yet. Emoji show up as little boxes.
 - **Wi-Fi** is there for most cards from Intel, Qualcomm Atheros, Realtek, MediaTek and

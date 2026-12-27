@@ -2,9 +2,12 @@
 //! mouse and keyboard.
 
 use crate::cursor::Shapes;
+use crate::games::{Hold, View};
 use crate::input::Input;
 use crate::panels::{Do, Panel, PanelId};
 use crate::wl::{Clip, Positioner};
+use crate::x11::{Float, Servers};
+use crate::xwm::ToX;
 use candor_core::keys::{Key, Keyboard, Mods};
 use candor_core::proto::{Act, FromSteward, Link, RunState, State, ToSteward};
 use candor_core::sound::Ask;
@@ -16,6 +19,7 @@ use candor_ui::ui::{Button, Cursor, Ev};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
+use wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use wayland_protocols::xdg::shell::server::{xdg_popup, xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_server::backend::ObjectId;
 use wayland_server::protocol::*;
@@ -32,6 +36,8 @@ pub enum Role {
     None,
     Window,
     Popup,
+    /// A menu or the like of an X11 program, which places it itself.
+    Float,
     Sub { parent: ObjectId, x: i32, y: i32 },
     Cursor,
 }
@@ -43,6 +49,7 @@ pub struct Next {
     pub damage: Vec<Rect>,
     pub frames: Vec<wl_callback::WlCallback>,
     pub geo: Option<Rect>,
+    pub view: Option<View>,
 }
 
 impl Next {
@@ -64,6 +71,9 @@ pub struct Surf {
     pub h: i32,
     pub opaque: bool,
     pub geo: Option<Rect>,
+    pub view: View,
+    /// The picture as it was drawn, if it is shown in another size.
+    pub raw: (Vec<u32>, i32, i32),
     pub input: Option<Vec<(bool, Rect)>>,
     pub subs: Vec<ObjectId>,
     pub frames: Vec<wl_callback::WlCallback>,
@@ -81,6 +91,8 @@ impl Surf {
             h: 0,
             opaque: false,
             geo: None,
+            view: View::default(),
+            raw: Default::default(),
             input: None,
             subs: Vec::new(),
             frames: Vec::new(),
@@ -112,10 +124,16 @@ pub enum Place {
     Full,
 }
 
+/// How to reach the program about its window.
+pub enum Kind {
+    Wayland(xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel),
+    /// Which X server, and the window's number in it.
+    X11(u32, u32),
+}
+
 pub struct Win {
     pub id: u32,
-    pub xdg: xdg_surface::XdgSurface,
-    pub top: xdg_toplevel::XdgToplevel,
+    pub kind: Kind,
     pub surf: ObjectId,
     /// The steward's name for this running copy, such as "notepad-3".
     pub run_id: Option<String>,
@@ -125,13 +143,28 @@ pub struct Win {
     pub r: Rect,
     pub back_to: Rect,
     pub place: Place,
+    /// How it was before it filled the screen.
+    before: Place,
     pub framed: bool,
     pub mapped: bool,
     pub minimized: bool,
     pub min: (i32, i32),
+    /// 0: no limit
+    pub max: (i32, i32),
+    /// Its size goes in steps of so much, from so much on.
+    pub step: (i32, i32),
+    pub base: (i32, i32),
+    /// The window that this one belongs to, and stays above.
+    pub parent: Option<u32>,
+    /// Its parent can do nothing until this one is gone.
+    pub modal: bool,
+    /// Not in the taskbar, as it only comes with another window.
+    pub aside: bool,
+    /// It answers when asked whether it is there.
+    pub pings: bool,
     pub asked: (i32, i32),
-    /// A resize the app has not caught up with yet.
-    waiting: Option<u32>,
+    /// A resize the app has not caught up with yet, and since when.
+    waiting: Option<(u32, Instant)>,
     /// While resizing by the left or top edge, the corner that stays put.
     pin: (Option<i32>, Option<i32>),
     pub used: u64,
@@ -143,27 +176,36 @@ pub struct Win {
 
 impl Win {
     /// A big program from elsewhere that is still loading. Many do not listen
-    /// until they are done, and that is not being stuck.
+    /// until they are done, and that is not being stuck. The picture that some
+    /// show meanwhile, without a title, stays for as long as it takes.
     fn loading(&self) -> bool {
-        self.born.elapsed().as_secs() < 60 && self.run_id.as_ref().is_some_and(|r| r.starts_with("program-"))
+        let opening = matches!(self.kind, Kind::X11(..)) && !self.framed;
+        (opening || self.born.elapsed().as_secs() < 60) && self.run_id.as_ref().is_some_and(|r| r.starts_with("program-"))
     }
 
-    pub fn new(xdg: xdg_surface::XdgSurface, top: xdg_toplevel::XdgToplevel, surf: ObjectId, pid: i32) -> Win {
+    pub fn new(kind: Kind, surf: ObjectId, run_id: Option<String>) -> Win {
         Win {
             id: 0,
-            xdg,
-            top,
+            kind,
             surf,
-            run_id: run_id(pid),
+            run_id,
             app_id: String::new(),
             title: String::new(),
             r: rect(0, 0, 0, 0),
             back_to: rect(0, 0, 0, 0),
             place: Place::Normal,
+            before: Place::Normal,
             framed: false,
             mapped: false,
             minimized: false,
             min: (0, 0),
+            max: (0, 0),
+            step: (0, 0),
+            base: (0, 0),
+            parent: None,
+            modal: false,
+            aside: false,
+            pings: true,
             asked: (0, 0),
             waiting: None,
             pin: (None, None),
@@ -176,6 +218,23 @@ impl Win {
 
     pub fn shown(&self) -> bool {
         self.mapped && !self.minimized
+    }
+
+    /// It only comes in one size.
+    pub fn fixed(&self) -> bool {
+        let same = |min: i32, max: i32| max > 0 && max <= min;
+        same(self.min.0, self.max.0) && same(self.min.1, self.max.1)
+    }
+
+    /// The nearest size to this one that it can have.
+    fn fit(&self, (w, h): (i32, i32)) -> (i32, i32) {
+        // too small to be of any use, unless it says otherwise
+        let small = if matches!(self.kind, Kind::X11(..)) && self.min != (0, 0) { (60, 30) } else { (200, 80) };
+        let one = |v: i32, small: i32, min: i32, max: i32, base: i32, step: i32| {
+            let v = if step > 1 { base + (v - base).max(0) / step * step } else { v };
+            (if max > 0 { v.min(max) } else { v }).max(min).max(small)
+        };
+        (one(w, small.0, self.min.0, self.max.0, self.base.0, self.step.0), one(h, small.1, self.min.1, self.max.1, self.base.1, self.step.1))
     }
 
     pub fn title_height(&self) -> i32 {
@@ -203,7 +262,7 @@ impl Win {
 }
 
 /// Which app a process belongs to, from the group the steward put it in.
-fn run_id(pid: i32) -> Option<String> {
+pub fn run_id(pid: i32) -> Option<String> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     let path = s.lines().find_map(|l| l.strip_prefix("0::"))?;
     path.strip_prefix("/apps/").map(|p| p.split('/').next().unwrap_or(p).to_string())
@@ -259,8 +318,15 @@ pub struct Desktop {
     /// Bottom to top.
     pub wins: Vec<Win>,
     pub popups: Vec<Popup>,
+    /// The menus of X11 programs, bottom to top.
+    pub floats: Vec<Float>,
+    pub xs: Servers,
     pub pointers: Vec<wl_pointer::WlPointer>,
     pub keyboards: Vec<wl_keyboard::WlKeyboard>,
+    pub relatives: Vec<ZwpRelativePointerV1>,
+    pub holds: Vec<Hold>,
+    /// Where a mouse that knows its place was last.
+    last_at: Option<(f32, f32)>,
     pub data_devices: Vec<wl_data_device::WlDataDevice>,
     pub bases: Vec<xdg_wm_base::XdgWmBase>,
     pub clip: Option<Clip>,
@@ -329,8 +395,13 @@ impl Desktop {
             surfs: HashMap::new(),
             wins: Vec::new(),
             popups: Vec::new(),
+            floats: Vec::new(),
+            xs: Servers::new(),
             pointers: Vec::new(),
             keyboards: Vec::new(),
+            relatives: Vec::new(),
+            holds: Vec::new(),
+            last_at: None,
             data_devices: Vec::new(),
             bases: Vec::new(),
             clip: None,
@@ -375,6 +446,10 @@ impl Desktop {
     pub fn serial(&mut self) -> u32 {
         self.serial += 1;
         self.serial
+    }
+
+    pub fn now_us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
     }
 
     pub fn now_ms(&self) -> u32 {
@@ -452,13 +527,15 @@ impl Desktop {
         self.panel_changed(PanelId::Bar);
     }
 
-    pub fn add_window(&mut self, mut w: Win) {
-        w.id = self.next_id;
+    pub fn add_window(&mut self, mut w: Win) -> u32 {
+        let id = self.next_id;
+        w.id = id;
         self.next_id += 1;
         if let Some(s) = self.surfs.get_mut(&w.surf) {
             s.role = Role::Window;
         }
         self.wins.push(w);
+        id
     }
 
     pub fn remove_window(&mut self, id: u32) {
@@ -500,6 +577,7 @@ impl Desktop {
             self.remove_window(w);
         }
         self.popups.retain(|p| p.surf != *id);
+        self.forget_shown(id);
         if self.guest_cursor.as_ref().is_some_and(|c| c.0 == *id) {
             self.guest_cursor = None;
         }
@@ -512,35 +590,58 @@ impl Desktop {
         self.hurt_window(id);
     }
 
-    fn configure(&mut self, id: u32) {
+    /// Tell the program how its window is to be.
+    pub fn configure(&mut self, id: u32) {
         let serial = self.serial();
         let active = self.front == Some(id);
         let resizing = matches!(self.grab, Grab::Resize { id: g, .. } if g == id);
         let w = self.win_mut(id);
-        let mut st: Vec<u32> = Vec::new();
-        match w.place {
-            Place::Max => st.push(1),
-            Place::Full => st.push(2),
-            Place::Left | Place::Right if w.top.version() >= 2 => st.extend([5, 6, 7, 8]),
-            _ => {}
-        }
-        if active {
-            st.push(4);
-        }
-        if resizing {
-            st.push(3);
-        }
-        let bytes = st.iter().flat_map(|s| s.to_ne_bytes()).collect();
         let (aw, ah) = w.asked;
-        w.top.configure(aw, ah, bytes);
-        w.xdg.configure(serial);
-        w.waiting = Some(serial);
+        let (server, window) = match &w.kind {
+            Kind::X11(s, w) => (*s, *w),
+            Kind::Wayland(xdg, top) => {
+                let mut st: Vec<u32> = Vec::new();
+                match w.place {
+                    Place::Max => st.push(1),
+                    Place::Full => st.push(2),
+                    Place::Left | Place::Right if top.version() >= 2 => st.extend([5, 6, 7, 8]),
+                    _ => {}
+                }
+                if active {
+                    st.push(4);
+                }
+                if resizing {
+                    st.push(3);
+                }
+                let bytes = st.iter().flat_map(|s| s.to_ne_bytes()).collect();
+                top.configure(aw, ah, bytes);
+                xdg.configure(serial);
+                w.waiting = Some((serial, Instant::now()));
+                return;
+            }
+        };
+        // where it will be once it has that size
+        let mut r = w.r;
+        if aw > 0 && (aw, ah) != (r.w, r.h) {
+            r = rect(w.pin.0.map_or(r.x, |x| x - aw), w.pin.1.map_or(r.y, |y| y - ah), aw, ah);
+            w.waiting = Some((serial, Instant::now()));
+        }
+        let shown = crate::xwm::Shown { max: w.place == Place::Max, full: w.place == Place::Full, minimized: w.minimized, active };
+        self.xs.tell(server, ToX::Place(window, r));
+        self.xs.tell(server, ToX::Shown(window, shown));
+    }
+
+    /// X11 programs always know where on the screen their windows are.
+    fn tell_where(&self, id: u32) {
+        if let Some(Win { kind: Kind::X11(s, w), r, asked, .. }) = self.win(id) {
+            self.xs.tell(*s, ToX::Place(*w, rect(r.x, r.y, asked.0, asked.1)));
+        }
     }
 
     pub fn acked(&mut self, surf: &ObjectId, serial: u32) {
         if let Some(id) = self.window_of(surf) {
             let w = self.win_mut(id);
-            if w.waiting == Some(serial) {
+            if w.waiting.is_some_and(|w| w.0 == serial) {
                 w.waiting = None;
             }
         }
@@ -548,10 +649,17 @@ impl Desktop {
 
     pub fn place(&mut self, id: u32, p: Place) {
         let (room, full) = (self.room(), rect(0, 0, self.w, self.h));
+        if matches!(p, Place::Max | Place::Left | Place::Right) && self.win(id).unwrap().fixed() {
+            return;
+        }
         self.hurt_window(id);
         let w = self.win_mut(id);
+        w.pin = (None, None);
         if w.place == Place::Normal && p != Place::Normal {
             w.back_to = w.r;
+        }
+        if w.place != Place::Full {
+            w.before = w.place;
         }
         w.place = p;
         let t = w.title_height();
@@ -568,28 +676,78 @@ impl Desktop {
         self.repoint();
     }
 
+    /// It no longer wants to fill the screen, or the room above the taskbar.
+    pub fn unplace(&mut self, id: u32) {
+        let w = self.win(id).unwrap();
+        let to = if w.place == Place::Full { w.before } else { Place::Normal };
+        self.place(id, to);
+    }
+
     pub fn minimize(&mut self, id: u32) {
+        if self.win(id).unwrap().aside {
+            return; // there would be no way to get it back
+        }
         self.hurt_window(id);
         self.win_mut(id).minimized = true;
         if self.front == Some(id) {
             self.front = None;
             self.focus_next();
         }
+        if matches!(self.win(id).unwrap().kind, Kind::X11(..)) {
+            self.configure(id);
+        }
         self.repoint();
         self.tell_focus();
     }
 
+    /// Does this window belong to that one, if only by way of others?
+    fn belongs(&self, id: u32, to: u32) -> bool {
+        let mut w = self.win(id);
+        for _ in 0..self.wins.len() {
+            let Some(p) = w.and_then(|w| w.parent) else { return false };
+            if p == to {
+                return true;
+            }
+            w = self.win(p);
+        }
+        false
+    }
+
     /// Bring to the front and give it the keyboard.
     pub fn focus(&mut self, id: u32) {
-        let Some(i) = self.wins.iter().position(|w| w.id == id) else { return };
-        let mut w = self.wins.remove(i);
-        w.minimized = false;
+        if self.win(id).is_none() {
+            return;
+        }
+        // a question that has to be answered first comes first
+        let before = |w: &&Win| w.modal && w.mapped && self.belongs(w.id, id);
+        let id = self.wins.iter().rev().find(before).map_or(id, |w| w.id);
         self.uses += 1;
-        w.used = self.uses;
-        self.wins.push(w);
+        let used = self.uses;
+        let w = self.win_mut(id);
+        w.minimized = false;
+        w.used = used;
+        // those that belong to it stay above it
+        let own: Vec<u32> = self.wins.iter().map(|w| w.id).filter(|w| self.belongs(*w, id)).collect();
+        self.wins.sort_by_key(|w| if own.contains(&w.id) { 2 } else { (w.id == id) as u8 });
         self.set_front(Some(id));
+        self.tell_order(id);
         self.hurt_window(id);
         self.repoint();
+    }
+
+    /// An X server finds out by itself what is under the mouse.
+    pub fn tell_order(&self, id: u32) {
+        let Some(Kind::X11(s, _)) = self.win(id).map(|w| &w.kind) else { return };
+        let of = |w: &Win| if let Kind::X11(t, x) = w.kind { (t == *s).then_some(x) } else { None };
+        self.xs.tell(*s, ToX::Order(self.wins.iter().filter_map(of).collect()));
+    }
+
+    /// Which X server a window is from, if any.
+    fn server_of(&self, id: Option<u32>) -> Option<u32> {
+        match self.win(id?)?.kind {
+            Kind::X11(s, _) => Some(s),
+            _ => None,
+        }
     }
 
     fn set_front(&mut self, id: Option<u32>) {
@@ -598,6 +756,11 @@ impl Desktop {
         }
         let old = std::mem::replace(&mut self.front, id);
         let serial = self.serial();
+        let (from, to) = (self.server_of(old), self.server_of(id));
+        if let Some(s) = from.filter(|_| from != to) {
+            self.xs.tell(s, ToX::Dismiss);
+            self.xs.tell(s, ToX::Focus(None));
+        }
         if let Some(o) = old.filter(|o| self.win(*o).is_some()) {
             self.hurt_window(o);
             let surf = self.win(o).unwrap().surf.clone();
@@ -617,6 +780,9 @@ impl Desktop {
             }
             if self.win(n).unwrap().mapped {
                 self.configure(n);
+            }
+            if let Kind::X11(s, x) = self.win(n).unwrap().kind {
+                self.xs.tell(s, ToX::Focus(Some(x)));
             }
             self.offer_clip();
         }
@@ -720,6 +886,21 @@ impl Desktop {
         if next.geo.is_some() {
             s.geo = next.geo;
         }
+        if let Some(v) = next.view.filter(|v| *v != s.view) {
+            if s.view.plain() {
+                s.raw = (std::mem::take(&mut s.px), s.w, s.h);
+            } else if v.plain() {
+                (s.px, s.w, s.h) = std::mem::take(&mut s.raw);
+            }
+            s.view = v;
+        }
+        // what is shown otherwise than drawn is kept both ways
+        let as_drawn = s.view.plain();
+        let shown_before = (s.w, s.h);
+        if !as_drawn {
+            std::mem::swap(&mut s.raw.0, &mut s.px);
+            (s.w, s.h) = (s.raw.1, s.raw.2);
+        }
         let mut changed = Vec::new();
         let old = (s.w, s.h);
         let had = !s.px.is_empty();
@@ -750,6 +931,14 @@ impl Desktop {
                 (s.w, s.h) = (0, 0);
             }
             None => {}
+        }
+        let mut resized = old != (s.w, s.h);
+        if !as_drawn {
+            let (px, w, h) = s.view.apply(&s.px, s.w, s.h);
+            s.raw = (std::mem::replace(&mut s.px, px), s.w, s.h);
+            (s.w, s.h) = (w, h);
+            resized = shown_before != (w, h);
+            changed = vec![rect(0, 0, w, h)];
         }
         let (has, role) = (!s.px.is_empty(), s.role.clone());
         match role {
@@ -800,6 +989,7 @@ impl Desktop {
                 }
             }
             Role::Cursor => self.damage_cursor(),
+            Role::Float if resized => self.repoint(),
             _ => {}
         }
         if let Some((ox, oy)) = self.origin(id) {
@@ -823,6 +1013,7 @@ impl Desktop {
                 let g = s.geometry();
                 Some((p.at.x - g.x, p.at.y - g.y))
             }
+            Role::Float => self.floats.iter().find(|f| f.surf == *id).map(|f| (f.at.x, f.at.y)),
             Role::Sub { parent, x, y } => self.origin(parent).map(|(a, b)| (a + x, b + y)),
             _ => None,
         }
@@ -832,34 +1023,62 @@ impl Desktop {
         self.covers(id).into_iter().for_each(|r| self.hurt(r));
     }
 
-    fn map_window(&mut self, id: u32) {
+    pub fn map_window(&mut self, id: u32) {
         let room = self.room();
-        let n = self.wins.iter().filter(|w| w.shown()).count() as i32;
         let g = self.surfs[&self.win(id).unwrap().surf].geometry();
+        let parent = self.win(id).unwrap().parent.and_then(|p| self.win(p)).filter(|p| p.shown()).map(|p| p.frame());
         let w = self.win_mut(id);
-        w.mapped = true;
-        if w.place == Place::Normal {
+        if matches!(w.kind, Kind::X11(..)) {
+            // that has been settled when it asked to be shown
+        } else if let (Place::Normal, Some(p)) = (w.place, parent) {
+            let t = w.title_height();
+            w.r = above(p, room, (g.w, g.h + t));
+            (w.r.y, w.r.h) = (w.r.y + t, w.r.h - t);
+            if (w.r.w, w.r.h) != (g.w, g.h) {
+                w.asked = (w.r.w, w.r.h);
+            }
+        } else if w.place == Place::Normal {
             let t = w.title_height();
             let (gw, gh) = (g.w.min(room.w), g.h.min(room.h - t));
-            let c = room.centered(gw, gh + t);
-            // each new window a little further along, so none hides another
-            let step = (n % 6) * 28;
-            let x = (c.x + step - 56).clamp(0, (room.w - gw).max(0));
-            let y = (c.y + step - 56).clamp(0, (room.h - gh - t).max(0)) + t;
-            w.r = rect(x, y, gw, gh);
+            let f = self.next_spot(gw, gh + t);
+            let w = self.win_mut(id);
+            w.r = rect(f.x, f.y + t, gw, gh);
             if (gw, gh) != (g.w, g.h) {
                 w.asked = (gw, gh);
             }
         }
+        // not before this, or it would count itself when looking for a spot
+        self.win_mut(id).mapped = true;
+        let small = self.win(id).unwrap().minimized;
         self.focus(id);
         self.configure(id);
+        if small {
+            self.minimize(id);
+        }
         self.tell_focus();
+    }
+
+    /// Where the next window goes that has no idea of its own. Each a little
+    /// further along, so none hides another.
+    pub fn next_spot(&self, w: i32, h: i32) -> Rect {
+        let room = self.room();
+        let n = self.wins.iter().filter(|w| w.shown()).count() as i32;
+        let (c, step) = (room.centered(w, h), n % 6 * 28 - 56);
+        rect((c.x + step).clamp(0, (room.w - w).max(0)), (c.y + step).clamp(0, (room.h - h).max(0)), w, h)
     }
 
     /// The app drew at a new size: adopt it.
     fn settle(&mut self, id: u32) {
+        let w = self.win_mut(id);
+        let (asked, x11) = (w.asked, matches!(w.kind, Kind::X11(..)));
+        let g = self.surfs[&self.win(id).unwrap().surf].geometry();
+        if x11 {
+            if (g.w, g.h) != asked {
+                return; // from before that was asked for
+            }
+            self.win_mut(id).waiting = None;
+        }
         let w = self.win(id).unwrap();
-        let g = self.surfs[&w.surf].geometry();
         if (g.w, g.h) == (w.r.w, w.r.h) || w.place != Place::Normal {
             return;
         }
@@ -888,9 +1107,16 @@ impl Desktop {
         if w.ping.is_some() || self.run_state(w) != RunState::Running {
             return;
         }
-        let Some(b) = self.bases.iter().find(|b| b.id().same_client_as(&w.surf)).cloned() else { return };
-        let serial = self.serial();
-        b.ping(serial);
+        let serial = self.serial + 1;
+        match w.kind {
+            Kind::X11(..) if !w.pings => return, // older than the question
+            Kind::X11(s, x) => self.xs.tell(s, ToX::Ping(x, serial)),
+            _ => {
+                let Some(b) = self.bases.iter().find(|b| b.id().same_client_as(&w.surf)) else { return };
+                b.ping(serial);
+            }
+        }
+        self.serial = serial;
         self.win_mut(id).ping = Some((serial, Instant::now()));
     }
 
@@ -1001,9 +1227,14 @@ impl Desktop {
                 }
             }
         }
+        for f in self.floats.iter().rev() {
+            if let Some(t) = self.hit_surface(&f.surf, f.at.x, f.at.y, x, y) {
+                return t;
+            }
+        }
         for w in self.wins.iter().rev().filter(|w| w.shown()) {
             let f = w.frame();
-            if w.framed && w.place == Place::Normal && f.inset(-EDGE).contains(x, y) && !f.inset(1).contains(x, y) {
+            if w.framed && w.place == Place::Normal && !w.fixed() && f.inset(-EDGE).contains(x, y) && !f.inset(1).contains(x, y) {
                 let near = 16;
                 let ex = if x < f.x + near && (x < f.x + 1 || y < f.y + 1 || y >= f.bottom() - 1) && x < f.x + near {
                     -1
@@ -1062,6 +1293,17 @@ impl Desktop {
 
     fn client_pointers(&self, surf: &ObjectId) -> Vec<wl_pointer::WlPointer> {
         self.pointers.iter().filter(|p| p.id().same_client_as(surf)).cloned().collect()
+    }
+
+    /// The pointer may already be on a window of whoever asks for it only now.
+    pub fn greet_pointer(&mut self, p: &wl_pointer::WlPointer) {
+        let Target::Surface(s, ox, oy) = &self.on else { return };
+        let Some(sf) = self.surfs.get(s).filter(|_| p.id().same_client_as(s)).map(|s| s.res.clone()) else { return };
+        let (x, y) = ((self.px - *ox as f32) as f64, (self.py - *oy as f32) as f64);
+        p.enter(self.serial(), &sf, x, y);
+        if p.version() >= 5 {
+            p.frame();
+        }
     }
 
     /// May we send this surface's program anything? One that is not reading
@@ -1143,6 +1385,40 @@ impl Desktop {
         }
     }
 
+    /// The mouse was moved by so much, which should bring the pointer to `to`.
+    fn pushed(&mut self, by: (f32, f32), raw: (f32, f32), to: (f32, f32)) {
+        self.check_holds();
+        if let Target::Surface(s, ..) = &self.on {
+            if !self.relatives.is_empty() && self.listening(s) {
+                let ps = self.client_pointers(s);
+                self.tell_relative(&ps, by, raw);
+                if self.pointer_locked() {
+                    ps.iter().filter(|p| p.version() >= 5).for_each(|p| p.frame());
+                }
+            }
+        }
+        if self.pointer_locked() {
+            return;
+        }
+        match self.pointer_room() {
+            Some(r) => self.moved(to.0.clamp(r.x as f32, r.right() as f32 - 1.0), to.1.clamp(r.y as f32, r.bottom() as f32 - 1.0)),
+            None => self.moved(to.0, to.1),
+        }
+    }
+
+    /// A game lets go of the pointer, and says where it should be now.
+    pub fn put_pointer(&mut self, x: f32, y: f32) {
+        self.moved(x, y);
+    }
+
+    /// The surface under the pointer.
+    pub fn pointed_at(&self) -> Option<&ObjectId> {
+        match &self.on {
+            Target::Surface(s, ..) => Some(s),
+            _ => None,
+        }
+    }
+
     fn moved(&mut self, x: f32, y: f32) {
         let (x, y) = (x.clamp(0.0, self.w as f32 - 1.0), y.clamp(0.0, self.h as f32 - 1.0));
         if (x, y) == (self.px, self.py) {
@@ -1199,6 +1475,7 @@ impl Desktop {
                 w.r.x = (x - dx) as i32;
                 w.r.y = ((y - dy) as i32).clamp(TITLE, room.h - 4);
                 self.hurt_window(id);
+                self.tell_where(id);
                 self.grab = Grab::Move { id, dx, dy, moved: true, from };
                 let s = if y < 3.0 {
                     Some(Place::Max)
@@ -1216,12 +1493,12 @@ impl Desktop {
             }
             Grab::Resize { id, edge, from, at } => {
                 let w = self.win_mut(id);
-                let (mw, mh) = (w.min.0.max(200), w.min.1.max(80));
-                let nw = (from.w as f32 + (x - at.0) * edge.0 as f32).max(mw as f32) as i32;
-                let nh = (from.h as f32 + (y - at.1) * edge.1 as f32).max(mh as f32) as i32;
+                let (nw, nh) = w.fit(((from.w as f32 + (x - at.0) * edge.0 as f32) as i32, (from.h as f32 + (y - at.1) * edge.1 as f32) as i32));
                 let want = (if edge.0 == 0 { from.w } else { nw }, if edge.1 == 0 { from.h } else { nh });
                 // one request at a time; `settle` asks for the next
-                if w.asked != want && w.waiting.is_none() {
+                let x11 = matches!(w.kind, Kind::X11(..));
+                // an X11 program may have nothing new to draw, and never says so
+                if w.asked != want && w.waiting.is_none_or(|w| x11 && w.1.elapsed() > Duration::from_millis(150)) {
                     w.asked = want;
                     w.pin = ((edge.0 < 0).then_some(from.right()), (edge.1 < 0).then_some(from.bottom()));
                     self.configure(id);
@@ -1233,14 +1510,15 @@ impl Desktop {
 
     pub fn start_move(&mut self, id: u32) {
         let Some(w) = self.win(id) else { return };
-        if w.place == Place::Full {
+        // it is too late if the button has been let go of
+        if w.place == Place::Full || !matches!(self.grab, Grab::Hold) {
             return;
         }
         self.grab = Grab::Move { id, dx: self.px - w.r.x as f32, dy: self.py - w.r.y as f32, moved: false, from: w.r };
     }
 
     pub fn start_resize(&mut self, id: u32, edge: (i32, i32)) {
-        if let Some(w) = self.win(id).filter(|w| w.place == Place::Normal) {
+        if let Some(w) = self.win(id).filter(|w| w.place == Place::Normal && !w.fixed() && matches!(self.grab, Grab::Hold)) {
             self.grab = Grab::Resize { id, edge, from: w.r, at: (self.px, self.py) };
         }
     }
@@ -1299,6 +1577,15 @@ impl Desktop {
                 p.popup.popup_done();
             }
         }
+        // so do the menus of X11 programs, but they have to be told
+        let mut told = vec![];
+        for f in &self.floats {
+            let own = matches!(&on, Target::Surface(s, ..) if s.same_client_as(&f.surf));
+            if !own && !told.contains(&f.server) {
+                self.xs.tell(f.server, ToX::Dismiss);
+                told.push(f.server);
+            }
+        }
         self.grab = Grab::Hold;
         match on {
             Target::Panel(id) => self.panel_event(id, Ev::Down { button: b, count }),
@@ -1355,16 +1642,24 @@ impl Desktop {
         }
     }
 
+    /// Ask the program to close it.
+    fn ask_to_close(&self, w: &Win) {
+        match &w.kind {
+            Kind::Wayland(_, top) => top.close(),
+            Kind::X11(s, x) => self.xs.tell(*s, ToX::Close(*x)),
+        }
+    }
+
     pub fn close(&mut self, id: u32) {
         let Some(w) = self.win(id) else { return };
         if self.awake(w) {
-            w.top.close();
+            self.ask_to_close(w);
             self.ping(id);
         } else if self.run_state(w) == RunState::Running {
             self.open_panel(PanelId::Why, true);
         } else if let Some(run) = w.run_id.clone() {
             // it cannot hear us while paused, so wake it first
-            w.top.close();
+            self.ask_to_close(w);
             self.tell(ToSteward::Do(Act::Resume(run)));
         }
     }
@@ -1679,8 +1974,13 @@ impl Desktop {
 
     pub fn input(&mut self, i: Input) {
         match i {
-            Input::Move(dx, dy) => self.moved(self.px + dx, self.py + dy),
-            Input::MoveTo(x, y) => self.moved((x * self.w as f32).round(), (y * self.h as f32).round()),
+            Input::Move(by, raw) => self.pushed(by, raw, (self.px + by.0, self.py + by.1)),
+            Input::MoveTo(x, y) => {
+                let to = ((x * self.w as f32).round(), (y * self.h as f32).round());
+                let from = self.last_at.replace(to).unwrap_or(to);
+                let by = (to.0 - from.0, to.1 - from.1);
+                self.pushed(by, by, to);
+            }
             Input::Button(b, d) => self.button(b, d),
             Input::Scroll(l) => self.wheel(l),
             Input::Key(c, v) => self.key(c, v),
@@ -1771,7 +2071,7 @@ impl Desktop {
             }
             FromSteward::CloseWindows(app) => {
                 for w in self.wins.iter().filter(|w| w.run_id.as_deref() == Some(&app)) {
-                    w.top.close();
+                    self.ask_to_close(w);
                 }
             }
             _ => {}
@@ -1850,6 +2150,13 @@ pub fn can_sleep() -> bool {
             && !driver.as_os_str().is_empty()
             && !driver.ends_with("simple-framebuffer")
     })
+}
+
+/// Where to put a window of this size that belongs to the one at `p`.
+pub fn above(p: Rect, room: Rect, (w, h): (i32, i32)) -> Rect {
+    let (w, h) = (w.min(room.w), h.min(room.h));
+    let c = p.centered(w, h);
+    rect(c.x.clamp(0, room.w - w), c.y.clamp(0, room.h - h), w, h)
 }
 
 /// Is (as good as) nothing of this window to be seen behind the others?

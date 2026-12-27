@@ -12,7 +12,7 @@ fn main() {
     if name == "candor" && !args.is_empty() {
         name = args.remove(0);
     }
-    if matches!(name.as_str(), "--list" | "why" | "what" | "wifi" | "sound") {
+    if matches!(name.as_str(), "--list" | "why" | "what" | "wifi" | "sound" | "ldconfig") {
         // `sound | head -1` is no reason to crash
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
@@ -23,7 +23,9 @@ fn main() {
         "desktop" => candor_shell::run(&args),
         // the names it goes by, for building the system image
         "--list" => candor_core::apps::APPS.iter().map(|a| a.id).chain(["why", "what", "open", "xdg-open", "wifi", "sound"]).for_each(|a| println!("{a}")),
+        "--pointers" => candor_shell::write_pointers(args.first().map_or("", |a| a)),
         "why" => why::run(&args),
+        "ldconfig" => why::libraries(&args),
         "what" => why::what(&args),
         "wifi" => wifi::run(&args),
         "sound" => sound::run(&args),

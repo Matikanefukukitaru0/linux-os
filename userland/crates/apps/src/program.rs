@@ -25,7 +25,7 @@ pub fn run(args: &[String]) {
     let Some(path) = args.get(go as usize).map(PathBuf::from) else { return };
     let known = program::identify(&path);
     match known.as_ref().map(|p| &p.answer) {
-        Some(Answer::Yes(r) | Answer::Perhaps(r, _)) if go || trusted(&path) => start(&path, r, args.get(go as usize + 1..).unwrap_or(&[])),
+        Some(Answer::Yes(r)) if go || trusted(&path) => start(&path, r, args.get(go as usize + 1..).unwrap_or(&[])),
         _ => window(Ask::new(path, known)),
     }
 }
@@ -51,7 +51,6 @@ struct Ask {
     about: String,
     words: Vec<String>,
     facts: Vec<String>,
-    yes: &'static str,
     height: i32,
     link: Option<Link>,
     shown: Option<Instant>,
@@ -65,7 +64,7 @@ const GAP: i32 = 10;
 impl Ask {
     fn new(path: PathBuf, known: Option<Program>) -> Ask {
         let name = name_of(&path);
-        let mut a = Ask { runs: false, text: false, title: format!("“{name}” cannot run here"), about: String::new(), words: vec![], facts: vec![], yes: "Run", height: 0, link: Link::connect().ok(), shown: None, path };
+        let mut a = Ask { runs: false, text: false, title: format!("“{name}” cannot run here"), about: String::new(), words: vec![], facts: vec![], height: 0, link: Link::connect().ok(), shown: None, path };
         let size = std::fs::metadata(&a.path).map_or(String::new(), |m| words::size(m.len()));
         let Some(p) = known else {
             a.words.push(if a.path.exists() { "There is nothing in this file that could be run." } else { "This file is not there any more." }.into());
@@ -76,13 +75,9 @@ impl Ask {
         (a.text, a.facts) = (p.text, p.facts);
         match p.answer {
             Answer::No(why) => a.words.push(why),
-            Answer::Yes(_) | Answer::Perhaps(..) => {
+            Answer::Yes(_) => {
                 a.runs = true;
                 a.title = format!("Run “{name}”?");
-                if let Answer::Perhaps(_, why) = p.answer {
-                    a.words.push(why);
-                    a.yes = "Try it";
-                }
                 a.words.push("Only run what you trust. Like every app, it can read, change and delete your files and use the internet. It cannot change Candor itself.".into());
                 a.facts.push(match program::stick(&a.path) {
                     Some(s) => format!("Things on “{s}” are asked about every time."),
@@ -143,7 +138,7 @@ impl App for Ask {
         let mut f = rect(SIDE, full.bottom() - SIDE + 4 - 34, full.w - 2 * SIDE, 34);
         let mut buttons = vec![];
         if self.runs {
-            buttons.push((self.yes, Kind::Main, 1));
+            buttons.push(("Run", Kind::Main, 1));
             buttons.push(("Cancel", Kind::Normal, 0));
         } else {
             buttons.push(("Close", if self.text { Kind::Normal } else { Kind::Main }, 0));
@@ -204,6 +199,7 @@ fn start(path: &Path, how: &Run, more: &[String]) {
             }
         };
     }
+    crate::x11::attend();
     let mut t = Terminal::program(path, &how, more);
     let windows = program::knows_windows(path, &how);
     if opens_windows(&mut t, windows) {

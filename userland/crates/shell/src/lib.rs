@@ -4,6 +4,7 @@
 mod cursor;
 mod desk;
 mod dma;
+mod games;
 mod input;
 mod networks;
 mod sounds;
@@ -13,6 +14,9 @@ mod panels;
 mod shm;
 mod wallpaper;
 mod wl;
+mod x11;
+mod xclip;
+mod xwm;
 
 use candor_core::proto::FromSteward;
 use candor_core::settings::home;
@@ -29,6 +33,14 @@ use std::time::{Duration, Instant};
 use wayland_server::{Display, ListeningSocket};
 
 pub use wallpaper::{make as make_wallpaper, NAMES as WALLPAPERS};
+
+/// Pointer shapes like the desktop's, for programs that bring none.
+pub fn write_pointers(dir: &str) {
+    if let Err(e) = cursor::Shapes::new().write_theme(std::path::Path::new(dir)) {
+        eprintln!("candor: {dir}: {e}");
+        std::process::exit(1);
+    }
+}
 
 /// Show a message without a desktop, for when there is nothing else to show.
 pub fn show_message(title: &str, text: &str) -> bool {
@@ -67,7 +79,10 @@ pub fn run(args: &[String]) {
     let mut display: Display<Desktop> = Display::new().expect("wayland");
     let dh = display.handle();
     wl::globals(&dh);
-    if let Some(c) = dma::Chip::find().filter(|_| !orders) {
+    games::globals(&dh);
+    let chip = dma::Chip::find().filter(|_| !orders);
+    let has_chip = chip.is_some();
+    if let Some(c) = chip {
         dma::offer(&dh, c);
     }
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user".into());
@@ -77,6 +92,7 @@ pub fn run(args: &[String]) {
     let listener = ListeningSocket::bind(&name).expect("the desktop's socket");
 
     let mut desk = Desktop::new(dh.clone(), w, h);
+    desk.xs.open_door(has_chip);
     let mut inputs = (!orders).then(|| Inputs::open(desk.settings.clone()));
     let mut fb = vec![0u32; (w * h) as usize];
     let mut paper = wallpaper::make(&desk.settings.wallpaper, w, h);
@@ -95,6 +111,8 @@ pub fn run(args: &[String]) {
 
     while !desk.quit {
         desk.reach_steward();
+        desk.mind_bar();
+        desk.check_holds();
         let _ = display.flush_clients();
 
         let mut fds = vec![
@@ -102,6 +120,7 @@ pub fn run(args: &[String]) {
             listener.as_fd().as_raw_fd(),
             settings,
             folder,
+            desk.xs.fd(),
         ];
         let screen_at = fds.len();
         fds.extend(screen.fd());
@@ -135,6 +154,9 @@ pub fn run(args: &[String]) {
         }
         let _ = display.dispatch_clients(&mut desk);
         desk.arrived();
+        if ready(desk.xs.fd()) {
+            desk.hear_x();
+        }
 
         if screen_at < steward_at && ready(fds[screen_at]) {
             screen.event();

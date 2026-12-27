@@ -1,8 +1,9 @@
 //! The Wayland protocol, server side: what lets any Wayland program, not only
 //! Candor's own, open a window here.
 
-use crate::desk::{Desktop, Popup, Role, Surf, Win};
+use crate::desk::{run_id, Desktop, Kind, Popup, Role, Surf, Win};
 use crate::shm::{Buffer, Plan, Pool};
+use crate::xwm::ToX;
 use candor_ui::geom::{rect, Rect};
 use candor_ui::ui::Cursor;
 use std::collections::HashMap;
@@ -32,6 +33,7 @@ pub fn globals(dh: &DisplayHandle) {
     dh.create_global::<Desktop, wl_data_device_manager::WlDataDeviceManager, ()>(3, ());
     dh.create_global::<Desktop, deco_mgr::ZxdgDecorationManagerV1, ()>(1, ());
     dh.create_global::<Desktop, shape_mgr::WpCursorShapeManagerV1, ()>(1, ());
+    dh.create_global::<Desktop, wayland_protocols::xwayland::shell::v1::server::xwayland_shell_v1::XwaylandShellV1, ()>(1, ());
 }
 
 macro_rules! simple_globals {
@@ -236,7 +238,11 @@ impl GlobalDispatch<wl_seat::WlSeat, ()> for Desktop {
 impl Dispatch<wl_seat::WlSeat, ()> for Desktop {
     fn request(s: &mut Self, _: &Client, _: &wl_seat::WlSeat, req: wl_seat::Request, _: &(), _: &DisplayHandle, di: &mut DataInit<'_, Self>) {
         match req {
-            wl_seat::Request::GetPointer { id } => s.pointers.push(di.init(id, ())),
+            wl_seat::Request::GetPointer { id } => {
+                let p = di.init(id, ());
+                s.pointers.push(p.clone());
+                s.greet_pointer(&p);
+            }
             wl_seat::Request::GetKeyboard { id } => {
                 let k = di.init(id, ());
                 s.keyboards.push(k.clone());
@@ -422,7 +428,7 @@ impl Dispatch<xdg_surface::XdgSurface, SurfRef> for Desktop {
             R::GetToplevel { id } => {
                 let top = di.init(id, d.id());
                 let pid = c.get_credentials(dh).map_or(0, |c| c.pid);
-                s.add_window(Win::new(r.clone(), top, d.id(), pid));
+                s.add_window(Win::new(Kind::Wayland(r.clone(), top), d.id(), run_id(pid)));
             }
             R::GetPopup { id, parent, positioner } => {
                 let popup = di.init(id, d.id());
@@ -463,7 +469,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ObjectId> for Desktop {
             }
             R::SetMinSize { width, height } => s.win_mut(id).min = (width, height),
             R::SetMaximized => s.place(id, crate::desk::Place::Max),
-            R::UnsetMaximized | R::UnsetFullscreen => s.place(id, crate::desk::Place::Normal),
+            R::SetMaxSize { width, height } => s.win_mut(id).max = (width, height),
+            R::SetParent { parent } => {
+                let parent = parent.and_then(|p| s.window_of(p.data::<ObjectId>()?));
+                s.win_mut(id).parent = parent.filter(|p| *p != id);
+            }
+            R::UnsetMaximized | R::UnsetFullscreen => s.unplace(id),
             R::SetFullscreen { .. } => s.place(id, crate::desk::Place::Full),
             R::SetMinimized => s.minimize(id),
             _ => {}
@@ -511,11 +522,19 @@ impl Dispatch<deco::ZxdgToplevelDecorationV1, ObjectId> for Desktop {
 
 // ---- clipboard ----
 
+/// Where something was copied.
+#[derive(Clone)]
+pub enum Source {
+    Wayland(wl_data_source::WlDataSource),
+    /// In a program of this X server.
+    X11(u32),
+}
+
 /// What was copied. The desktop keeps its own copy of the text, so it can still
 /// be pasted after the program it came from has closed.
 #[derive(Clone)]
 pub struct Clip {
-    source: wl_data_source::WlDataSource,
+    source: Source,
     mimes: Vec<String>,
     kept: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 }
@@ -531,13 +550,13 @@ fn pipe() -> Option<(OwnedFd, OwnedFd)> {
 }
 
 impl Desktop {
-    fn set_clip(&mut self, source: wl_data_source::WlDataSource) {
-        let mimes = source.data::<Mutex<Vec<String>>>().unwrap().lock().unwrap().clone();
+    pub fn set_clip(&mut self, source: Source, mimes: Vec<String>) {
         let kept = Arc::new(Mutex::new(HashMap::new()));
-        for m in KEEP.iter().filter(|k| mimes.iter().any(|m| m == *k)) {
+        let clip = Clip { source, mimes, kept };
+        for m in KEEP.iter().filter(|k| clip.mimes.iter().any(|m| m == *k)) {
             let Some((rd, wr)) = pipe() else { continue };
-            source.send(m.to_string(), wr.as_fd());
-            let kept = kept.clone();
+            self.fetch(&clip.source, m.to_string(), wr);
+            let kept = clip.kept.clone();
             std::thread::spawn(move || {
                 let mut b = Vec::new();
                 if std::fs::File::from(rd).take(16 << 20).read_to_end(&mut b).is_ok() {
@@ -545,17 +564,51 @@ impl Desktop {
                 }
             });
         }
-        if let Some(old) = self.clip.replace(Clip { source, mimes, kept }) {
-            if old.source.is_alive() {
-                old.source.cancelled();
+        if let Some(Clip { source: Source::Wayland(old), .. }) = self.clip.replace(clip) {
+            if old.is_alive() {
+                old.cancelled();
             }
         }
         self.offer_clip();
     }
 
+    /// Is what it was copied in still there?
+    fn lives(&self, s: &Source) -> bool {
+        match s {
+            Source::Wayland(s) => s.is_alive(),
+            Source::X11(n) => self.xs.has(*n),
+        }
+    }
+
+    fn fetch(&self, s: &Source, mime: String, to: OwnedFd) {
+        match s {
+            Source::Wayland(s) => s.send(mime, to.as_fd()),
+            Source::X11(n) => self.xs.tell(*n, ToX::Give(mime, to)),
+        }
+    }
+
+    /// Somebody pastes: have it written there.
+    pub fn give_clip(&self, c: &Clip, mime: String, to: OwnedFd) {
+        let kept = c.kept.lock().unwrap();
+        match kept.get(&mime).or_else(|| kept.values().next().filter(|_| !self.lives(&c.source))) {
+            Some(b) => {
+                let b = b.clone();
+                std::thread::spawn(move || drop(std::io::Write::write_all(&mut std::fs::File::from(to), &b)));
+            }
+            None if self.lives(&c.source) => self.fetch(&c.source, mime, to),
+            None => {}
+        }
+    }
+
     /// Tell the program in front what could be pasted.
     pub fn offer_clip(&mut self) {
         let Some(front) = self.front_surface() else { return };
+        if let Some(Kind::X11(n, _)) = self.front.and_then(|f| self.win(f)).map(|w| &w.kind) {
+            if let Some(c) = self.clip.as_ref().filter(|c| !matches!(c.source, Source::X11(m) if m == *n)) {
+                self.xs.tell(*n, ToX::Offer(c.mimes.clone()));
+            }
+            return;
+        }
         let dh = self.dh.clone();
         for d in self.data_devices.clone() {
             if !d.id().same_client_as(&front) {
@@ -597,7 +650,8 @@ impl Dispatch<wl_data_source::WlDataSource, Mutex<Vec<String>>> for Desktop {
 impl Dispatch<wl_data_device::WlDataDevice, ()> for Desktop {
     fn request(s: &mut Self, _: &Client, _: &wl_data_device::WlDataDevice, req: wl_data_device::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
         if let wl_data_device::Request::SetSelection { source: Some(src), .. } = req {
-            s.set_clip(src);
+            let mimes = src.data::<Mutex<Vec<String>>>().unwrap().lock().unwrap().clone();
+            s.set_clip(Source::Wayland(src), mimes);
         }
     }
     fn destroyed(s: &mut Self, _: ClientId, r: &wl_data_device::WlDataDevice, _: &()) {
@@ -606,18 +660,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for Desktop {
 }
 
 impl Dispatch<wl_data_offer::WlDataOffer, Clip> for Desktop {
-    fn request(_: &mut Self, _: &Client, _: &wl_data_offer::WlDataOffer, req: wl_data_offer::Request, d: &Clip, _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
+    fn request(s: &mut Self, _: &Client, _: &wl_data_offer::WlDataOffer, req: wl_data_offer::Request, d: &Clip, _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
         if let wl_data_offer::Request::Receive { mime_type, fd } = req {
-            let kept = d.kept.lock().unwrap();
-            let own = kept.get(&mime_type).or_else(|| kept.values().next().filter(|_| !d.source.is_alive()));
-            match own {
-                Some(b) => {
-                    let b = b.clone();
-                    std::thread::spawn(move || drop(std::io::Write::write_all(&mut std::fs::File::from(fd), &b)));
-                }
-                None if d.source.is_alive() => d.source.send(mime_type, fd.as_fd()),
-                None => {}
-            }
+            s.give_clip(d, mime_type, fd);
         }
     }
 }

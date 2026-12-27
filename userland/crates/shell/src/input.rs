@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
-    Move(f32, f32),
+    /// How far the pointer goes, and how far the mouse or finger really went.
+    Move((f32, f32), (f32, f32)),
     /// Position as a fraction of the screen (drawing tablets, virtual machines).
     MoveTo(f32, f32),
     Button(u16, bool),
@@ -210,9 +211,9 @@ impl Device {
                         (EV_SW, 0) if r.value == 1 => out.push(Input::LidClosed),
                         (EV_SYN, 0) => {
                             if *rel != (0, 0) {
-                                let (dx, dy) = accelerate(rel.0 as f32, rel.1 as f32, s.pointer_speed);
+                                let raw = (rel.0 as f32, rel.1 as f32);
                                 // before any button in the same report
-                                out.push(Input::Move(dx, dy));
+                                out.push(Input::Move(accelerate(raw.0, raw.1, s.pointer_speed), raw));
                                 *rel = (0, 0);
                             }
                             if let (true, Some((ax, ay))) = (std::mem::take(moved), abs) {
@@ -297,8 +298,8 @@ impl Pad {
                         self.scroll = 0.0;
                     }
                 } else if (dx, dy) != (0.0, 0.0) {
-                    let (x, y) = accelerate(dx * 7.0, dy * 7.0, s.pointer_speed);
-                    out.push(Input::Move(x, y));
+                    let raw = (dx * 7.0, dy * 7.0);
+                    out.push(Input::Move(accelerate(raw.0, raw.1, s.pointer_speed), raw));
                 }
             }
             _ => {}
@@ -350,7 +351,7 @@ mod tests {
             &[(1, BTN_TOOL_FINGER, 1), (1, BTN_TOUCH, 1), (3, 0, 100), (3, 1, 100), (0, 0, 0), (3, 0, 200), (0, 0, 0), (1, BTN_TOUCH, 0)],
         );
         assert_eq!(out.len(), 1);
-        assert!(matches!(out[0], Input::Move(x, y) if x > 50.0 && y == 0.0), "{out:?}");
+        assert!(matches!(out[0], Input::Move((x, y), _) if x > 50.0 && y == 0.0), "{out:?}");
     }
 
     #[test]

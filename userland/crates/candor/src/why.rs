@@ -72,7 +72,6 @@ pub fn what(args: &[String]) {
         };
         let (runs, why) = match &p.answer {
             Answer::Yes(_) => ("runs here", ""),
-            Answer::Perhaps(_, why) => ("may run here", why.as_str()),
             Answer::No(why) => ("cannot run here", why.as_str()),
         };
         println!("{file}: {}, {runs}", p.kind);
@@ -110,4 +109,17 @@ pub fn open(args: &[String]) {
             std::process::exit(1);
         }
     }
+}
+
+/// Scripts for programs from elsewhere ask `ldconfig -p` which libraries there
+/// are. Candor's lie in one folder, so there is no index to print or to renew.
+pub fn libraries(args: &[String]) {
+    if !args.iter().any(|a| a == "-p" || a == "--print-cache") {
+        return;
+    }
+    let names = std::fs::read_dir(program::LIBRARIES).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
+    let mut names: Vec<_> = names.filter(|n| n.contains(".so")).collect();
+    names.sort_unstable();
+    println!("{} libs found", names.len());
+    names.iter().for_each(|n| println!("\t{n} (libc6,x86-64) => {}/{n}", program::LIBRARIES));
 }

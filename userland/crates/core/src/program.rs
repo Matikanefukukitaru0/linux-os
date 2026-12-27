@@ -24,8 +24,6 @@ pub struct Program {
 #[derive(Debug, PartialEq)]
 pub enum Answer {
     Yes(Run),
-    /// It may work. Why it may not.
-    Perhaps(Run, String),
     /// Why not.
     No(String),
 }
@@ -42,22 +40,13 @@ pub enum Run {
 }
 
 const LOOK_FOR: &str = "If its maker offers it for Linux, as an AppImage or a “64-bit” or “x86_64” download, that one can probably run here.";
-const X11: &str = "It seems to be made for X11, the older way to show windows on Linux. Candor only has the newer one, Wayland, so it may say that it cannot find a display.";
 
 /// The libraries that Candor has.
-const LIBRARIES: &str = "/usr/lib64";
+pub const LIBRARIES: &str = "/usr/lib64";
 
 /// What kind of program this file is, or `None` if it is not one.
 pub fn identify(path: &Path) -> Option<Program> {
     // anything else, such as a pipe, might keep us waiting for ever
-    let mut p = look(path)?;
-    if p.answer == Answer::Yes(Run::Itself) && only_x11(path) {
-        p.answer = Answer::Perhaps(Run::Itself, X11.into());
-    }
-    Some(p)
-}
-
-fn look(path: &Path) -> Option<Program> {
     let m = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
     let name = path.file_name()?.to_string_lossy().into_owned();
     let real = std::fs::canonicalize(path).unwrap_or(path.into());
@@ -74,7 +63,7 @@ pub fn glance(path: &Path) -> Option<(&'static str, u32, bool)> {
         "txt" | "md" | "csv" | "log" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf" | "mp3" | "mp4" | "zip" | "gz" | "xz" | "html" | "json" | "part" => return None,
         _ => {}
     }
-    let p = look(path)?;
+    let p = identify(path)?;
     let icon = if p.text { "terminal" } else { "app-window" };
     Some(if matches!(p.answer, Answer::No(_)) { (icon, 0x8A93A3, false) } else { (icon, if p.text { 0x3E8E7E } else { 0x2B8A9E }, true) })
 }
@@ -236,7 +225,7 @@ fn lacking(missing: &[String]) -> (String, bool) {
         return ("It needs Vulkan, the newer way to 3D graphics. Candor offers only OpenGL so far.".into(), false);
     }
     let what = if any(&["libX11", "libxcb"]) {
-        "the ones for X11, the older way to show windows"
+        "some of the rarer ones for X11, the older way to show windows"
     } else if any(&["libQt", "libKF"]) {
         "the Qt toolkit"
     } else if any(&["libwebkit", "libjavascriptcore"]) {
@@ -549,17 +538,8 @@ fn uses(path: &Path) -> BTreeSet<String> {
     e.gather(&Around { there: &|_| true, load: &load, here: real.parent().unwrap_or(Path::new("/")).to_string_lossy().into_owned() }).names
 }
 
-const WAYLAND: [&str; 3] = ["libwayland-client.so.0", "libgtk-3.so.0", "libgdk-3.so.0"];
-
-fn only_x11(path: &Path) -> bool {
-    // Reading a big one to the end would take longer than anyone wants to wait
-    // for a question. If it is one of these, it says so when it gives up.
-    if std::fs::metadata(path).map_or(0, |m| m.len()) > 30 << 20 {
-        return false;
-    }
-    let u = uses(path);
-    ["libX11.so.6", "libxcb.so.1"].iter().any(|l| u.contains(*l)) && !WAYLAND.iter().any(|l| u.contains(*l)) && !mentions(path)
-}
+/// Whoever uses one of these can open windows.
+const SHOWING: [&str; 5] = ["libwayland-client.so.0", "libgtk-3.so.0", "libgdk-3.so.0", "libX11.so.6", "libxcb.so.1"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Windows {
@@ -576,7 +556,7 @@ pub fn knows_windows(path: &Path, how: &Run) -> Windows {
         Run::Image | Run::Inside(_) => return Windows::Yes,
         Run::Itself => {}
     }
-    let shows = |p: &Path| uses(p).iter().any(|l| WAYLAND.contains(&l.as_str()) || l == "libX11.so.6" || l == "libxcb.so.1");
+    let shows = |p: &Path| uses(p).iter().any(|l| SHOWING.contains(&l.as_str()));
     // Many are only a small starter for a library that lies beside it.
     let beside = || {
         let Some(dir) = path.parent().and_then(|d| std::fs::read_dir(d).ok()) else { return false };
@@ -591,9 +571,10 @@ pub fn knows_windows(path: &Path, how: &Run) -> Windows {
     }
 }
 
-/// Those that open windows without help have to look for the desktop by this name.
+/// Those that open windows without help have to look for the desktop, or for
+/// what helps with that, by name.
 fn mentions(path: &Path) -> bool {
-    let name = b"WAYLAND_DISPLAY";
+    const NAMES: [&[u8]; 2] = [b"WAYLAND_DISPLAY", b"libX11.so"];
     let Ok(mut f) = File::open(path) else { return false };
     let mut b = vec![0; 1 << 18];
     let mut kept = 0;
@@ -602,11 +583,11 @@ fn mentions(path: &Path) -> bool {
             break;
         }
         let end = kept + n;
-        if b[..end].windows(name.len()).any(|w| w == name) {
+        if NAMES.iter().any(|name| b[..end].windows(name.len()).any(|w| w == *name)) {
             return true;
         }
         // it may lie across two pieces
-        kept = end.min(name.len() - 1);
+        kept = end.min(NAMES[0].len() - 1);
         b.copy_within(end - kept..end, 0);
     }
     false
@@ -681,8 +662,8 @@ pub fn hint(said: &str) -> Option<String> {
         }
     }
     let said = said.to_lowercase();
-    let display = ["cannot open display", "could not open display", "can't open display", "could not connect to display", "no display", "missing x server", "no x11 display", "x11 display variable", "find the qt platform plugin \"wayland\""];
-    display.iter().any(|d| said.contains(d)).then(|| "It wants X11, the older way to show windows on Linux. Candor has the newer one, Wayland.".into())
+    let display = ["cannot open display", "could not open display", "can't open display", "could not connect to display", "no display", "missing x server", "no x11 display", "x11 display variable"];
+    display.iter().any(|d| said.contains(d)).then(|| "It wants to show a window the older way, with X11, and got no answer from what Candor has for that.".into())
 }
 
 /// How it ended, in words, and how bad that is.
@@ -869,7 +850,6 @@ mod tests {
         assert!(h.contains("Vulkan") && h.ends_with("libvulkan.so.1."), "{h}");
         assert_eq!(hint("x: error while loading shared libraries: libfoo.so.3: cannot").unwrap(), "It needs parts that neither it nor Candor brings. It asked for libfoo.so.3.");
         assert!(hint("Gtk-WARNING: cannot open display: ").unwrap().contains("X11"));
-        assert!(hint("qt.qpa.plugin: Could not find the Qt platform plugin \"wayland\" in \"\"").unwrap().contains("X11"));
         let h = hint("implib-gen: libvulkan.so.1: failed to load library 'libvulkan.so.1' via dlopen: libvulkan.so.1: cannot open shared object file: No such file or directory\nIt: Assertion `0' failed.").unwrap();
         assert!(h.contains("Vulkan") && h.ends_with("it looked for libvulkan.so.1."), "{h}");
         assert_eq!(hint(&format!("cannot load libvulkan.so.1: cannot open shared object file\n{}", "it goes on without. ".repeat(30))), None);

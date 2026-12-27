@@ -83,10 +83,16 @@ conf() { # name, more options
 	rm -f "$SYS"/usr/lib64/*.la
 }
 
-mes() { # name, more options
+mes() { mes_setup "$@"; at_home; mes_make; } # name, more options
+# some look up where another one is installed, and would then search this PC's
+# build folder on every other PC
+at_home() { find . -maxdepth 3 -name '*config*.h' -exec sed -i "s|\"$SYS/usr|\"/usr|g; s|\"$SYS/etc|\"/etc|g" {} +; }
+mes_setup() {
 	local n=$1 s; s=$(src "$n"); shift; room "$n"
 	env -u CC -u CXX python3 "$(src meson)/meson.py" setup . "$s" --cross-file "$LIBS/cross.ini" --native-file "$LIBS/native.ini" --prefix=/usr \
 		--libdir=lib64 --sysconfdir=/etc --localstatedir=/var --buildtype=plain -Db_ndebug=true --wrap-mode=nodownload "$@"
+}
+mes_make() {
 	ninja -j"$JOBS"
 	DESTDIR=$SYS python3 "$(src meson)/meson.py" install --no-rebuild > /dev/null
 }
@@ -126,7 +132,7 @@ recipes() {
 	# windows
 	lib wayland "expat libffi"
 	lib wayland-protocols "wayland"
-	lib libxkbcommon ""
+	lib libxkbcommon "libxcb"
 	lib xkeyboard-config ""
 	lib xorgproto ""
 	lib xcb-proto ""
@@ -147,6 +153,20 @@ recipes() {
 	lib libICE "xorgproto xtrans"
 	lib libSM "libICE util-linux"
 	lib libepoxy "libX11"
+	lib libxshmfence "xorgproto"
+	lib libXxf86vm "libXext"
+	lib libXScrnSaver "libXext"
+	lib libXft "libXrender fontconfig"
+	lib libXpm "libX11"
+	lib libXt "libX11 libSM"
+	lib libXmu "libXt libXext"
+	lib libXaw "libXmu libXpm"
+	lib xcb-util "libxcb"
+	lib xcb-util-image "xcb-util"
+	lib xcb-util-keysyms "libxcb"
+	lib xcb-util-renderutil "libxcb"
+	lib xcb-util-wm "libxcb"
+	lib xcb-util-cursor "xcb-util-image xcb-util-renderutil"
 	# GTK, and what it brings along
 	lib dbus "expat"
 	lib at-spi2-core "glib dbus libXtst"
@@ -165,12 +185,27 @@ recipes() {
 	lib libglvnd "libXext"
 	lib mesa-tools ""
 	lib llvm ""
-	lib mesa "llvm mesa-tools libglvnd libdrm wayland-protocols expat zlib"
+	lib mesa "llvm mesa-tools libglvnd libdrm wayland-protocols expat zlib libxshmfence libXxf86vm libXfixes libXrandr xcb-util-keysyms"
+	# the X server
+	lib nettle ""
+	lib libfontenc "xorgproto zlib"
+	lib libXfont2 "libfontenc xtrans"
+	lib libxcvt ""
+	lib libxkbfile "libX11"
+	lib xkbcomp "libxkbfile"
+	lib xwayland "mesa xkbcomp nettle libXfont2 libxcvt pixman libepoxy"
 	# sound, as programs play it, and the films they show with it
 	lib libsndfile ""
 	lib pulseaudio "libsndfile glib"
 	lib alsa-plugins "alsa-lib pulseaudio"
 	lib ffmpeg ""
+	# small ones that every system is said to have
+	lib libusb ""
+	lib libdatrie ""
+	lib libthai "libdatrie"
+	lib p11-kit "libffi"
+	lib glu "libglvnd"
+	lib libxcrypt ""
 	# not a library, but many programs are started by a script for it
 	lib bash ""
 }
@@ -228,7 +263,7 @@ make_wayland() {
 make_wayland_protocols() { mes wayland-protocols -Dtests=false; }
 make_libxkbcommon() {
 	ln -sfn "$(echo "$SRC"/libxkbcommon-xkbcommon-*)" "$SRC/libxkbcommon-1"
-	mes libxkbcommon -Denable-tools=false -Denable-x11=false -Denable-docs=false -Denable-wayland=false -Denable-xkbregistry=false -Denable-bash-completion=false
+	mes libxkbcommon -Denable-tools=false -Denable-x11=true -Denable-docs=false -Denable-wayland=false -Denable-xkbregistry=false -Denable-bash-completion=false
 }
 
 make_xkeyboard_config() { mes xkeyboard-config -Dcompat-rules=true -Dxorg-rules-symlinks=false -Dnls=false; }
@@ -255,6 +290,20 @@ make_libXinerama() { xorg libXinerama; }
 make_libXtst() { xorg libXtst; }
 make_libICE() { xorg libICE; }
 make_libSM() { xorg libSM --with-libuuid; }
+make_libxshmfence() { xorg libxshmfence --with-shared-memory-dir=/dev/shm; }
+make_libXxf86vm() { xorg libXxf86vm; }
+make_libXScrnSaver() { xorg libXScrnSaver; }
+make_libXft() { xorg libXft; }
+make_libXpm() { xorg libXpm --disable-open-zfile ac_cv_search_gettext=no; }
+make_libXt() { xorg libXt CC_FOR_BUILD=gcc CFLAGS_FOR_BUILD=-O1; }
+make_libXmu() { xorg libXmu; }
+make_libXaw() { xorg libXaw --disable-xaw6; }
+make_xcb_util() { xorg xcb-util; }
+make_xcb_util_image() { xorg xcb-util-image; }
+make_xcb_util_keysyms() { xorg xcb-util-keysyms; }
+make_xcb_util_renderutil() { xorg xcb-util-renderutil; }
+make_xcb_util_wm() { xorg xcb-util-wm; }
+make_xcb_util_cursor() { xorg xcb-util-cursor; }
 make_libepoxy() {
 	# only descriptions of EGL, for programs that bring or find their own graphics driver
 	cp -r "$(src mesa)"/include/{EGL,KHR} "$SYS/usr/include/"
@@ -330,10 +379,38 @@ make_llvm() { # turns what programs want drawn into code for the processor, wher
 	rm -rf here there # 2 GB
 }
 make_mesa() {
-	mes mesa -Dplatforms=wayland -Dgallium-drivers=crocus,iris,virgl,llvmpipe -Dvulkan-drivers= -Dvideo-codecs= -Dglx=disabled -Degl=enabled -Dgbm=enabled \
+	mes mesa -Dplatforms=wayland,x11 -Dgallium-drivers=crocus,iris,virgl,llvmpipe -Dvulkan-drivers= -Dvideo-codecs= -Dglx=dri -Degl=enabled -Dgbm=enabled \
 		-Dglvnd=enabled -Dgles1=disabled -Dgles2=enabled -Dllvm=enabled -Dshared-llvm=disabled -Dmesa-clc=system -Dprecomp-compiler=system -Dxmlconfig=enabled -Dexpat=enabled \
 		-Dzstd=disabled -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dspirv-tools=disabled
 }
+# Starts by itself when a program asks for it, and draws into the windows of our own desktop.
+make_xwayland() {
+	mes_setup xwayland -Dxvfb=false -Dxwayland_ei=false -Dlibdecor=false -Dxdmcp=false -Dxdm-auth-1=false -Dipv6=false -Dsystemd_notify=false \
+		-Dxselinux=false -Dglamor=true -Dglx=true -Dglx_dri=true -Ddri3=true -Dsha1=libnettle -Dlibunwind=false -Ddocs=false -Ddevel-docs=false -Ddocs-pdf=false \
+		-Dxkb_dir=/usr/share/X11/xkb -Dxkb_bin_dir=/usr/bin -Dxkb_output_dir=/run/user -Ddefault_font_path=built-ins -Dvendor_name=Candor -Dvendor_name_short=Candor
+	# where it finds what draws in 3D once it is on a PC, instead of here
+	sed -i "s|\"$SYS/usr/lib64/dri\"|\"/usr/lib64/dri\"|" include/dix-config.h; grep -q '"/usr/lib64/dri"' include/dix-config.h
+	mes_make
+}
+make_libusb() { conf libusb --disable-udev; }
+make_libdatrie() { conf libdatrie --disable-doxygen-doc; }
+make_libthai() { # its list of words is made with a tool from the one above
+	room libthai; mkdir -p "$LEND"
+	printf '#!/bin/sh\nexec "%s" --library-path "%s" "%s" "$@"\n' "$SYS/lib64/ld-linux-x86-64.so.2" "$SYS/usr/lib64" "$SYS/usr/bin/trietool" > "$LEND/trietool"
+	chmod 755 "$LEND/trietool"
+	TRIETOOL=$LEND/trietool conf libthai --disable-doxygen-doc
+}
+make_p11_kit() { mes p11-kit -Dtrust_module=disabled -Dsystemd=disabled -Dman=false -Dnls=false -Dgtk_doc=false -Dtest=false -Dbash_completion=disabled; }
+make_glu() { mes glu -Dgl_provider=glvnd; }
+make_libxcrypt() { conf libxcrypt --enable-obsolete-api=glibc --disable-werror; }
+make_nettle() { # goes into the server, as it needs one function
+	conf nettle --disable-public-key --disable-shared --enable-static --disable-documentation --disable-openssl --disable-assembler
+}
+make_libfontenc() { xorg libfontenc; }
+make_libXfont2() { xorg libXfont2 --disable-freetype --disable-bdfformat --disable-pcfformat --disable-snfformat --disable-fc; }
+make_libxcvt() { mes libxcvt; }
+make_libxkbfile() { mes libxkbfile; }
+make_xkbcomp() { xorg xkbcomp; }
 make_libsndfile() { CFLAGS="$CFLAGS -std=gnu17" conf libsndfile --disable-external-libs --disable-mpeg --disable-alsa --disable-sqlite --disable-full-suite --disable-octave; }
 # Only what programs speak to a sound server with. The server is our own.
 make_pulseaudio() {
@@ -373,7 +450,7 @@ shared() {
 		# for finding mistakes in programs, for other systems, or not asked for by anyone
 		libmemusage* | libpcprofile* | libc_malloc_debug* | libnss_compat* | libnss_db* | libnss_hesiod* | libnsl* | libthread_db*) continue ;;
 		libpcre2-16* | libpcre2-32* | libpcre2-posix* | libcairo-script* | libgmpxx* | libharfbuzz-subset* | libgirepository* | libhistory* | libreadline*) continue ;;
-		libxcb-composite* | libxcb-damage* | libxcb-dbe* | libxcb-dpms* | libxcb-record* | libxcb-res* | libxcb-screensaver* | libxcb-xf86dri* | libxcb-xv*) continue ;;
+		libxcb-dbe* | libxcb-xf86dri* | libxcb-xvmc*) continue ;;
 		esac
 		$HOSTED-strip --strip-unneeded -o "$l/$n" "$f"
 		chmod 755 "$l/$n"
@@ -391,9 +468,13 @@ shared() {
 	done
 
 	rm "$l"/pulseaudio/libpulsedsp.so "$l"/alsa-lib/*_conf_pulse.so
-	for f in bash dbus-daemon; do $HOSTED-strip -o "$r/bin/$f" "$SYS/usr/bin/$f"; chmod 755 "$r/bin/$f"; done
+	# what programs for X11 draw to, what reads the keyboard for it, and what it
+	# asks about the ways to draw in 3D when the processor does that
+	for f in bash dbus-daemon Xwayland xkbcomp; do $HOSTED-strip -o "$r/bin/$f" "$SYS/usr/bin/$f"; chmod 755 "$r/bin/$f"; done
+	if grep -rlE "$SYS/(usr/(share|lib)|etc|var)" "$l" "$r/bin" | sed 's|^|looks for files in the build folder: |' | grep .; then return 1; fi
 	# starts whatever opens a file, for programs that have one opened
 	mkdir -p "$r/usr/libexec"; $HOSTED-strip -o "$r/usr/libexec/gio-launch-desktop" "$SYS/usr/libexec/gio-launch-desktop"; chmod 755 "$r/usr/libexec/gio-launch-desktop"
+	mkdir -p "$l/dri"; $HOSTED-strip --strip-unneeded -o "$l/dri/swrast_dri.so" "$SYS/usr/lib64/dri/libdril_dri.so"; chmod 755 "$l/dri/swrast_dri.so"
 	# which programs need the graphics driver to behave differently, and who draws
 	mkdir -p "$r/usr/share/glvnd/egl_vendor.d"; cp "$SYS"/usr/share/glvnd/egl_vendor.d/*.json "$r/usr/share/glvnd/egl_vendor.d/"
 	cp -r "$SYS/usr/share/drirc.d" "$r/usr/share/"
@@ -405,6 +486,7 @@ shared() {
 	cp -r "$SYS"/usr/share/xkeyboard-config-2/{compat,keycodes,types} "$d/"
 	cp "$SYS"/usr/share/xkeyboard-config-2/rules/{evdev,base} "$d/rules/"
 	cp "$SYS"/usr/share/xkeyboard-config-2/symbols/{us,pc,????*} "$d/symbols/" 2> /dev/null || true # leaves out folders
+	mkdir -p "$d/geometry"; cp "$SYS/usr/share/xkeyboard-config-2/geometry/pc" "$d/geometry/" # X servers do not start without a picture of one
 	# how to tell what is in a file, for programs that open pictures and documents
 	d=$OUT/mime; rm -rf "$d"; mkdir -p "$d/packages" "$r/usr/share/mime"
 	cp "$(src shared-mime-info)/data/freedesktop.org.xml.in" "$d/packages/freedesktop.org.xml"
@@ -432,7 +514,7 @@ shared_licences() {
 			{ echo "=== ${f#"$SRC/"}"; cat "$f"; echo; } >> "$1/$n.txt"; found=1
 		done
 		# these say it at the top of their source instead
-		for f in "$SRC/$name"/{xf86drm.c,src/gbm/main/gbm.c}; do
+		for f in "$SRC/$name"/{xf86drm.c,src/gbm/main/gbm.c,include/GL/glu.h}; do
 			[ -f "$f" ] || continue
 			{ echo "=== ${f#"$SRC/"}"; sed '/^#include/Q' "$f"; } >> "$1/$n.txt"; found=1
 		done

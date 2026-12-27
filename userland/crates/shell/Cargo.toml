@@ -13,3 +13,4 @@ tiny-skia.workspace = true
 drm.workspace = true
 wayland-server.workspace = true
 wayland-protocols.workspace = true
+x11rb.workspace = true

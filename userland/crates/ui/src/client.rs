@@ -9,6 +9,7 @@ use std::ffi::CString;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::*;
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1 as shape_dev, wp_cursor_shape_manager_v1 as shape_mgr};
@@ -218,7 +219,10 @@ pub fn run(mut app: impl App) {
         }
         poll(&mut fds, wait);
         if let Some(g) = guard {
-            if fds[0].revents != 0 && g.read().is_err() {
+            // “Would block” is no failure: the library also says so if all that
+            // came was for itself, such as a number that is free again.
+            let gone = |e: &WaylandError| !matches!(e, WaylandError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+            if fds[0].revents != 0 && g.read().as_ref().is_err_and(gone) {
                 break;
             }
         }

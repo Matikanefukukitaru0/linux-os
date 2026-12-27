@@ -18,3 +18,4 @@ pub mod settings;
 pub mod sound;
 pub mod why;
 pub mod words;
+pub mod x11;

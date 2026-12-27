@@ -228,7 +228,7 @@ Which ones, was decided by counting: `tools/library-survey.py` went through the 
 popular programs (browsers, editors, chat, games, graphics) and listed what they expect
 from the system and do not bring along. What several of them want is there: glibc and the C++ runtime,
 GLib, GTK 3 with what it draws and writes with, the X11 and Wayland client libraries,
-fonts, NSS, CUPS, ALSA, PulseAudio and udev as libraries, the parts of FFmpeg that browsers need for films, D-Bus, and a few small ones. With them come some
+fonts, NSS, CUPS, libusb, ALSA, PulseAudio and udev as libraries, the parts of FFmpeg that browsers need for films, D-Bus, and a few small ones. With them come some
 things that programs look for: certificates (Mozilla's list), time zones, text encodings,
 the fonts, a list of file types, a keyboard, and Bash for their start scripts.
 
@@ -236,7 +236,7 @@ the fonts, a list of file types, a keyboard, and Bash for their start scripts.
 builds first, so nothing is taken from the system that you build on. Candor's own apps use none of it. The
 libraries take room on the disk, but no memory until a program asks for them.
 
-Not there on purpose, for now: Vulkan, X11 itself, and libraries for 32-bit programs.
+Not there on purpose, for now: Vulkan, and libraries for 32-bit programs.
 
 What that comes to, tried with the makers' own downloads in the emulator:
 
@@ -250,6 +250,38 @@ What that comes to, tried with the makers' own downloads in the emulator:
 | Krita, Telegram, Sublime Text, Blender | work, with 3D graphics; Blender was only tried with a graphics chip |
 | Zed | works; it warns when the processor draws |
 | Kdenlive | works: takes in a film and plays it, with sound; its first start is long |
+| KeePassXC (Qt 5), Arduino IDE 1.8 (Java 8), GIMP 2.10 (GTK 2) | work; all three only know X11 |
+| A small game made with Godot 3.6 | works, with looking around by mouse and full screen; it only knows X11 as well |
+
+### Programs that only know X11
+
+X11 programs draw to a server, and somebody has to manage their windows. The server is Xwayland, which shows what it
+gets on a Wayland desktop. The manager is a part of Candor's desktop (`shell/src/xwm.rs`, `x11.rs`), so
+these windows get the same titles, the same taskbar and the same rules as all others.
+
+Usually all X11 programs share one server, that runs all the time or stays once it was needed. Here, **every program has
+its own**:
+
+- The steward gives each program from elsewhere a number, `DISPLAY=:7` for example, and nothing else. Whoever runs the program
+  (`apps/src/x11.rs`) listens at that address. Only at the first knock it starts the server, which then takes over the waiting guest.
+  Programs that speak Wayland never knock.
+- The server runs in the same group as its program. So its memory and its work count as the program's, in the
+  Task Manager and in every explanation; it is paused and slowed down along with it, and it goes when the program goes.
+  It takes about 9 MB, or more once there are large windows.
+- The server connects to the desktop twice, once to show pictures and once to be managed, over a second
+  socket that is only for this. The windows of both sides are matched by a number that the server puts on each (`xwayland-shell`).
+- Programs on different servers cannot see each other's windows or keys, as they could on a shared one. That is order, not a
+  locked door: all programs run as the same user.
+- Copy and paste is carried from one server to the other and to Wayland programs by the desktop (`xclip.rs`), and what was
+  copied stays when the program ends.
+
+A few things that only X11 programs do: menus are bare windows that hold on to the mouse, so when you click on
+something of the desktop's, it closes them for the program. Old games make a window as large as the screen instead of asking for
+full screen, and get that. Games that turn the view with the mouse are told how far it really moved,
+without the acceleration of the pointer.
+
+With a graphics chip that Candor knows, the server draws with it as well (glamor), and programs get at it directly. Otherwise
+everything goes through shared memory. OpenGL is there in both cases (GLX 1.4, up to OpenGL 4.6).
 
 ### 3D graphics
 

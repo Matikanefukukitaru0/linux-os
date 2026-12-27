@@ -197,12 +197,18 @@ image() {
 	install -m755 "$OUT/candor" "$r/bin/candor"
 	local a
 	for a in $("$OUT/candor" --list); do ln -sf candor "$r/bin/$a"; done
-	ln -sf ../bin/candor "$r/sbin/init"
+	ln -sf ../bin/candor "$r/sbin/init"; ln -sf ../bin/candor "$r/sbin/ldconfig"
+	"$OUT/candor" --pointers "$r/usr/share/icons/default"
 	install -m755 "$OUT/mke2fs" "$OUT/e2fsck" "$r/sbin/"
 	install -m755 image/dhcp.sh "$r/usr/lib/candor/dhcp.sh"
 	install -m755 "$OUT/wpa_supplicant" "$r/sbin/"
 	ln -s ../bin/busybox "$r/sbin/modprobe" # where the kernel looks for it
-	drivers "$r"
+	# they only change along with the kernel, and packing them takes a while
+	local have; have=$(cat "$OUT/linux" tools/pick-firmware.py sources.txt | sha256sum)
+	if [ "$(cat "$OUT/drivers.for" 2> /dev/null)" != "$have" ]; then
+		rm -rf "$OUT/drivers" "$OUT/drivers.for"; drivers "$OUT/drivers"; echo "$have" > "$OUT/drivers.for"
+	fi
+	cp -r "$OUT/drivers/." "$r/"
 	shared "$r"
 	ln -sf /run/resolv.conf "$r/etc/resolv.conf"
 	ln -sf /proc/mounts "$r/etc/mtab"

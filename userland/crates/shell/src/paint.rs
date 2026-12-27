@@ -69,6 +69,9 @@ impl Desktop {
                 self.surface(cv, &p.surf, x, y);
             }
         }
+        for f in &self.floats {
+            self.surface(cv, &f.surf, f.at.x, f.at.y);
+        }
         for (id, shade) in [(PanelId::Bar, 0), (PanelId::Start, 110), (PanelId::Why, 110), (PanelId::Net, 110), (PanelId::Sound, 110), (PanelId::Toasts, 0), (PanelId::Flash, 60), (PanelId::Menu, 90)] {
             self.panel(cv, id, shade);
         }
@@ -161,8 +164,8 @@ impl Desktop {
         for (i, (part, ic)) in [(Part::Close, "x"), (Part::Max, if max { "copy" } else { "square" }), (Part::Min, "minus")].iter().enumerate() {
             let b = rect(bar.right() - 46 * (i as i32 + 1), bar.y, 46, TITLE);
             let over = *self.target() == Target::Frame(w.id, *part);
-            let mut c = ink;
-            if over {
+            let mut c = if *part == Part::Max && w.fixed() { scale(th.dim, 120) } else { ink };
+            if over && !(*part == Part::Max && w.fixed()) {
                 let old = cv.push_clip(b);
                 if *part == Part::Close {
                     cv.round_rect(rect(bar.x, bar.y, bar.w, bar.h + 20), round, rgb(0xC8371F));

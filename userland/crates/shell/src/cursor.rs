@@ -96,8 +96,49 @@ impl Shapes {
         ])
     }
 
+    /// The same shapes as files, for programs that draw their own pointer.
+    pub fn write_theme(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir.join("cursors"))?;
+        std::fs::write(dir.join("index.theme"), "[Icon Theme]\nName=Candor\n")?;
+        let glass = lines(&[&[(10.0, 6.0), (22.0, 6.0), (22.0, 9.0), (17.0, 16.0), (22.0, 23.0), (22.0, 26.0), (10.0, 26.0), (10.0, 23.0), (15.0, 16.0), (10.0, 9.0)]], true);
+        let mut no = PathBuilder::new();
+        no.push_circle(16.0, 16.0, 8.5);
+        no.push_path(&lines(&[&[(10.2, 10.2), (21.8, 21.8)]], false));
+        let extra = [(wire(&glass), "wait watch"), (wire(&no.finish().unwrap()), "not-allowed no-drop crossed_circle forbidden circle dnd-none")];
+        let known = [
+            (Cursor::Arrow, "default left_ptr arrow top_left_arrow progress left_ptr_watch half-busy help question_arrow context-menu copy alias X_cursor right_ptr"),
+            (Cursor::Hand, "pointer hand1 hand2 pointing_hand grab openhand"),
+            (Cursor::Text, "text xterm ibeam vertical-text"),
+            (Cursor::ResizeH, "ew-resize e-resize w-resize col-resize sb_h_double_arrow h_double_arrow left_side right_side size_hor split_h"),
+            (Cursor::ResizeV, "ns-resize n-resize s-resize row-resize sb_v_double_arrow v_double_arrow top_side bottom_side size_ver split_v"),
+            (Cursor::ResizeNwSe, "nwse-resize nw-resize se-resize top_left_corner bottom_right_corner size_fdiag bd_double_arrow"),
+            (Cursor::ResizeNeSw, "nesw-resize ne-resize sw-resize top_right_corner bottom_left_corner size_bdiag fd_double_arrow"),
+            (Cursor::Move, "move all-scroll fleur grabbing closedhand size_all dnd-move"),
+            (Cursor::Cross, "crosshair cross cell tcross plus"),
+        ];
+        let all = known.iter().map(|(c, names)| (&self.get(*c).1, self.get(*c).2, *names)).chain(extra.iter().map(|(px, names)| (px, (16, 16), *names)));
+        for (px, hot, names) in all {
+            // one picture, "24" large as others count, see Xcursor(3)
+            let head = [0x7275_6358, 16, 0x1_0000, 1, 0xfffd_0002, 24, 28, 36, 0xfffd_0002, 24, 1, SIZE as u32, SIZE as u32, hot.0 as u32, hot.1 as u32, 0];
+            let file: Vec<u8> = head.iter().chain(px).flat_map(|v| v.to_le_bytes()).collect();
+            let mut names = names.split(' ');
+            let first = names.next().unwrap();
+            std::fs::write(dir.join("cursors").join(first), file)?;
+            for n in names {
+                std::os::unix::fs::symlink(first, dir.join("cursors").join(n))?;
+            }
+        }
+        Ok(())
+    }
+
     fn get(&self, c: Cursor) -> &(Cursor, Vec<u32>, (i32, i32)) {
         self.0.iter().find(|s| s.0 == c).unwrap_or(&self.0[0])
+    }
+
+    /// The usual one, for others to use.
+    pub fn arrow(&self) -> crate::xwm::Arrow {
+        let (_, px, hot) = self.get(Cursor::Arrow);
+        (px.clone(), SIZE, *hot)
     }
 
     pub fn hotspot(&self, c: Cursor) -> (i32, i32) {

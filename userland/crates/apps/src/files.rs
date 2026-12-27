@@ -812,7 +812,7 @@ impl Files {
         ];
         if let Some(q) = program::identify(p) {
             v[0].1 = capital(&q.kind);
-            v.insert(1, ("Runs here".into(), match q.answer { CanRun::Yes(_) => "Yes", CanRun::Perhaps(..) => "Perhaps", CanRun::No(_) => "No. Open it to see why" }.into()));
+            v.insert(1, ("Runs here".into(), match q.answer { CanRun::Yes(_) => "Yes", CanRun::No(_) => "No. Open it to see why" }.into()));
         }
         if let Ok(t) = m.map(|m| std::os::unix::fs::MetadataExt::mtime(&m)) {
             let l = clock::local(&self.settings.zone, t);

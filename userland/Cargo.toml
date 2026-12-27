@@ -23,6 +23,8 @@ wayland-client = "0.31"
 wayland-server = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "server", "staging", "unstable"] }
 drm = "0.14"
+# speaking to the X server that older programs draw to
+x11rb = { version = "0.14", default-features = false, features = ["composite", "xfixes", "render", "xtest", "shape"] }
 vte = "0.15"
 # getting things from the internet
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }

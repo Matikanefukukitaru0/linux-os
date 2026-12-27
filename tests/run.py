@@ -441,11 +441,6 @@ int main(int argc, char **argv) {
     gtk_main();
 }
 """
-X11 = """
-#include <X11/Xlib.h>
-#include <stdio.h>
-int main() { if (XOpenDisplay(0)) return 0; fprintf(stderr, "x11only: cannot open display: \\n"); return 1; }
-"""
 
 
 def shared_programs(d):
@@ -469,7 +464,6 @@ def shared_programs(d):
     build("window", GTK, gcc, *flags("gtk+-3.0"))
     build("loading", LOADING, gcc, *flags("gtk+-3.0"))
     build("game", "int play(); int main() { return play(); }", gcc, f"{d}/libfmod.so.13")
-    build("x11only", X11, gcc, *flags("x11"))
     os.remove(f"{d}/libfmod.so.13")
 
     # An AppImage: a small program, and behind it a filesystem with the real one.
@@ -508,7 +502,7 @@ def programs_shared():
         def go(name, folder=home):
             v.sh(f"open {folder}/{name}")
             assert wait(lambda: any(a["name"] == name and a["open"] for a in v.state()["apps"]), 8), name
-            time.sleep(0.6)
+            time.sleep(1.2)
             v.keys("ret")
 
         settings(v, zone="Europe/Paris")
@@ -516,7 +510,7 @@ def programs_shared():
         v.sh(f"cp -r /media/HOLIDAY/* {home}/; chown -R 1000:1000 {home}")
         words = v.sh(f"cd {home}; what * 2>&1", 30)
         for w in ("shared-c: Linux program, 64-bit, runs here", "shared-cpp: Linux program, 64-bit, runs here", "window: Linux program, 64-bit, runs here", "Drawing.AppImage: AppImage, runs here",
-                  "game: Linux program, 64-bit, cannot run here", "Missing: libfmod.so.13", "x11only: Linux program, 64-bit, may run here", "Wayland"):
+                  "game: Linux program, 64-bit, cannot run here", "Missing: libfmod.so.13"):
             assert w in words, f"{w}\n{words}"
 
         for name, wanted in (("shared-c", "14:00 CEST"), ("shared-cpp", "n=42")):
@@ -551,11 +545,153 @@ def programs_shared():
         assert wait(lambda: not stuck(), 4), "still called stuck"
         v.sh("for p in /sys/fs/cgroup/apps/program-*; do echo 1 > $p/cgroup.kill; done")
 
-        for name in ("game", "x11only", "Broken.AppImage"):
+        for name in ("game", "Broken.AppImage"):
             go(name)
             time.sleep(1.5)
             shot(v, f"shared-{name}")
             v.keys("esc")
+
+
+def old_programs():
+    """Programs that only know X11, on a stick."""
+    tools, d = f"{OUT}/tools", f"{WORK}/old"
+    env = {**os.environ, "PATH": f"{tools}/gcc/bin:{os.environ['PATH']}"}
+    os.mkdir(d)
+    here = os.path.dirname(__file__)
+    for name, *more in (("old", "-lX11"), ("glx", "-lGL", "-lX11")):
+        subprocess.run(["x86_64-candor-linux-gnu-gcc", "-w", "-o", f"{d}/{name}", f"{here}/{name}.c", *more], check=True, env=env)
+    shutil.copy(f"{d}/old", f"{d}/other")
+    f = stick("stick")
+    subprocess.run(["mcopy", "-i", f, *glob.glob(f"{d}/*"), "::"], check=True)
+    return f
+
+
+def run_old(v, name):
+    """Run one of them and return what it says about itself, and where it is."""
+    v.sh(f"open /home/you/{name}")
+    assert wait(lambda: any(a["name"] == name and a["open"] for a in v.state()["apps"]), 8), name
+    time.sleep(1.2)
+    v.keys("ret")
+    notes = lambda: v.sh(f"cat /home/you/{name}.txt 2>/dev/null; echo").split("\n")
+
+    def place(line=r"at (\d+),(\d+) size (\d+),(\d+)$"):
+        at = [m for m in (re.match(line, n) for n in notes()) if m]
+        return tuple(map(int, at[-1].groups())) if at else None
+
+    assert wait(place, 20), f"{name} has no window: {notes()}"
+    time.sleep(1)
+    return notes, place
+
+
+@test
+def programs_x11():
+    """Programs from before Wayland run in windows like all others, each with an X server of its own."""
+    f = old_programs()
+    with start() as v:
+        plug(v, "s", f)
+        v.sh("cp /media/HOLIDAY/* /home/you/; chown -R 1000:1000 /home/you")
+        assert not v.sh("pidof Xwayland; ls /tmp/.X11-unix 2>/dev/null").strip(), "X11 is there although nobody asked for it"
+        assert "old: Linux program, 64-bit, runs here" in v.sh("cd /home/you; what old")
+        notes, place = run_old(v, "old")
+        x, y, w, h = place()
+        shot(v, "old")
+        assert v.pixel(x + 60, y + 100) == 0x204060 and (w, h) == (420, 260), place()
+        said = lambda text, s=6: wait(lambda: text in notes(), s) or notes()
+        assert said("focus in") is True, notes()
+
+        # a menu opens where it was asked for, and a click on anything else closes it
+        v.click(x + 100, y + 120, "right")
+        assert said("menu open") is True, notes()
+        assert f"press 3 in window at 100,120 root {x + 100},{y + 120}" in notes(), notes()
+        assert wait(lambda: v.pixel(x + 200, y + 200) == 0x803020, 3), "no menu"
+        shot(v, "old-menu")
+        v.click(1200, 100)
+        assert said("menu closed") is True, notes()
+
+        # moved by its title, and made larger at its corner
+        v.move(x + 120, y - 16); v.button(True); v.move(x + 160, y + 4); v.move(x + 220, y + 34); v.button(False)
+        assert wait(lambda: place() == (x + 100, y + 50, w, h), 4), (place(), (x, y))
+        x, y = x + 100, y + 50
+        v.move(x + w + 2, y + h + 2); v.button(True); v.move(x + w + 30, y + h + 20); v.move(x + w + 62, y + h + 42); v.button(False)
+        assert wait(lambda: place() == (x, y, w + 60, h + 40), 4), place()
+        time.sleep(0.5)
+        assert v.pixel(x + w + 40, y + h + 35) == 0x204060, "it did not draw what was added"
+
+        # full screen, without the taskbar, and back
+        v.keys("f")
+        assert wait(lambda: place() == (0, 0, 1360, 768) and v.pixel(27, 764) == 0x204060, 5), "it does not fill the screen"
+        v.keys("f")
+        assert wait(lambda: place() == (x, y, w + 60, h + 40) and v.pixel(700, 730) != 0x204060, 5), place()
+
+        # a question of its own comes in front, and closing that closes only that
+        v.keys("d")
+        dialog = lambda: place(r"at (\d+),(\d+) size (\d+),(\d+) .dialog.$")
+        assert wait(dialog, 5)
+        time.sleep(1)
+        shot(v, "old-dialog")
+        dx, dy, dw, dh = dialog()
+        assert x < dx and dx + dw < x + w + 60, "the question is not in front of its window"
+        v.click(dx + dw - 23, dy - 17)
+        assert said("asked to close") is True, notes()
+        time.sleep(1)
+
+        # copy in one, paste in another, which has another X server, and in one of Candor's own; and the other way round
+        v.keys("c")
+        time.sleep(0.5)
+        more, _ = run_old(v, "other")
+        assert len(v.sh("pidof Xwayland").split()) == 2
+        v.keys("v")
+        assert wait(lambda: "pasted 17: Grüße from 1987" in more(), 6), more()
+        v.open("notepad")
+        v.keys("ctrl", "v")
+        v.type(" to")
+        v.keys("ctrl", "a"); v.keys("ctrl", "c")
+        time.sleep(0.5)
+        v.keys("alt", "tab")
+        time.sleep(0.8)
+        v.keys("v")
+        assert wait(lambda: "pasted 20: Grüße from 1987 to" in more(), 6), more()
+        assert any(a["id"].startswith("notepad") for a in v.state()["apps"]), "Notepad is gone"
+
+        # what it costs, and that nothing stays behind, however it ends
+        kb = [int(k) for k in v.sh("for p in $(pidof Xwayland); do awk '/^Private/ { n += $2 } END { print n }' /proc/$p/smaps_rollup; done").split()]
+        print(f"one X server: {max(kb)} KB")
+        assert max(kb) < 25000, kb
+        v.keys("x")
+        assert wait(lambda: len(v.sh("pidof Xwayland").split()) == 1, 15), "its X server is still there"
+        v.sh("for p in /sys/fs/cgroup/apps/*; do echo 1 > $p/cgroup.kill; done")
+        assert wait(lambda: not v.sh("pidof Xwayland; ls /tmp/.X11-unix 2>/dev/null").strip(), 5), v.sh("pidof Xwayland; ls /tmp/.X11-unix 2>/dev/null")
+
+        old_3d(v, "llvmpipe")
+
+
+def old_3d(v, drawn_by):
+    notes, place = run_old(v, "glx")
+    print(notes()[0])
+    assert drawn_by in notes()[0], notes()
+    x, y, w, h = place()
+    assert wait(lambda: v.pixel(x + 5, y + 5) == v.pixel(x + w - 5, y + h - 5) == 0x336699, 10), hex(v.pixel(x + 5, y + 5))
+    v.keys("meta_l", "up")
+    assert wait(lambda: v.pixel(20, 60) == v.pixel(1340, 400) == 0x336699, 10), "it does not fill the screen"
+    shot(v, f"glx-{drawn_by}")
+    v.keys("alt", "f4")
+    assert wait(lambda: not v.state()["apps"], 8), "it did not end"
+
+
+@test
+def programs_x11_chip():
+    """The same with a 3D chip, where X11 programs draw with it as well."""
+    f = old_programs()
+    with start(chip=True) as v:
+        plug(v, "s", f)
+        v.sh("cp /media/HOLIDAY/* /home/you/; chown -R 1000:1000 /home/you")
+        notes, place = run_old(v, "old")
+        x, y, w, h = place()
+        assert wait(lambda: v.pixel(x + 60, y + 100) == 0x204060, 5), hex(v.pixel(x + 60, y + 100))
+        shot(v, "old-chip")
+        v.keys("q")
+        assert wait(lambda: not v.state()["apps"], 8), "it did not end"
+        old_3d(v, "virgl")
 
 
 def spin(chip, drawn_by):
@@ -704,6 +840,7 @@ def browser():
         right, m.sum = m.sum, "0" * 128
         main()
         assert wait(fetched, 15), m.asked
+        assert wait(there, 5)
         assert wait(lambda: not there(), 20), there()
         time.sleep(0.5)
         shot(v, "browser-wrong-file")

@@ -1,7 +1,7 @@
 //! The parts of the screen that belong to the desktop itself: taskbar, Start
 //! menu, the Why panel, notices, desktop icons and small menus.
 
-use crate::desk::{Desktop, BAR};
+use crate::desk::{Place, Desktop, BAR};
 use candor_core::net::WifiAsk;
 use candor_core::proto::{Act, DriveState, Entry, RunState, Span, ToSteward};
 use candor_core::settings::home;
@@ -296,6 +296,20 @@ impl Desktop {
         self.repoint();
     }
 
+    /// Has somebody asked for something that lies above all windows?
+    pub fn panels_called(&self) -> bool {
+        self.switch.is_some() || [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Sound, PanelId::Menu].iter().any(|p| self.panels[p].open)
+    }
+
+    /// A film or a game that has the whole screen has the taskbar's part too.
+    pub fn mind_bar(&mut self) {
+        let whole = self.front.and_then(|f| self.win(f)).is_some_and(|w| w.place == Place::Full && w.shown());
+        let open = !whole || self.panels_called();
+        if self.panels[&PanelId::Bar].open != open {
+            self.open_panel(PanelId::Bar, open);
+        }
+    }
+
     pub fn panel_changed(&mut self, id: PanelId) {
         if let Some(p) = self.panels.get_mut(&id) {
             p.dirty = true;
@@ -501,7 +515,7 @@ impl Desktop {
             app_tile(&mut ui.cv, b.centered(24, 24), &sign);
         }
         r.cut_left(4);
-        let mut wins: Vec<_> = self.wins.iter().filter(|w| w.mapped).collect();
+        let mut wins: Vec<_> = self.wins.iter().filter(|w| w.mapped && !w.aside).collect();
         wins.sort_by_key(|w| w.id);
         let open = |id: &str| wins.iter().any(|w| w.run_id.as_deref() == Some(id));
         let starting: Vec<_> = self.state.apps.iter().filter(|a| a.starting && !open(&a.id)).collect();

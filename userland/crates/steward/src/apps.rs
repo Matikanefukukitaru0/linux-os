@@ -4,6 +4,7 @@
 
 use crate::sys::{self, names, read, set};
 use crate::{Bell, Done, HOME, USER};
+use candor_core::x11;
 use candor_core::proto::{Act, AppState, RunState};
 use candor_core::settings::Settings;
 use candor_core::why::{AppSample, Stuck};
@@ -191,8 +192,15 @@ impl Apps {
             c.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", crate::bus::SOCKET));
             c.env("XDG_SESSION_TYPE", "wayland").env("XDG_DATA_DIRS", "/usr/share").env("XDG_CONFIG_DIRS", "/etc/xdg");
             c.env("ELECTRON_OZONE_PLATFORM_HINT", "wayland").env("NO_AT_BRIDGE", "1");
-            // some know Wayland, and look for X11 all the same unless told
-            c.env("QT_QPA_PLATFORM", "wayland");
+            // some know Wayland, and look for X11 first unless told
+            c.env("QT_QPA_PLATFORM", "wayland;xcb");
+            // the others find a server under a number of their own
+            if let Some(n) = x11::number(&id) {
+                if std::fs::create_dir(x11::PLACES).is_ok() {
+                    let _ = std::fs::set_permissions(x11::PLACES, std::os::unix::fs::PermissionsExt::from_mode(0o1777));
+                }
+                c.env("DISPLAY", format!(":{n}")).env("_JAVA_AWT_WM_NONREPARENTING", "1");
+            }
             // what 3D drawing may keep of its preparations. Without a disk, that is in memory
             c.env("MESA_SHADER_CACHE_MAX_SIZE", if std::path::Path::new("/run/candor/trying").exists() { "64M" } else { "256M" });
             if self.settings.dark {
@@ -510,6 +518,9 @@ impl Apps {
     pub fn ended(&mut self, pid: i32, signal: Option<i32>, code: i32) -> Option<(String, Act, Option<(String, String)>)> {
         let a = self.list.iter_mut().find(|a| a.pid == pid)?;
         a.over = Some(Instant::now());
+        if let Some(n) = x11::number(&a.id) {
+            let _ = std::fs::remove_file(x11::place(n));
+        }
         // a frozen straggler could not leave
         a.set("cgroup.freeze", "0");
         a.run = RunState::Running;

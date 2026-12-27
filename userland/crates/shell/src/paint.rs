@@ -64,6 +64,8 @@ impl Desktop {
             cv.round_rect(r.inset(8), 12, rgba(0x6F95FF, 90));
             cv.round_border(r.inset(8), 12, 2.0, rgba(0xC9D8FF, 220));
         }
+        // menus may need the room that the taskbar takes
+        self.panel(cv, PanelId::Bar, 0);
         for p in self.popups.iter().filter(|p| p.mapped) {
             if let Some((x, y)) = self.origin(&p.surf) {
                 self.surface(cv, &p.surf, x, y);
@@ -72,7 +74,7 @@ impl Desktop {
         for f in &self.floats {
             self.surface(cv, &f.surf, f.at.x, f.at.y);
         }
-        for (id, shade) in [(PanelId::Bar, 0), (PanelId::Start, 110), (PanelId::Why, 110), (PanelId::Net, 110), (PanelId::Sound, 110), (PanelId::Toasts, 0), (PanelId::Flash, 60), (PanelId::Menu, 90)] {
+        for (id, shade) in [(PanelId::Start, 110), (PanelId::Why, 110), (PanelId::Net, 110), (PanelId::Sound, 110), (PanelId::Toasts, 0), (PanelId::Flash, 60), (PanelId::Menu, 90)] {
             self.panel(cv, id, shade);
         }
         self.switcher(cv);

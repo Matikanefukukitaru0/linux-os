@@ -286,7 +286,7 @@ impl Desktop {
         // A question that has to be answered first belongs in front of what it
         // is about. Some programs work that out before they are where they end up.
         if a.meant && !(a.modal && parent.is_some()) {
-            return self.on_screen(rect(a.r.x, a.r.y + if a.still { 0 } else { t }, w, h), t);
+            return self.in_room(rect(a.r.x, a.r.y + if a.still { 0 } else { t }, w, h), t);
         }
         let f = match parent {
             Some(p) => above(p.frame(), room, (w, h + t)),
@@ -300,6 +300,12 @@ impl Desktop {
     fn on_screen(&self, r: Rect, title: i32) -> Rect {
         let room = self.room();
         rect(r.x.clamp((60 - r.w).min(0), room.w - 60), r.y.clamp(title, room.h - 20), r.w, r.h)
+    }
+
+    /// The same for a window that nobody has seen yet: all of it, if it fits.
+    fn in_room(&self, r: Rect, title: i32) -> Rect {
+        let room = self.room();
+        rect(r.x.min(room.w - r.w).max(0), r.y.min(room.h - r.h).max(title), r.w, r.h)
     }
 
     /// Settle how a window is placed that has no place on the desktop yet.
@@ -386,7 +392,11 @@ impl Desktop {
         let r = if t > 0 && !fixed { rect(r.x, r.y, r.w.min(room.w), r.h.min(room.h - t)) } else { r };
         let x_now = if now.x + now.w <= room.w { now.x.min(room.w - r.w).max(now.x.min(0)) } else { now.x };
         let y_now = if now.y + now.h <= room.h { now.y.min(room.h - r.h).max(now.y.min(t)) } else { now.y };
-        let spot = if moved { self.on_screen(r, t) } else { rect(x_now, y_now, r.w, r.h) };
+        let spot = match win {
+            _ if !moved => rect(x_now, y_now, r.w, r.h),
+            Some(_) => self.on_screen(r, t),
+            None => self.in_room(r, t),
+        };
         let g = self.guest(n, x).unwrap();
         g.just_large = large;
         g.back_to = spot;

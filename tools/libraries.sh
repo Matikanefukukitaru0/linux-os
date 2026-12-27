@@ -86,7 +86,10 @@ conf() { # name, more options
 mes() { mes_setup "$@"; at_home; mes_make; } # name, more options
 # some look up where another one is installed, and would then search this PC's
 # build folder on every other PC
-at_home() { find . -maxdepth 3 -name '*config*.h' -exec sed -i "s|\"$SYS/usr|\"/usr|g; s|\"$SYS/etc|\"/etc|g" {} +; }
+at_home() {
+	find . -maxdepth 3 -name '*config*.h' -exec sed -i "s|\"$SYS/usr|\"/usr|g; s|\"$SYS/etc|\"/etc|g" {} +
+	sed -i "s|\(-D[A-Z0-9_]*=[\\\\]*\"\)$SYS/|\1/|g" build.ninja
+}
 mes_setup() {
 	local n=$1 s; s=$(src "$n"); shift; room "$n"
 	env -u CC -u CXX python3 "$(src meson)/meson.py" setup . "$s" --cross-file "$LIBS/cross.ini" --native-file "$LIBS/native.ini" --prefix=/usr \

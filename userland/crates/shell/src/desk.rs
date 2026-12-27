@@ -1214,11 +1214,9 @@ impl Desktop {
     }
 
     fn target_at(&self, x: i32, y: i32) -> Target {
-        for id in PanelId::TOP_DOWN {
-            let p = &self.panels[&id];
-            if p.open && p.r.contains(x, y) && id != PanelId::Icons {
-                return Target::Panel(id);
-            }
+        let on = |id: PanelId| self.panels[&id].open && self.panels[&id].r.contains(x, y);
+        if let Some(id) = PanelId::TOP_DOWN.into_iter().find(|id| !matches!(id, PanelId::Icons | PanelId::Bar) && on(*id)) {
+            return Target::Panel(id);
         }
         for p in self.popups.iter().rev().filter(|p| p.mapped) {
             if let Some((ox, oy)) = self.origin(&p.surf) {
@@ -1231,6 +1229,9 @@ impl Desktop {
             if let Some(t) = self.hit_surface(&f.surf, f.at.x, f.at.y, x, y) {
                 return t;
             }
+        }
+        if on(PanelId::Bar) {
+            return Target::Panel(PanelId::Bar);
         }
         for w in self.wins.iter().rev().filter(|w| w.shown()) {
             let f = w.frame();

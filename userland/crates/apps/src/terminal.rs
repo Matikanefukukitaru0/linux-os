@@ -570,6 +570,11 @@ impl Terminal {
         self.once.as_ref().is_some_and(|o| o.end.is_some())
     }
 
+    /// It has ended, and nothing was wrong.
+    pub fn went_well(&self) -> bool {
+        self.once.as_ref().is_some_and(|o| matches!(o.end, Some((None, 0, ..))))
+    }
+
     /// The program has written something.
     pub fn spoke(&self) -> bool {
         self.once.as_ref().is_some_and(|o| o.spoke)

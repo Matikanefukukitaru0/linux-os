@@ -1,5 +1,7 @@
 {
   "newest": "https://github.com/matikanefukukitaru0/linux-os/releases/latest/download/candor.update",
   "files": "https://github.com/matikanefukukitaru0/linux-os/releases/download/v{version}/{file}",
-  "keys": []
+  "keys": [
+    "109b8870b31c15926a8540968144fc4b1e1c0d96361d961c549501134cdb4e04"
+  ]
 }

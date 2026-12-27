@@ -145,6 +145,11 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// It is a copy of this program from elsewhere.
+    pub fn is(&self, program: &std::path::Path) -> bool {
+        self.file.as_deref().map(std::path::Path::new) == Some(program)
+    }
+
     /// What to draw for it: the name of one of our apps, or a picture's path.
     pub fn sign(&self) -> &str {
         self.icon.as_deref().unwrap_or(&self.app)

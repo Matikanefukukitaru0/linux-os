@@ -918,7 +918,10 @@ int main(int n, char **v) {
     GtkApplication *a = gtk_application_new("org.example.fox", G_APPLICATION_HANDLES_OPEN);
     g_signal_connect(a, "open", G_CALLBACK(got), 0);
     g_signal_connect(a, "activate", G_CALLBACK(shown), 0);
-    return g_application_run(G_APPLICATION(a), n, v);
+    int r = g_application_run(G_APPLICATION(a), n, v);
+    /* the one that hands over what makes the first one crash is still here when that is gone */
+    if (n > 1 && g_str_has_suffix(v[1], "/crash")) sleep(2);
+    return r;
 }
 """
 
@@ -2118,7 +2121,9 @@ def updates():
     with pc as v:
         v.boot(100)
         old = updates_of(v)["now"]["name"]
-        assert "did not say where" in v.sh("update"), v.sh("update")
+        # as long as an image trusts no key, it says so
+        keys, said = json.loads(v.sh("cat /usr/share/candor/updates.json"))["keys"], v.sh("update")
+        assert ("did not say where" in said) == (not keys), said
         web.attach(v)
 
         # signed by somebody else

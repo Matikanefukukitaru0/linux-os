@@ -202,10 +202,13 @@ fn start(path: &Path, how: &Run, more: &[String]) {
     crate::x11::attend();
     let mut t = Terminal::program(path, &how, more);
     let windows = program::knows_windows(path, &how);
-    if opens_windows(&mut t, windows) {
+    let mut first = false;
+    if opens_windows(&mut t, windows, path, &mut first) {
         t.leave_likewise();
     }
-    if windows != Windows::No && t.over() && show_first_copy(path) {
+    // The first copy may be gone by now, for example because of what it was
+    // told. The steward explains that, and this one has nothing to add.
+    if windows != Windows::No && t.over() && (show_first_copy(path) || first && t.went_well()) {
         return;
     }
     window(t);
@@ -230,7 +233,7 @@ fn show_first_copy(path: &Path) -> bool {
     while began.elapsed() < Duration::from_secs(3) && !link.closed {
         for m in link.receive::<FromSteward>() {
             if let FromSteward::State(s) = m {
-                let first = s.apps.iter().find(|a| a.id != me && a.file.as_deref().map(Path::new) == Some(path));
+                let first = s.apps.iter().find(|a| a.id != me && a.is(path));
                 if let Some(a) = first.filter(|a| !a.starting) {
                     link.send(&ToSteward::Do(Act::Show(a.id.clone())));
                 }
@@ -268,14 +271,15 @@ fn open_image(fd: i32) -> Result<String, String> {
 /// Wait and see whether it opens a window. If it does, this only returns when
 /// it is over, and with it whatever it started that has a window or is busy.
 /// False if it turns out to be a text program after all.
-fn opens_windows(t: &mut Terminal, sure: Windows) -> bool {
+/// `first` becomes true if another copy of it was running already.
+fn opens_windows(t: &mut Terminal, sure: Windows, path: &Path, first: &mut bool) -> bool {
     t.stay(true);
-    let seen = watch(t, sure);
+    let seen = watch(t, sure, path, first);
     t.stay(false);
     seen
 }
 
-fn watch(t: &mut Terminal, sure: Windows) -> bool {
+fn watch(t: &mut Terminal, sure: Windows, path: &Path, first: &mut bool) -> bool {
     let me = own_id();
     let connect = || {
         let mut l = Link::connect().ok()?;
@@ -320,6 +324,7 @@ fn watch(t: &mut Terminal, sure: Windows) -> bool {
         }
         for m in l.receive::<FromSteward>() {
             if let FromSteward::State(s) = m {
+                *first |= s.apps.iter().any(|a| a.id != me && a.is(path));
                 // we have no window, so any window has to be its own
                 let Some(a) = s.apps.iter().find(|a| a.id == me) else { continue };
                 seen |= a.open;

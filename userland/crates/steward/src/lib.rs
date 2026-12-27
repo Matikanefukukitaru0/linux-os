@@ -19,6 +19,7 @@ mod wifi;
 
 use apps::Apps;
 use candor_core::proto::{Act, Entry, FromSteward, Link, RunState, State, ToSteward};
+use candor_core::screens::Screen;
 use candor_core::settings::Settings;
 use candor_core::sound::{Ask, FromSound, ToSound};
 use candor_core::why::{self, Finding, Fix, Level};
@@ -118,6 +119,7 @@ struct Steward {
     trying: bool,
     napped_before: bool,
     updates: update::Updates,
+    screens: Vec<Screen>,
 }
 
 pub fn run() -> ! {
@@ -162,6 +164,7 @@ pub fn run() -> ! {
         trying: std::path::Path::new("/run/candor/trying").exists(),
         napped_before: false,
         updates: update::Updates::start(bell.clone()),
+        screens: Vec::new(),
     };
     s.apps.limit(s.meter.memory_total);
     s.first_words();
@@ -373,6 +376,22 @@ impl Steward {
                 self.apps.focus(front, &visible, &open, &self.settings);
                 self.show(true);
             }
+            ToSteward::Screens(list) if self.clients[i].desktop => {
+                let old = std::mem::replace(&mut self.screens, list);
+                // the first time it only says what there is
+                let there = |l: &[Screen], s: &Screen| l.is_empty() || l.iter().any(|o| o.id == s.id);
+                let come: Vec<Screen> = self.screens.iter().filter(|s| !there(&old, s)).cloned().collect();
+                let gone: Vec<Screen> = old.iter().filter(|s| !self.screens.iter().any(|o| o.id == s.id)).cloned().collect();
+                for s in come {
+                    let shows = s.mode.map_or("It is off.".into(), |m| format!("It shows {}, {} pictures a second.", m.size(), m.hz()));
+                    self.log(Level::Good, &format!("{} was connected", s.name), &shows, false);
+                }
+                for s in gone {
+                    self.log(Level::Good, &format!("{} is off or was unplugged", s.name), "", false);
+                }
+                self.show(true);
+            }
+            ToSteward::Screens(_) => {}
             ToSteward::NotAnswering { app, seconds } => self.apps.silent(&app, seconds),
             ToSteward::Wifi(candor_core::net::WifiAsk::Watch(on)) if !self.looks(i, WIFI, on) => {}
             ToSteward::Wifi(a) => {
@@ -481,6 +500,11 @@ impl Steward {
             Act::ShowBluetooth => {
                 for c in self.clients.iter_mut().filter(|c| c.desktop) {
                     c.link.send(&FromSteward::ShowBluetooth);
+                }
+            }
+            Act::ShowScreens => {
+                for c in self.clients.iter_mut().filter(|c| c.desktop) {
+                    c.link.send(&FromSteward::ShowScreens);
                 }
             }
             Act::Bluetooth(a) => self.bluez.ask(bluetooth::Ask::User(a)),
@@ -775,6 +799,7 @@ impl Steward {
             brightness: m.brightness,
             sound: self.sound.view.clone(),
             bluetooth: self.bluetooth.clone(),
+            screens: self.screens.clone(),
             trying: self.trying,
             updates: self.updates.view.clone(),
         }

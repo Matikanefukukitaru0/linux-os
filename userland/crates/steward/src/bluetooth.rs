@@ -97,6 +97,8 @@ impl Service {
                 seen: vec![],
                 watched: None,
                 linger: None,
+                settled: None,
+                forgotten: HashSet::new(),
                 attempt: None,
                 leaving: None,
                 question: None,
@@ -163,6 +165,8 @@ struct Attempt {
     /// They knew each other before.
     paired: bool,
     pairing: bool,
+    /// There was a code to compare or to type.
+    asked: bool,
 }
 
 struct Worker {
@@ -189,6 +193,10 @@ struct Worker {
     watched: Option<Instant>,
     /// When to stop the service if nobody needs it.
     linger: Option<Instant>,
+    /// When the service has had enough time to tell of all devices it knows.
+    settled: Option<Instant>,
+    /// Those that do not belong to this PC any more, which BlueZ still has to learn.
+    forgotten: HashSet<String>,
     attempt: Option<Attempt>,
     leaving: Option<(String, Instant)>,
     question: Option<(Question, Option<Message>)>,
@@ -206,6 +214,23 @@ struct Worker {
 
 type Properties = BTreeMap<String, Value>;
 
+/// The devices that belong to this PC, after a look at those that BlueZ has.
+/// One that is missing there still belongs to it: when an adapter goes, be it
+/// only for the moment in which the PC wakes up, its devices go one by one
+/// before it does, and they are to come back with it.
+fn still_known(before: &[Known], now: &[Device], forgotten: &HashSet<String>) -> Vec<Known> {
+    let mut v = before.to_vec();
+    v.retain(|k| now.iter().all(|d| d.id != k.id || d.paired));
+    for d in now.iter().filter(|d| d.paired && !forgotten.contains(&d.id)) {
+        let new = Known { id: d.id.clone(), name: d.name.clone(), kind: d.kind };
+        match v.iter_mut().find(|k| k.id == d.id) {
+            Some(k) => *k = new,
+            None => v.push(new),
+        }
+    }
+    v
+}
+
 fn properties(v: &Value) -> Properties {
     v.pairs().map(|(k, v)| (k.to_string(), v.clone())).collect()
 }
@@ -218,7 +243,7 @@ impl Worker {
             let late = self.bluez.as_ref().filter(|_| self.view.radio == Radio::Starting).map(|_| now + Duration::from_secs(1));
             let opening = self.opening.as_ref().map(|o| o.since + Duration::from_secs(8));
             let leaving = self.leaving.as_ref().map(|l| l.1 + Duration::from_secs(8));
-            let wait = [self.watched, self.linger, self.restart, slow, late, opening, leaving]
+            let wait = [self.watched, self.linger, self.restart, self.settled, slow, late, opening, leaving]
                 .into_iter()
                 .flatten()
                 .min()
@@ -312,8 +337,6 @@ impl Worker {
             bt::Ask::Forget(id) => {
                 self.failed.take_if(|f| f.id == id);
                 self.attempt.take_if(|a| a.id == id);
-                self.saved.devices.retain(|d| d.id != id);
-                self.save();
                 self.remove(&id);
             }
             bt::Ask::Answer(yes) => {
@@ -347,6 +370,15 @@ impl Worker {
         }
         if due(&mut self.restart) | due(&mut self.linger) {
             self.hardware();
+        }
+        if due(&mut self.settled) && self.view.radio == Radio::On {
+            // by now BlueZ has told of all that it knows
+            let all = self.saved.devices.len();
+            let known = self.saved.devices.iter().filter(|d| self.path(&d.id).is_some()).cloned().collect();
+            self.saved.devices = known;
+            if self.saved.devices.len() < all {
+                self.save();
+            }
         }
         self.leaving.take_if(|l| l.1.elapsed() > Duration::from_secs(8));
         if self.opening.as_ref().is_some_and(|o| o.since.elapsed() > Duration::from_secs(8)) {
@@ -395,6 +427,7 @@ impl Worker {
             if self.bluez.is_none() && self.restart.is_none() {
                 self.view.radio = Radio::Starting;
                 self.bluez = launch();
+                self.settled = Some(Instant::now() + Duration::from_secs(20));
                 if self.bluez.is_none() {
                     self.restart = Some(Instant::now() + Duration::from_secs(5));
                 }
@@ -429,9 +462,10 @@ impl Worker {
         self.headsets.clear();
         self.batteries.clear();
         self.closing.clear();
+        self.forgotten.clear();
         self.lines.clear();
         self.volumes.clear();
-        (self.attempt, self.question, self.opening, self.leaving) = (None, None, None, None);
+        (self.attempt, self.question, self.opening, self.leaving, self.settled) = (None, None, None, None, None);
         self.view.radio = if self.there { Radio::On } else { Radio::None };
     }
 
@@ -507,7 +541,7 @@ impl Worker {
             "Disconnected" if m.interface == DEVICE && m.text(0) == "org.bluez.Reason.Authentication" => {
                 let id = self.get(&m.path, DEVICE, "Address").and_then(Value::text).unwrap_or_default().to_string();
                 if self.attempt.is_none() && self.truth(&m.path, DEVICE, "Paired") {
-                    let a = Attempt { id, since: Instant::now(), paired: true, pairing: false };
+                    let a = Attempt { id, since: Instant::now(), paired: true, pairing: false, asked: false };
                     self.did_not_work(&a, Trouble::Forgotten);
                 }
             }
@@ -802,8 +836,9 @@ impl Worker {
             return;
         }
         self.failed = None;
+        self.forgotten.remove(&id);
         let paired = self.truth(&p, DEVICE, "Paired");
-        self.attempt = Some(Attempt { id: id.clone(), since: Instant::now(), paired, pairing: !paired });
+        self.attempt = Some(Attempt { id: id.clone(), since: Instant::now(), paired, pairing: !paired, asked: false });
         self.search();
         if paired {
             self.call(&p, DEVICE, "Connect", vec![], Waiting::Connect(id));
@@ -813,6 +848,8 @@ impl Worker {
     }
 
     fn did_not_work(&mut self, a: &Attempt, why: Trouble) {
+        // nobody can type a code wrong that was not asked for
+        let why = if why == Trouble::WrongCode && !a.asked { Trouble::NoKeys } else { why };
         let d = self.path(&a.id).and_then(|p| Some((p.clone(), self.things.get(&p)?.get(DEVICE)?.clone())));
         let known = self.saved.devices.iter().find(|d| d.id == a.id).map(|d| (d.name.clone(), d.kind));
         let shown = self.view.device(&a.id).map(|d| (d.name.clone(), d.kind));
@@ -829,7 +866,12 @@ impl Worker {
     }
 
     fn remove(&mut self, id: &str) {
+        if self.saved.devices.iter().any(|d| d.id == id) {
+            self.saved.devices.retain(|d| d.id != id);
+            self.save();
+        }
         if let (Some(a), Some(p)) = (self.adapter(), self.path(id)) {
+            self.forgotten.insert(id.to_string());
             self.call(&a, ADAPTER, "RemoveDevice", vec![Value::path(p)], Waiting::Nothing("RemoveDevice"));
         }
     }
@@ -969,6 +1011,9 @@ impl Worker {
     // ---- what there is to say ----
 
     fn picture(&mut self) {
+        if let Some(a) = self.attempt.as_mut().filter(|_| self.question.is_some()) {
+            a.asked = true;
+        }
         // a chip that never shows up
         let slow = self.view.radio == Radio::Starting && self.bluez.as_ref().is_some_and(|b| b.since.elapsed() > Duration::from_secs(15));
         if slow {
@@ -1000,9 +1045,10 @@ impl Worker {
             self.leaving = None;
         }
         if start.is_some() && self.view.radio == Radio::On {
-            let known: Vec<Known> = list.iter().filter(|d| d.paired).map(|d| Known { id: d.id.clone(), name: d.name.clone(), kind: d.kind }).collect();
-            let same = known.len() == self.saved.devices.len() && known.iter().all(|k| self.saved.devices.contains(k));
-            if !same {
+            let gone = std::mem::take(&mut self.forgotten);
+            self.forgotten = gone.into_iter().filter(|id| self.path(id).is_some()).collect();
+            let known = still_known(&self.saved.devices, &list, &self.forgotten);
+            if known != self.saved.devices {
                 self.saved.devices = known;
                 self.save();
             }
@@ -1119,5 +1165,29 @@ fn launch() -> Option<Bluez> {
             note(&format!("BlueZ's service could not be started: {e}"));
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices_that_are_only_missing_stay_paired() {
+        let k = |id: &str| Known { id: id.into(), name: format!("Thing {id}"), kind: Kind::Mouse };
+        let d = |id: &str, paired| Device { id: id.into(), name: format!("Thing {id}"), kind: Kind::Mouse, paired, ..Default::default() };
+        let ids = |v: Vec<Known>| v.into_iter().map(|k| k.id).collect::<Vec<_>>().join(" ");
+        // the adapter goes, and takes one after the other along
+        let none = HashSet::new();
+        assert_eq!(ids(still_known(&[k("a"), k("b")], &[d("b", true)], &none)), "a b");
+        assert_eq!(ids(still_known(&[k("a"), k("b")], &[], &none)), "a b");
+        // a new one, a stranger, and one that is no longer paired
+        assert_eq!(ids(still_known(&[k("a")], &[d("c", true), d("x", false), d("a", true)], &none)), "a c");
+        assert_eq!(ids(still_known(&[k("a"), k("b")], &[d("a", false), d("b", true)], &none)), "b");
+        // somebody has just said that it is not theirs any more
+        assert_eq!(ids(still_known(&[k("a")], &[d("a", true), d("b", true)], &HashSet::from(["b".to_string()]))), "a");
+        // it calls itself something else now
+        let renamed = Device { name: "Mine".into(), ..d("a", true) };
+        assert_eq!(still_known(&[k("a")], &[renamed], &none)[0].name, "Mine");
     }
 }

@@ -543,6 +543,8 @@ impl Server {
     fn line(&mut self, id: &str, what: Use, mtu: usize, wide: bool, file: Option<std::os::fd::OwnedFd>, error: Option<String>) {
         let Some(a) = self.airs.iter_mut().find(|a| a.who.id == id && a.asked == what) else { return };
         let now = Instant::now();
+        // a way that was open is over, so nobody may go on listening to it
+        let (old, number) = (a.line.is_some(), a.number);
         let setup = a.who.music.as_ref().and_then(|m| candor_core::sbc::Setup::from_config(m));
         a.line = match (what, file, setup) {
             (Use::Music, Some(f), Some(s)) => Some(Line::Music(Rc::new(RefCell::new(air::Music::new(f, s, mtu, a.who.late))))),
@@ -555,6 +557,13 @@ impl Server {
             self.trouble = Some(error.unwrap_or("It is connected, but does not take any sound.".into()));
         } else {
             self.trouble = None;
+        }
+        if old && matches!(self.mic, Some(Device::Call(_))) {
+            self.mic = None;
+        }
+        if old && self.place.is_some_and(|p| p.air && p.device == number) {
+            self.out = None;
+            self.running = false;
         }
         self.retry = now;
         self.tell_at = now;

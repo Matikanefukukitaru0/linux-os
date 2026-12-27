@@ -17,6 +17,7 @@ pub mod program;
 pub mod proto;
 pub mod pulse;
 pub mod sbc;
+pub mod screens;
 pub mod settings;
 pub mod sound;
 pub mod update;

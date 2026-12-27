@@ -8,7 +8,7 @@ from dongle import Dongle
 
 import bumble.logging  # noqa: F401
 from bumble import a2dp, avc, avdtp, avrcp, hci, hfp, hid, l2cap, rfcomm, sdp
-from bumble.core import UUID, AdvertisingData, PhysicalTransport
+from bumble.core import UUID, AdvertisingData, ConnectionError, PhysicalTransport
 from bumble.device import Device, DeviceConfiguration
 from bumble.keys import MemoryKeyStore
 from bumble.gatt import Characteristic, Descriptor, Service
@@ -279,7 +279,15 @@ class Hands(Thing):
     async def wake(self, pc):
         """Used again after it was switched off: it is the one that calls."""
         await self.around(True, False)
-        self.link = await self.d.connect(pc, transport=PhysicalTransport.BR_EDR)
+        for left in range(10, -1, -1):
+            try:
+                self.link = await self.d.connect(pc, transport=PhysicalTransport.BR_EDR)
+                break
+            except ConnectionError as e:
+                # over real air, it calls for five seconds before it gives up
+                if not left or "PAGE_TIMEOUT" not in str(e):
+                    raise
+                await asyncio.sleep(0.5)
         for step in (self.link.authenticate, self.link.encrypt, lambda: asyncio.sleep(0)):
             await asyncio.sleep(0.3)  # real air is not that quick, and events have to arrive before what they are about
             await step()

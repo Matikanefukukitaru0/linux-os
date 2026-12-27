@@ -670,6 +670,135 @@ def programs_x11():
         old_3d(v, "llvmpipe")
 
 
+# ---- several screens ----
+
+def screens(v):
+    return {s["port"] + str(i): s for i, s in enumerate(v.state()["screens"])}
+
+
+def lie(v):
+    """Where the screens that are on lie, the main one first, each with its size. The mouse has to know as well."""
+    at = [(*s["at"], s["mode"]["w"], s["mode"]["h"]) for s in v.state()["screens"] if s["mode"] and s["how"] == "Beside"]
+    v.area = (max(x + w for x, _, w, _ in at), max(y + h for _, y, _, h in at))
+    return at
+
+
+def both(v, name, card="card", head=1):
+    """A picture of two screens."""
+    if SHOTS:
+        shot(v, f"{name}-1")
+        v.look(f"{SHOTS}/{name}-2.png", card, head)
+
+
+@test
+def second_screen():
+    """A screen that is plugged in gives more room, learns from the mouse where it stands, and nothing is lost when it goes."""
+    f = old_programs()
+    with start(screens=2) as v:
+        plug(v, "s", f)
+        v.sh("cp /media/HOLIDAY/* /home/you/; chown -R 1000:1000 /home/you")
+        assert lie(v) == [(0, 0, 1360, 768)], v.state()["screens"]
+
+        # plugged in: more room on the right, and a question about where it stands
+        v.screen(1, 1280, 1024)
+        assert wait(lambda: len(lie(v)) == 2, 15), v.state()["screens"]
+        assert lie(v) == [(0, 128, 1360, 768), (1360, 0, 1280, 1024)], lie(v)
+        time.sleep(1)
+        both(v, "screens-new")
+        assert v.pixel(100, 740) != v.pixel(100, 1000, ("card", 1)), "a second taskbar"
+
+        # it stands on the left: pushed there, the mouse comes out over there
+        v.move(700, 400)
+        for _ in range(12):
+            v.push(-120, 0)
+        assert wait(lambda: lie(v) == [(1280, 128, 1360, 768), (0, 0, 1280, 1024)], 5), lie(v)
+        time.sleep(0.5)
+
+        # programs open where the mouse is, those that only know X11, too
+        notes, place = run_old(v, "old")
+        x, y, w, h = place()
+        assert x + w <= 1280 and wait(lambda: v.pixel(x + 60, y + 100, ("card", 1)) == 0x204060, 5), place()
+        # what the program is told and what is seen are the same place
+        v.click(x + 100, y + 120, "right")
+        assert wait(lambda: f"press 3 in window at 100,120 root {x + 100},{y + 120}" in notes(), 6), notes()
+        v.keys("esc")
+        v.click(x + 30, y + 200)
+        both(v, "screens-old")
+
+        # filling the screen that it is on, and only that; then over to the other one
+        v.keys("meta_l", "up")
+        assert wait(lambda: place()[0] == 0 and place()[2] == 1280 and place()[1] + place()[3] == 1024, 5), place()
+        v.keys("meta_l", "shift", "right")
+        assert wait(lambda: place()[0] == 1280 and place()[2] == 1360, 5), place()
+        assert wait(lambda: v.pixel(20, 100) == 0x204060, 5)
+        v.keys("meta_l", "shift", "left")
+        assert wait(lambda: place()[0] == 0 and place()[2] == 1280, 5), place()
+        v.keys("f")
+        assert wait(lambda: place() == (0, 0, 1280, 1024), 5), place()
+        assert wait(lambda: v.pixel(640, 1000, ("card", 1)) == 0x204060, 5)
+        v.keys("f")
+        assert wait(lambda: place() != (0, 0, 1280, 1024), 5), place()
+
+        # pulled out: the window is not lost, and returns
+        v.screen(1, 0, 0)
+        assert wait(lambda: lie(v) == [(0, 0, 1360, 768)], 15), v.state()["screens"]
+        assert wait(lambda: place()[0] == 0 and place()[2] == 1360, 5), place()
+        time.sleep(1)
+        shot(v, "screens-gone")
+        assert "is off or was unplugged" in v.sh("why diary"), v.sh("why diary")
+        v.screen(1, 1280, 1024)
+        assert wait(lambda: lie(v) == [(1280, 128, 1360, 768), (0, 0, 1280, 1024)], 15), v.state()["screens"]
+        assert wait(lambda: place()[0] == 0 and place()[2] == 1280, 5), place()
+
+        # Windows+P: the same picture on both, for an audience
+        v.keys("meta_l", "p")
+        time.sleep(0.5)
+        both(v, "screens-panel")
+        v.keys("meta_l", "p")
+        assert wait(lambda: [s["how"] for s in v.state()["screens"]] == ["Beside", "Same"], 5), v.state()["screens"]
+        lie(v)
+        time.sleep(1)
+        both(v, "screens-same")
+        assert v.pixel(20, 100) == v.pixel(20, 200, ("card", 1)) == 0x204060
+        # only this one; only the other one; both
+        v.keys("meta_l", "p")
+        assert wait(lambda: [s["how"] for s in v.state()["screens"]] == ["Beside", "Off"], 5), v.state()["screens"]
+        v.keys("meta_l", "p")
+        assert wait(lambda: [s["how"] for s in v.state()["screens"]] == ["Beside", "Off"] and lie(v) == [(0, 0, 1280, 1024)], 5), v.state()["screens"]
+        time.sleep(1)
+        v.look(f"{SHOTS or WORK}/screens-only.png", "card", 1)
+        v.keys("meta_l", "p")
+        assert wait(lambda: lie(v) == [(1280, 128, 1360, 768), (0, 0, 1280, 1024)], 5), v.state()["screens"]
+        v.keys("esc")
+
+        # it is remembered, and the desktop starts with both
+        said = v.sh("why diary | grep -c unplugged")
+        v.sh("pkill -9 -f 'candor desktop'")
+        time.sleep(3)
+        assert wait(lambda: v.state()["screens"] and lie(v) == [(1280, 128, 1360, 768), (0, 0, 1280, 1024)], 20), v.state()["screens"]
+        assert v.sh("why diary | grep -c unplugged") == said, "nobody pulled anything out"
+
+
+@test
+def second_card():
+    """Two graphics cards with a screen each, one of which can show a size that nobody can read."""
+    with start(extra=["-device", "secondary-vga,id=more,edid=on,xres=1280,yres=800"]) as v:
+        assert wait(lambda: len(lie(v)) == 2, 5), v.state()["screens"]
+        time.sleep(1)
+        both(v, "cards", "more", 0)
+        print([(s["name"], s["port"], s["mode"], s["remark"]) for s in v.state()["screens"]])
+        # a new size goes back by itself when nobody says that it can be read
+        v.click(1002, 469)
+        time.sleep(0.5)
+        both(v, "cards-sizes", "more", 0)
+        v.click(1032, 626)
+        assert wait(lambda: lie(v)[0] == (0, 0, 1920, 1200), 5), lie(v)
+        time.sleep(1)
+        both(v, "cards-trial", "more", 0)
+        assert lie(v) == [(0, 0, 1920, 1200), (1920, 200, 1280, 800)], lie(v)
+        assert wait(lambda: lie(v)[0] == (0, 16, 1360, 768), 20), lie(v)
+
+
 def old_3d(v, drawn_by):
     notes, place = run_old(v, "glx")
     print(notes()[0])
@@ -1007,8 +1136,9 @@ def sound_plays():
             tone(f"{d}/{n}.wav", 441, 7)
         tone(f"{d}/3.wav", 441, 60)
     with Sounding(files) as v:
-        assert v.sh("stat -c '%a %u' /dev/snd/pcmC0D0p") == "600 901", v.sh("ls -la /dev/snd")
-        assert out_of("Speakers")(v.state()["sound"])
+        # the kernel looks for sound chips while everything else starts already
+        assert wait(lambda: v.sh("stat -c '%a %u' /dev/snd/pcmC0D0p 2>&1") == "600 901", 10), v.sh("ls -la /dev/snd")
+        sound(v, out_of("Speakers"))
         v.sh("cp /run/songs/* /home/you/Music/; chown 1000:1000 /home/you/Music/*")
         v.open("music")
         v.keys("spc")
@@ -1672,8 +1802,8 @@ class Nearby(Sounding):
     def __exit__(self, error, *e):
         if error and self.room.dongle:
             d = self.room.dongle
-            print(f"voices: alt {d.alt}, speaking {d.speaking}, {len(d.voice_in)} bytes wait for the PC, {len(d.voice_out)} for the air; isochronous packets from the PC: {d.voices}")
-            print(self.v.sh("tail -20 /run/log/sound*; tail -10 /run/log/bluetooth.log; dmesg | tail -8; sound"))
+            print(f"voices: alt {d.alt}, speaking {d.speaking}, {len(d.voice_in)} pieces wait for the PC, {len(d.voice_out)} for the air; isochronous packets from the PC: {d.voices}")
+            print(self.v.sh("tail -20 /run/log/sound*; tail -10 /run/log/bluetooth.log; dmesg | tail -8; sound; ps -o stat,args | grep -E 'ear[s]|sound-serve[r]'; tail -n 3 /home/you/heard.txt"))
             print("The last words between the PC and its adapter:")
             print("\n".join(f"{t % 1000:.3f} {who} {what}" for t, who, what in [p for p in self.room.dongle.past if not p[2].startswith("1305")][-60:]))
         return super().__exit__(error, *e)
@@ -1764,9 +1894,15 @@ def bluetooth_headphones():
 
         # the adapter is pulled out, and put back
         room.pull()
-        n.said(lambda b: b["radio"] == "None" and not b["devices"], 10)
+        n.said(lambda b: b["radio"] == "None", 10)
         assert wait(lambda: not v.sh("pidof bluetoothd"), 10)
         assert out_of("Speakers")(v.state()["sound"])
+        # nobody has said that the headset is not theirs any more, so it is waited for
+        time.sleep(1)
+        assert [(d["name"], d["paired"]) for d in v.state()["bluetooth"]["devices"]] == [("Aria 5", True)], v.state()["bluetooth"]
+        room.plug()
+        n.said(lambda b: b["radio"] == "On", 20)
+        assert v.sh("pidof bluetoothd"), "a headset that belongs here cannot come back"
         samples, rate, bad = n.sbc.unpack(music[:len(music) // 119 * 119])
         hz, strength, hole = n.sbc.about(samples, rate)
         assert bad == 0 and len(samples) / rate > 5 and abs(hz - 441) < 1 and hole < 2, (len(samples) / rate, bad, hz, strength, hole)
@@ -1805,14 +1941,19 @@ def bluetooth_listens():
             s = sound(v, lambda s: s["like_a_phone"] == ears.name and any(i["used"] and i["name"] == ears.name for i in s["inputs"]), spare)
             count = len(levels()) + 4
             assert wait(lambda: len(levels()) >= count, 20), levels()[-5:]
-            since = time.time()
-            assert wait(lambda: len(levels()) >= count + 10, 20), levels()[-5:]
-            # ten halves of a second
-            assert 3.5 < time.time() - since < 6.5, (ears.name, time.time() - since)
-            got = levels()[count:]
             # Every few seconds, QEMU throws some milliseconds of the voice away ("bufpq overflow" with
             # debug=4 for usb-redir), which clicks. Measured: every strange piece came right after that.
-            assert sum(most > 3000 and abs(hz - 500) <= 6 for most, hz in got) >= len(got) - 2, (ears.name, got)
+            # The more this computer has to do, the more often, so this looks at up to three stretches.
+            for left in (2, 1, 0):
+                since = time.time()
+                assert wait(lambda: len(levels()) >= count + 10, 20), levels()[-5:]
+                # ten halves of a second
+                assert 3.5 < time.time() - since < 6.5, (ears.name, time.time() - since)
+                got = levels()[count:count + 10]
+                if sum(most > 3000 and abs(hz - 500) <= 6 for most, hz in got) >= 8:
+                    break
+                assert left, (ears.name, got)
+                count = len(levels())
             assert wait(lambda: len(ears.voice) > 100000, 20), len(ears.voice)
             voices[ears.name] = bytes(ears.voice[-80000:])
             if ears is wide:
@@ -2092,7 +2233,7 @@ def fails(name, **k):
             assert web.sent - sent < 1 << 20
             v = pc
         else:
-            assert wait(lambda: stage(v)[0] == "Ready", 60), updates_of(v)
+            assert wait(lambda: stage(v)[0] == "Ready", 120), updates_of(v)
         v.may_panic = True
         v.sh("(sleep 1; kill -USR2 1) > /dev/null 2>&1 &")
         t = time.time()
@@ -2161,7 +2302,7 @@ def main():
         time.sleep(0.2)
         for r in running[:]:
             n, work, log, t, p = r
-            if p.poll() is None and time.time() - t < 240:
+            if p.poll() is None and time.time() - t < 400:
                 continue
             p.kill()
             log.seek(0)

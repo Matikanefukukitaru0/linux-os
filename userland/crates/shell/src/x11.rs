@@ -55,12 +55,13 @@ pub struct Servers {
     next: u32,
     news: Receiver<(u32, FromX)>,
     line: Line<(u32, FromX)>,
+    room: (i32, i32, Rect),
 }
 
 impl Servers {
     pub fn new() -> Servers {
         let (tx, news) = channel();
-        Servers { list: HashMap::new(), next: 1, news, line: Line(tx, Bell::new()) }
+        Servers { list: HashMap::new(), next: 1, news, line: Line(tx, Bell::new()), room: (0, 0, rect(0, 0, 0, 0)) }
     }
 
     pub fn fd(&self) -> RawFd {
@@ -71,6 +72,12 @@ impl Servers {
         if let Some(s) = self.list.get(&server) {
             s.line.send(m);
         }
+    }
+
+    /// The screens have changed: `r` is what windows can have of the main one.
+    pub fn room(&mut self, w: i32, h: i32, r: Rect) {
+        self.room = (w, h, r);
+        self.list.values().for_each(|s| s.line.send(ToX::Room(w, h, r)));
     }
 
     pub fn has(&self, server: u32) -> bool {
@@ -174,7 +181,7 @@ impl Desktop {
         }
         match m {
             FromX::Ask(x, about) => {
-                let large = !about.framed && about.r.w >= self.w && about.r.h >= self.h;
+                let large = !about.framed && self.fills(&about.r);
                 let normal = self.first_spot(n, &about);
                 let place = about.place.unwrap_or(if large { Place::Full } else { Place::Normal });
                 let g = Guest { float: None, r: normal, back_to: normal, place: Place::Normal, just_large: large && about.place.is_none(), win: None, about: *about };
@@ -267,6 +274,8 @@ impl Desktop {
             return eprintln!("desktop: an X server gets no manager: {e}");
         }
         let s = Server { line, client: client.id(), run_id: crate::desk::run_id(pid), guests: HashMap::new(), pairs: HashMap::new(), shows: HashMap::new() };
+        let (w, h, r) = self.xs.room;
+        s.line.send(ToX::Room(w, h, r));
         self.xs.list.insert(n, s);
     }
 
@@ -278,11 +287,16 @@ impl Desktop {
 
     /// Where a new window goes, not counting its frame.
     fn first_spot(&self, n: u32, a: &About) -> Rect {
-        let (room, t) = (self.room(), if a.framed { TITLE } else { 0 });
-        let fixed = a.max.0 > 0 && a.max == a.min;
-        let (w, h) = if fixed { (a.r.w, a.r.h) } else { (a.r.w.min(room.w), a.r.h.min(room.h - t)) };
         let parent = self.xs.list[&n].guests.get(&a.parent).and_then(|g| g.win);
         let parent = parent.and_then(|p| self.win(p)).filter(|p| p.shown());
+        let on = match parent {
+            Some(p) => self.screen_of(&p.frame()),
+            None if a.meant => self.screen_of(&a.r),
+            None => self.here(),
+        };
+        let (room, t) = (self.room_of(on), if a.framed { TITLE } else { 0 });
+        let fixed = a.max.0 > 0 && a.max == a.min;
+        let (w, h) = if fixed { (a.r.w, a.r.h) } else { (a.r.w.min(room.w), a.r.h.min(room.h - t)) };
         // A question that has to be answered first belongs in front of what it
         // is about. Some programs work that out before they are where they end up.
         if a.meant && !(a.modal && parent.is_some()) {
@@ -290,7 +304,7 @@ impl Desktop {
         }
         let f = match parent {
             Some(p) => above(p.frame(), room, (w, h + t)),
-            None if a.framed => self.next_spot(w, h + t),
+            None if a.framed => self.next_spot(room, w, h + t),
             None => room.centered(w, h), // most likely a splash screen
         };
         rect(f.x, f.y + t, w, h)
@@ -298,25 +312,33 @@ impl Desktop {
 
     /// Where a program wants its window, unless nobody could get hold of it there.
     fn on_screen(&self, r: Rect, title: i32) -> Rect {
-        let room = self.room();
-        rect(r.x.clamp((60 - r.w).min(0), room.w - 60), r.y.clamp(title, room.h - 20), r.w, r.h)
+        let room = self.room_of(self.screen_of(&r));
+        let all = rect(0, 0, self.w, self.h);
+        rect(r.x.clamp((60 - r.w).min(0), all.w - 60), r.y.clamp(room.y + title, room.bottom() - 20), r.w, r.h)
     }
 
     /// The same for a window that nobody has seen yet: all of it, if it fits.
     fn in_room(&self, r: Rect, title: i32) -> Rect {
-        let room = self.room();
-        rect(r.x.min(room.w - r.w).max(0), r.y.min(room.h - r.h).max(title), r.w, r.h)
+        let room = self.room_of(self.screen_of(&r));
+        rect(r.x.min(room.right() - r.w).max(room.x), r.y.min(room.bottom() - r.h).max(room.y + title), r.w, r.h)
+    }
+
+    /// Does it take all of a screen?
+    fn fills(&self, r: &Rect) -> bool {
+        let s = self.screens[self.screen_of(r)].r;
+        r.w >= s.w && r.h >= s.h
     }
 
     /// Settle how a window is placed that has no place on the desktop yet.
     fn put_guest(&mut self, n: u32, x: u32, p: Place) {
-        let (room, w, h) = (self.room(), self.w, self.h);
+        let Some(on) = self.guest(n, x).map(|g| g.back_to).map(|r| self.screen_of(&r)) else { return };
+        let (room, full) = (self.room_of(on), self.screens[on].r);
         let Some(g) = self.guest(n, x) else { return };
         let t = if g.about.framed { TITLE } else { 0 };
         g.place = p;
         g.r = match p {
-            Place::Full => rect(0, 0, w, h),
-            Place::Max => rect(0, t, room.w, room.h - t),
+            Place::Full => full,
+            Place::Max => rect(room.x, room.y + t, room.w, room.h - t),
             _ => g.back_to,
         };
     }
@@ -333,14 +355,13 @@ impl Desktop {
     /// Once it is known what a window is and which surface shows it, it is
     /// put on the desktop.
     fn show_guest(&mut self, n: u32, x: u32) {
-        let (w, h) = (self.w, self.h);
         let Some(s) = self.xs.list.get(&n) else { return };
         let (Some(surf), Some(g)) = (s.shows.get(&x).cloned(), s.guests.get(&x)) else { return };
         if g.win.is_some() || self.floats.iter().any(|f| f.surf == surf) || !self.surfs.contains_key(&surf) {
             return;
         }
         // some old games are but one large "menu"
-        let whole = g.float.is_some_and(|r| r.covers(&rect(0, 0, w, h)));
+        let whole = g.float.is_some_and(|r| self.screens.iter().any(|s| r.covers(&s.r)));
         if let Some(at) = g.float.filter(|_| !whole) {
             self.surfs.get_mut(&surf).unwrap().role = Role::Float;
             self.floats.push(Float { server: n, surf: surf.clone(), at });
@@ -370,7 +391,6 @@ impl Desktop {
     }
 
     fn wants(&mut self, n: u32, x: u32, r: Rect, moved: bool, sized: bool) {
-        let (sw, sh, room) = (self.w, self.h, self.room());
         let Some(g) = self.guest(n, x) else { return };
         let t = if g.about.framed { TITLE } else { 0 };
         let fixed = g.about.max.0 > 0 && g.about.max == g.about.min;
@@ -381,7 +401,8 @@ impl Desktop {
         // Who only moves keeps the size, also one that is still on its way there.
         let asked = win.and_then(|w| self.win(w)).map_or((now.w, now.h), |w| w.asked);
         let r = if sized { r } else { rect(r.x, r.y, asked.0, asked.1) };
-        let large = t == 0 && r.w >= sw && r.h >= sh;
+        let large = t == 0 && self.fills(&r);
+        let room = self.room_of(self.screen_of(&if moved { r } else { now }));
         let leaves = place == Place::Full && sized && !large && self.guest(n, x).unwrap().just_large;
         if place != Place::Normal && !leaves || r.w < 1 || r.h < 1 {
             return self.xs.tell(n, ToX::Place(x, now)); // it stays as it is
@@ -390,8 +411,8 @@ impl Desktop {
         // No window reaches under the taskbar by itself, and what was all to
         // be seen still is after it has grown.
         let r = if t > 0 && !fixed { rect(r.x, r.y, r.w.min(room.w), r.h.min(room.h - t)) } else { r };
-        let x_now = if now.x + now.w <= room.w { now.x.min(room.w - r.w).max(now.x.min(0)) } else { now.x };
-        let y_now = if now.y + now.h <= room.h { now.y.min(room.h - r.h).max(now.y.min(t)) } else { now.y };
+        let x_now = if now.right() <= room.right() { now.x.min(room.right() - r.w).max(now.x.min(room.x)) } else { now.x };
+        let y_now = if now.bottom() <= room.bottom() { now.y.min(room.bottom() - r.h).max(now.y.min(room.y + t)) } else { now.y };
         let spot = match win {
             _ if !moved => rect(x_now, y_now, r.w, r.h),
             Some(_) => self.on_screen(r, t),

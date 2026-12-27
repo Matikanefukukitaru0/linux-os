@@ -24,7 +24,7 @@ pub const APPS: &[AppInfo] = &[
     AppInfo { id: "mines", name: "Minesweeper", about: "The classic", icon: "flag", color: 0x5E7A3A, words: "game play mine" },
     AppInfo { id: "taskmanager", name: "Task Manager", about: "What is running, and what it costs you", icon: "activity", color: 0x2B8A9E, words: "process performance end task cpu memory diary history" },
     AppInfo { id: "terminal", name: "Terminal", about: "Type commands", icon: "terminal", color: 0x3A4350, words: "command prompt cmd shell console powershell" },
-    AppInfo { id: "settings", name: "Settings", about: "Keyboard, clock, appearance", icon: "settings", color: 0x667085, words: "control panel options keyboard layout time zone wallpaper dark update version" },
+    AppInfo { id: "settings", name: "Settings", about: "Keyboard, clock, appearance", icon: "settings", color: 0x667085, words: "control panel options keyboard layout time zone wallpaper dark update version screen monitor display resolution projector" },
     AppInfo { id: "install", name: "Install Candor", about: "Put Candor on this PC", icon: "disc-3", color: 0x3559C7, words: "setup installer disk" },
     AppInfo { id: "troublemaker", name: "Troublemaker", about: "Misbehaves on purpose, so you can see what Candor does", icon: "bomb", color: 0xC2452D, words: "demo test crash freeze hog stress" },
 ];

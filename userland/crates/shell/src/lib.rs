@@ -12,6 +12,7 @@ mod sounds;
 mod out;
 mod paint;
 mod panels;
+mod screens;
 mod shm;
 mod wallpaper;
 mod wl;
@@ -25,7 +26,7 @@ use candor_ui::client::{drain, watch_settings};
 use candor_ui::image::encode_png;
 use desk::Desktop;
 use input::{Input, Inputs};
-use out::{Headless, Kms, Screen};
+use out::{Headless, Kms, Output};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd};
@@ -46,13 +47,40 @@ pub fn write_pointers(dir: &str) {
 /// Show a message without a desktop, for when there is nothing else to show.
 pub fn show_message(title: &str, text: &str) -> bool {
     let Ok(mut k) = Kms::open() else { return false };
-    let (w, h) = k.size();
+    // on all of them, as nobody knows where they look
+    let mut on: Vec<_> = k.look().into_iter().map(|f| (f.id, f.own)).collect();
+    let lit = k.light(&on);
+    on = on.into_iter().zip(lit).filter_map(|(o, l)| Some((o.0, l.ok()?))).collect();
+    let Some(m) = on.iter().map(|o| o.1).min_by_key(|m| m.w * m.h) else { return false };
+    let (w, h) = (m.w, m.h);
+    let all = candor_ui::geom::rect(0, 0, w, h);
+    k.show(&on.into_iter().map(|o| (o.0, all)).collect::<Vec<_>>());
     let mut px = vec![0; (w * h) as usize];
     paint::message(&mut px, w, h, title, text);
-    k.present(&px, &[candor_ui::geom::rect(0, 0, w, h)]);
+    k.present(&px, w, &[all]);
     // the picture stays only while the device is open
     std::mem::forget(k);
     true
+}
+
+/// Everything that is drawn, before it goes to the screens.
+struct Picture {
+    px: Vec<u32>,
+    papers: paint::Papers,
+    w: i32,
+    h: i32,
+}
+
+impl Picture {
+    /// Make it as large as the screens are now.
+    fn fit(&mut self, desk: &Desktop, new: bool) {
+        if (self.w, self.h) != (desk.w, desk.h) {
+            (self.w, self.h) = (desk.w, desk.h);
+            self.px = Vec::new(); // first give back, then take
+            self.px = vec![0; (self.w * self.h) as usize];
+        }
+        self.papers.fit(&desk.settings.wallpaper, &desk.screens, new);
+    }
 }
 
 /// `args`: `--headless 1366x768` runs without a screen, taking orders on
@@ -60,11 +88,13 @@ pub fn show_message(title: &str, text: &str) -> bool {
 pub fn run(args: &[String]) {
     let headless = args.iter().position(|a| a == "--headless").map(|i| {
         let size = args.get(i + 1).map_or("1366x768", |s| s);
-        let (w, h) = size.split_once('x').expect("--headless WIDTHxHEIGHT");
-        Headless(w.parse().expect("width"), h.parse().expect("height"))
+        let mut h = Headless::default();
+        h.plug("main", size);
+        h
     });
     let orders = headless.is_some();
-    let mut screen: Box<dyn Screen> = match headless {
+    let mut plugs = headless.clone();
+    let mut screen: Box<dyn Output> = match headless {
         Some(h) => Box::new(h),
         None => match Kms::open() {
             Ok(k) => Box::new(k),
@@ -74,7 +104,6 @@ pub fn run(args: &[String]) {
             }
         },
     };
-    let (w, h) = screen.size();
     shm::guard();
 
     let mut display: Display<Desktop> = Display::new().expect("wayland");
@@ -92,11 +121,15 @@ pub fn run(args: &[String]) {
     let _ = std::fs::remove_file(format!("{dir}/{name}"));
     let listener = ListeningSocket::bind(&name).expect("the desktop's socket");
 
-    let mut desk = Desktop::new(dh.clone(), w, h);
+    // so large until there is a screen, which may be switched off at its button
+    let mut desk = Desktop::new(dh.clone(), 1024, 768);
     desk.xs.open_door(has_chip);
     let mut inputs = (!orders).then(|| Inputs::open(desk.settings.clone()));
-    let mut fb = vec![0u32; (w * h) as usize];
-    let mut paper = wallpaper::make(&desk.settings.wallpaper, w, h);
+    desk.scr.lid = inputs.as_ref().is_some_and(|i| i.shut());
+    desk.use_screens(&mut *screen, true);
+    desk.tell_outputs();
+    let mut pic = Picture { px: vec![], papers: Default::default(), w: 0, h: 0 };
+    pic.fit(&desk, false);
     let settings = watch_settings();
     let folder = watch_folders();
     let mut waiting: VecDeque<String> = VecDeque::new();
@@ -105,7 +138,7 @@ pub fn run(args: &[String]) {
     let mut next_second = Instant::now();
     let mut minute = 0;
     let mut slept = time_asleep();
-    eprintln!("desktop: ready at {w}x{h}");
+    eprintln!("desktop: ready at {}x{}", pic.w, pic.h);
     if let Ok(p) = std::env::var("CANDOR_READY") {
         let _ = std::fs::write(p, "");
     }
@@ -124,7 +157,7 @@ pub fn run(args: &[String]) {
             desk.xs.fd(),
         ];
         let screen_at = fds.len();
-        fds.extend(screen.fd());
+        fds.extend(screen.fds());
         let steward_at = fds.len();
         fds.extend(desk.steward.as_ref().map(|s| s.fd()));
         if let Some(i) = &inputs {
@@ -143,6 +176,9 @@ pub fn run(args: &[String]) {
         if let Some(p) = pause {
             until = until.min(p);
         }
+        if let Some(p) = desk.scr.plugged {
+            until = until.min(p + SETTLE);
+        }
         let mut ms = until.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
         if (changed && screen.ready()) || (!waiting.is_empty() && pause.is_none()) {
             ms = 0;
@@ -159,8 +195,8 @@ pub fn run(args: &[String]) {
             desk.hear_x();
         }
 
-        if screen_at < steward_at && ready(fds[screen_at]) {
-            screen.event();
+        if fds[screen_at..steward_at].iter().any(|f| ready(*f)) && screen.event() {
+            desk.scr.plugged = Some(Instant::now());
         }
         if let Some(i) = &mut inputs {
             for e in i.read() {
@@ -209,6 +245,13 @@ pub fn run(args: &[String]) {
                 let Some(o) = waiting.pop_front() else { break };
                 if let Some(ms) = o.strip_prefix("wait ") {
                     pause = Some(Instant::now() + Duration::from_millis(ms.parse().unwrap_or(0)));
+                } else if let (Some(h), Some(p)) = (&mut plugs, o.strip_prefix("plug ")) {
+                    match p.split_once(' ') {
+                        Some((id, sizes)) => h.plug(id, sizes),
+                        None => h.unplug(p),
+                    }
+                    screen = Box::new(h.clone());
+                    desk.use_screens(&mut *screen, true);
                 } else {
                     order(&mut desk, &o);
                 }
@@ -223,10 +266,12 @@ pub fn run(args: &[String]) {
             desk.check_answers();
             desk.age_toasts();
             desk.age_flash();
+            desk.age_trial();
             if time_asleep() != slept {
                 // the screen may have forgotten everything
                 slept = time_asleep();
                 screen.restore();
+                desk.scr.plugged = Some(Instant::now()); // and there may be others now
                 desk.hurt_all();
             }
             let m = candor_core::clock::now() / 60;
@@ -240,21 +285,31 @@ pub fn run(args: &[String]) {
                 desk.hurt_window(id);
             }
         }
-        if std::mem::take(&mut desk.data.new_wallpaper) {
-            paper = wallpaper::make(&desk.settings.wallpaper, w, h);
+        // Plugs make bad contact for a moment, and some screens go away and come
+        // back while they switch on.
+        let look = desk.scr.plugged.is_some_and(|p| p.elapsed() >= SETTLE);
+        if look || desk.scr.changed {
+            if look {
+                desk.scr.plugged = None;
+            }
+            desk.use_screens(&mut *screen, look);
+            desk.step_over();
         }
+        let new = std::mem::take(&mut desk.data.new_wallpaper);
+        pic.fit(&desk, new);
 
         if screen.ready() {
-            let rects = desk.compose(&mut fb, &paper);
+            let rects = desk.compose(&mut pic.px, &pic.papers);
             if !rects.is_empty() {
-                screen.present(&fb, &rects);
+                screen.present(&pic.px, pic.w, &rects);
             }
             desk.frames_done();
             desk.tell_focus(); // windows may have been moved over one another
+            desk.tell_where_shown();
         }
         for path in std::mem::take(&mut desk.shots) {
             let _ = std::fs::create_dir_all(home().join("Pictures"));
-            let png = encode_png(&fb, w, h);
+            let png = encode_png(&pic.px, pic.w, pic.h);
             let ok = std::fs::write(&path, png).is_ok();
             if !orders {
                 desk.toast(candor_core::proto::Entry {
@@ -273,6 +328,9 @@ pub fn run(args: &[String]) {
     }
 }
 
+/// How long after the last news of a plug the screens are looked at.
+const SETTLE: Duration = Duration::from_millis(400);
+
 /// Seconds this PC has spent asleep since it was switched on.
 fn time_asleep() -> i64 {
     let read = |c| unsafe {
@@ -285,7 +343,10 @@ fn time_asleep() -> i64 {
 
 /// Orders for the headless desktop, one per line: `move X Y`, `down`, `up`,
 /// `click X Y`, `right X Y`, `scroll N`, `key CODE`, `press CODE`, `release CODE`,
-/// `type TEXT`, `open APP [ARG]`, `steward JSON`, `shot FILE`, `wait MS`, `quit`.
+/// `type TEXT`, `open APP [ARG]`, `steward JSON`, `shot FILE`, `wait MS`, `quit`,
+/// and `plug NAME WxH[,WxH]` or `plug NAME` for screens that come and go.
+/// The one called "laptop" is part of the PC, and `lid shut` closes that.
+/// `push X Y` moves the mouse by so much.
 fn order(d: &mut Desktop, line: &str) {
     let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
     let n: Vec<f32> = rest.split(' ').filter_map(|v| v.parse().ok()).collect();
@@ -302,6 +363,7 @@ fn order(d: &mut Desktop, line: &str) {
                 d.input(Input::Button(b, false));
             }
         }
+        "push" => d.input(Input::Move((n[0], n[1]), (n[0], n[1]))),
         "scroll" => d.input(Input::Scroll(n[0])),
         "press" => d.input(Input::Key(n[0] as u16, 1)),
         "release" => d.input(Input::Key(n[0] as u16, 0)),
@@ -330,6 +392,7 @@ fn order(d: &mut Desktop, line: &str) {
             Ok(m) => d.hear(m),
             Err(e) => eprintln!("order: {e}"),
         },
+        "lid" => d.input(Input::Lid(rest == "shut")),
         "shot" => d.shots.push(rest.into()),
         "quit" => d.quit = true,
         "" => {}

@@ -25,7 +25,7 @@ fn words_mid(cv: &mut Canvas, r: Rect, s: &str, font: Font, size: f32, color: u3
 
 impl Desktop {
     /// Bring `fb` up to date and return the parts that changed.
-    pub fn compose(&mut self, fb: &mut [u32], wallpaper: &[u32]) -> Vec<Rect> {
+    pub fn compose(&mut self, fb: &mut [u32], wallpaper: &Papers) -> Vec<Rect> {
         self.draw_panels();
         let list = std::mem::take(&mut self.damage);
         let (w, h) = (self.w, self.h);
@@ -37,7 +37,7 @@ impl Desktop {
         list
     }
 
-    fn layers(&self, cv: &mut Canvas, part: Rect, wallpaper: &[u32]) {
+    fn layers(&self, cv: &mut Canvas, part: Rect, wallpaper: &Papers) {
         // Whatever lies under a window that covers this part need not be drawn.
         let solid = |w: &Win| {
             let s = self.surfs.get(&w.surf);
@@ -46,7 +46,11 @@ impl Desktop {
         };
         let from = self.wins.iter().rposition(solid);
         if from.is_none() {
-            cv.copy(0, 0, wallpaper, self.w, self.h);
+            for r in self.screens.iter().map(|s| s.r).filter(|r| !r.intersect(&part).is_empty()) {
+                if let Some(p) = wallpaper.of(r.w, r.h) {
+                    cv.copy(r.x, r.y, p, r.w, r.h);
+                }
+            }
             self.panel(cv, PanelId::Icons, 0);
         }
         for w in &self.wins[from.unwrap_or(0)..] {
@@ -54,11 +58,11 @@ impl Desktop {
                 self.window(cv, w);
             }
         }
-        if let Some(p) = self.snap {
-            let room = self.room();
+        if let Some((p, screen)) = self.snap {
+            let room = self.room_of(screen);
             let r = match p {
-                Place::Left => rect(0, 0, room.w / 2, room.h),
-                Place::Right => rect(room.w / 2, 0, room.w - room.w / 2, room.h),
+                Place::Left => rect(room.x, room.y, room.w / 2, room.h),
+                Place::Right => rect(room.x + room.w / 2, room.y, room.w - room.w / 2, room.h),
                 _ => room,
             };
             cv.round_rect(r.inset(8), 12, rgba(0x6F95FF, 90));
@@ -74,7 +78,7 @@ impl Desktop {
         for f in &self.floats {
             self.surface(cv, &f.surf, f.at.x, f.at.y);
         }
-        for (id, shade) in [(PanelId::Start, 110), (PanelId::Why, 110), (PanelId::Net, 110), (PanelId::Devices, 110), (PanelId::Sound, 110), (PanelId::Toasts, 0), (PanelId::Flash, 60), (PanelId::Menu, 90)] {
+        for (id, shade) in [(PanelId::Start, 110), (PanelId::Why, 110), (PanelId::Net, 110), (PanelId::Devices, 110), (PanelId::Sound, 110), (PanelId::Screens, 110), (PanelId::Toasts, 0), (PanelId::Flash, 60), (PanelId::Menu, 90)] {
             self.panel(cv, id, shade);
         }
         self.switcher(cv);
@@ -185,10 +189,11 @@ impl Desktop {
     fn switcher(&self, cv: &mut Canvas) {
         let Some((list, at)) = &self.switch else { return };
         let th = self.th;
-        let per = ((self.w - 80) / 200).clamp(1, 5);
+        let main = self.main();
+        let per = ((main.w - 80) / 200).clamp(1, 5);
         let n = list.len() as i32;
         let (cols, rows) = (n.min(per), (n + per - 1) / per);
-        let r = rect(0, 0, self.w, self.h).centered(cols * 200 + 24, rows * 160 + 24);
+        let r = main.centered(cols * 200 + 24, rows * 160 + 24);
         cv.shadow(r, 24, 130);
         cv.round_rect(r, 14, th.back);
         cv.round_border(r, 14, 1.0, th.line);
@@ -233,6 +238,26 @@ impl Desktop {
                 }
             }
         }
+    }
+}
+
+/// The wallpaper in each size that is needed.
+#[derive(Default)]
+pub struct Papers(Vec<(i32, i32, Vec<u32>)>);
+
+impl Papers {
+    /// `new`: it is another one now.
+    pub fn fit(&mut self, name: &str, screens: &[crate::screens::Spot], new: bool) {
+        self.0.retain(|p| !new && screens.iter().any(|s| (s.r.w, s.r.h) == (p.0, p.1)));
+        for s in screens {
+            if self.of(s.r.w, s.r.h).is_none() {
+                self.0.push((s.r.w, s.r.h, crate::wallpaper::make(name, s.r.w, s.r.h)));
+            }
+        }
+    }
+
+    fn of(&self, w: i32, h: i32) -> Option<&[u32]> {
+        self.0.iter().find(|p| (p.0, p.1) == (w, h)).map(|p| &p.2[..])
     }
 }
 

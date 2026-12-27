@@ -37,6 +37,8 @@ pub enum Act {
     /// Something about Bluetooth, and the panel for it.
     Bluetooth(crate::bluetooth::Ask),
     ShowBluetooth,
+    /// The panel for the screens.
+    ShowScreens,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +51,8 @@ pub enum ToSteward {
     /// Which app is in front, which have a window on screen, and which have
     /// one at all.
     Focus { front: Option<String>, visible: Vec<String>, open: Vec<String> },
+    /// Which screens there are, and what each shows.
+    Screens(Vec<crate::screens::Screen>),
     /// An app has not answered for this many seconds (0: it answers again).
     NotAnswering { app: String, seconds: f32 },
     History,
@@ -89,6 +93,7 @@ pub enum FromSteward {
     ShowNetworks,
     ShowSound,
     ShowBluetooth,
+    ShowScreens,
     /// How loud everything is, while somebody wants to know.
     Meters(crate::sound::Meters),
     /// For whoever plays music.
@@ -193,6 +198,9 @@ pub struct State {
     /// None where the screen's brightness cannot be set.
     pub brightness: Option<f32>,
     pub sound: crate::sound::Sound,
+    /// The main one first.
+    #[serde(default)]
+    pub screens: Vec<crate::screens::Screen>,
     /// Running from the stick or disc, with nothing kept after switching off.
     pub trying: bool,
     #[serde(default)]

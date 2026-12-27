@@ -132,6 +132,8 @@ pub enum ToX {
     Order(Vec<u32>),
     Close(u32),
     Ping(u32, u32),
+    /// How large all screens are together, and what windows can have of the main one.
+    Room(i32, i32, Rect),
     /// The user clicked somewhere else: any open menu should go.
     Dismiss,
     /// There is something to paste, from another program.
@@ -297,12 +299,9 @@ impl Wm {
                 a._NET_WM_WINDOW_TYPE_NOTIFICATION, a._NET_WM_WINDOW_TYPE_COMBO, a._NET_WM_WINDOW_TYPE_DND,
             ],
         )?;
-        let (w, h) = (self.size.0 as u32, self.size.1 as u32);
         numbers(root, a._NET_NUMBER_OF_DESKTOPS, &[1])?;
         numbers(root, a._NET_CURRENT_DESKTOP, &[0])?;
         numbers(root, a._NET_DESKTOP_VIEWPORT, &[0, 0])?;
-        numbers(root, a._NET_DESKTOP_GEOMETRY, &[w, h])?;
-        numbers(root, a._NET_WORKAREA, &[0, 0, w, h - crate::desk::BAR as u32])?;
         // letters as everywhere else in Candor
         let looks = b"Xft.dpi:\t96\nXft.antialias:\t1\nXft.hinting:\t1\nXft.hintstyle:\thintslight\nXft.rgba:\tnone\n";
         c.change_property8(PropMode::REPLACE, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, looks)?;
@@ -711,6 +710,12 @@ impl Wm {
             }
             ToX::Ping(w, n) => self.protocol(w, [self.a._NET_WM_PING, n, w, 0, 0])?,
             ToX::Dismiss => self.dismiss()?,
+            ToX::Room(w, h, r) => {
+                self.size = (w, h);
+                let set = |p, v: &[u32]| self.c.change_property32(PropMode::REPLACE, self.root, p, AtomEnum::CARDINAL, v);
+                set(self.a._NET_DESKTOP_GEOMETRY, &[w as u32, h as u32])?;
+                set(self.a._NET_WORKAREA, &[r.x as u32, r.y as u32, r.w as u32, r.h as u32])?;
+            }
             ToX::Offer(kinds) => self.clip(|c, w| c.offer(w, kinds))?,
             ToX::Give(kind, to) => self.clip(|c, w| c.fetch(w, &kind, to))?,
             ToX::Got(n, all) => self.clip(|c, w| c.got(w, n, all))?,

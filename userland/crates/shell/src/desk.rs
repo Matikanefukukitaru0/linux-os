@@ -5,11 +5,13 @@ use crate::cursor::Shapes;
 use crate::games::{Hold, View};
 use crate::input::Input;
 use crate::panels::{Do, Panel, PanelId};
+use crate::screens::{Screens, Spot};
 use crate::wl::{Clip, Positioner};
 use crate::x11::{Float, Servers};
 use crate::xwm::ToX;
 use candor_core::keys::{Key, Keyboard, Mods};
 use candor_core::proto::{Act, FromSteward, Link, RunState, State, ToSteward};
+use candor_core::screens::Memory;
 use candor_core::sound::Ask;
 use candor_core::settings::{home, Settings};
 use candor_core::{apps, clock};
@@ -145,6 +147,10 @@ pub struct Win {
     pub place: Place,
     /// How it was before it filled the screen.
     before: Place,
+    /// The screen it was on before that went, and where it was there.
+    pub home: Option<(String, Rect, Place)>,
+    /// The screens it was told that it is on.
+    pub seen_on: Vec<String>,
     pub framed: bool,
     pub mapped: bool,
     pub minimized: bool,
@@ -195,6 +201,8 @@ impl Win {
             back_to: rect(0, 0, 0, 0),
             place: Place::Normal,
             before: Place::Normal,
+            home: None,
+            seen_on: Vec::new(),
             framed: false,
             mapped: false,
             minimized: false,
@@ -310,8 +318,13 @@ enum Grab {
 
 pub struct Desktop {
     pub dh: DisplayHandle,
+    /// All screens together.
     pub w: i32,
     pub h: i32,
+    /// Those with a picture of their own, the one with the taskbar first.
+    pub screens: Vec<Spot>,
+    pub scr: Screens,
+    pub outputs: Vec<crate::wl::Shown>,
     pub th: &'static Theme,
     pub settings: Settings,
     pub surfs: HashMap<ObjectId, Surf>,
@@ -360,8 +373,8 @@ pub struct Desktop {
     pub installed: Vec<candor_core::installed::Installed>,
     /// The one of them that shows web pages.
     pub web: Option<candor_core::installed::Installed>,
-    /// Where a dragged window would snap to.
-    pub snap: Option<Place>,
+    /// Where a dragged window would snap to, and on which screen.
+    pub snap: Option<(Place, usize)>,
     /// Alt+Tab: the windows on offer and the chosen one.
     pub switch: Option<(Vec<u32>, usize)>,
     told: Option<(Option<String>, Vec<String>, Vec<String>)>,
@@ -391,6 +404,9 @@ impl Desktop {
             dh,
             w,
             h,
+            screens: vec![Spot { id: String::new(), r: rect(0, 0, w, h), mhz: 60_000 }],
+            scr: Screens { memory: Memory::load(), ..Default::default() },
+            outputs: Vec::new(),
             th: theme(settings.dark),
             surfs: HashMap::new(),
             wins: Vec::new(),
@@ -474,9 +490,10 @@ impl Desktop {
         self.damage = vec![rect(0, 0, self.w, self.h)];
     }
 
-    /// The screen without the taskbar.
-    pub fn room(&self) -> Rect {
-        rect(0, 0, self.w, self.h - BAR)
+    /// A screen without the taskbar.
+    pub fn room_of(&self, screen: usize) -> Rect {
+        let r = self.screens[screen].r;
+        rect(r.x, r.y, r.w, if screen == 0 { r.h - BAR } else { r.h })
     }
 
     // ---- windows ----
@@ -648,7 +665,14 @@ impl Desktop {
     }
 
     pub fn place(&mut self, id: u32, p: Place) {
-        let (room, full) = (self.room(), rect(0, 0, self.w, self.h));
+        let w = self.win_mut(id);
+        w.home = None;
+        let r = w.frame();
+        self.place_on(id, p, if r.is_empty() { self.here() } else { self.screen_of(&r) });
+    }
+
+    pub fn place_on(&mut self, id: u32, p: Place, screen: usize) {
+        let (room, full) = (self.room_of(screen), self.screens[screen].r);
         if matches!(p, Place::Max | Place::Left | Place::Right) && self.win(id).unwrap().fixed() {
             return;
         }
@@ -665,15 +689,94 @@ impl Desktop {
         let t = w.title_height();
         w.r = match p {
             Place::Normal => w.back_to,
-            Place::Max => rect(0, t, room.w, room.h - t),
-            Place::Left => rect(0, t, room.w / 2, room.h - t),
-            Place::Right => rect(room.w / 2, t, room.w - room.w / 2, room.h - t),
+            Place::Max => rect(room.x, room.y + t, room.w, room.h - t),
+            Place::Left => rect(room.x, room.y + t, room.w / 2, room.h - t),
+            Place::Right => rect(room.x + room.w / 2, room.y + t, room.w - room.w / 2, room.h - t),
             Place::Full => full,
         };
         w.asked = (w.r.w, w.r.h);
         self.configure(id);
         self.hurt_window(id);
         self.repoint();
+    }
+
+    /// Put a window on this screen, with `r` as its own place there.
+    pub fn put_on(&mut self, id: u32, screen: usize, r: Rect, place: Place) {
+        let (room, s) = (self.room_of(screen), self.screens[screen].r);
+        let w = self.win(id).unwrap();
+        let t = if w.framed { TITLE } else { 0 };
+        let r = r.translate(s.x, s.y);
+        let (mw, mh) = if w.fixed() { (r.w, r.h) } else { (r.w.min(room.w), r.h.min(room.h - t)) };
+        // all of it, if it fits, and else its title
+        let at = rect(r.x.min(room.right() - mw).max(room.x), r.y.min(room.bottom() - mh).max(room.y + t), mw, mh);
+        let w = self.win_mut(id);
+        w.pin = (None, None);
+        w.back_to = at;
+        if place != Place::Normal {
+            w.place = place;
+            return self.place_on(id, place, screen);
+        }
+        (w.place, w.r) = (Place::Normal, rect(at.x, at.y, w.r.w, w.r.h));
+        if (mw, mh) != w.asked && w.asked != (0, 0) || (mw, mh) != (w.r.w, w.r.h) {
+            w.asked = (mw, mh);
+            if w.mapped {
+                self.configure(id);
+            }
+        }
+        self.tell_where(id);
+    }
+
+    /// To the next screen, and the same there.
+    pub fn send_over(&mut self, id: u32, by: i32) {
+        let n = self.screens.len();
+        let w = self.win(id).unwrap();
+        let (r, place) = (if w.place == Place::Normal { w.r } else { w.back_to }, w.place);
+        let from = self.screen_of(&w.frame());
+        // from left to right, as they stand
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|i| (self.screens[*i].r.x, self.screens[*i].r.y));
+        let at = order.iter().position(|i| *i == from).unwrap() as i32;
+        let to = order[(at + by).rem_euclid(n as i32) as usize];
+        if to == from {
+            return;
+        }
+        self.hurt_window(id);
+        self.win_mut(id).home = None;
+        let (a, b) = (self.room_of(from), self.room_of(to));
+        // as far along as it was
+        let along = |v: i32, len: i32, from: i32, to: i32| if from > len { v.max(0) * (to - len).max(0) / (from - len) } else { 0 };
+        let (x, y) = (along(r.x - a.x, r.w, a.w, b.w), along(r.y - a.y, r.h, a.h, b.h));
+        self.put_on(id, to, rect(x, y, r.w, r.h), place);
+        self.hurt_window(id);
+        self.repoint();
+        self.tell_focus();
+    }
+
+    /// Whatever is being dragged stays where it is.
+    pub fn let_go(&mut self) {
+        self.grab = Grab::None;
+        self.snap = None;
+    }
+
+    /// Nothing is held or dragged.
+    pub fn idle(&self) -> bool {
+        matches!(self.grab, Grab::None)
+    }
+
+    pub fn dismiss_popups(&mut self) {
+        for p in self.popups.iter().rev() {
+            p.popup.popup_done();
+        }
+        for f in &self.floats {
+            self.xs.tell(f.server, ToX::Dismiss);
+        }
+    }
+
+    /// The pointer is somewhere else at once.
+    pub fn jump(&mut self, x: f32, y: f32) {
+        self.damage_cursor();
+        (self.px, self.py) = (x, y);
+        self.damage_cursor();
     }
 
     /// It no longer wants to fill the screen, or the room above the taskbar.
@@ -970,12 +1073,13 @@ impl Desktop {
                 }
             }
             Role::Popup => {
-                let room = rect(0, 0, self.w, self.h);
                 let Some(i) = self.popups.iter().position(|p| p.surf == *id) else { return };
                 if !has {
                     let (px, py) = self.origin(&self.popups[i].parent.clone()).unwrap_or((0, 0));
                     let g = self.surfs.get(&self.popups[i].parent).map_or(rect(0, 0, 0, 0), |s| s.geometry());
                     let (ox, oy) = (px + g.x, py + g.y);
+                    let from = self.popups[i].pos.anchor().translate(ox, oy);
+                    let room = self.screens[self.screen_of(&from)].r;
                     let at = self.popups[i].pos.place(room.translate(-ox, -oy));
                     let serial = self.serial();
                     let p = &mut self.popups[i];
@@ -1024,9 +1128,9 @@ impl Desktop {
     }
 
     pub fn map_window(&mut self, id: u32) {
-        let room = self.room();
         let g = self.surfs[&self.win(id).unwrap().surf].geometry();
         let parent = self.win(id).unwrap().parent.and_then(|p| self.win(p)).filter(|p| p.shown()).map(|p| p.frame());
+        let room = self.room_of(parent.map_or(self.here(), |p| self.screen_of(&p)));
         let w = self.win_mut(id);
         if matches!(w.kind, Kind::X11(..)) {
             // that has been settled when it asked to be shown
@@ -1040,7 +1144,7 @@ impl Desktop {
         } else if w.place == Place::Normal {
             let t = w.title_height();
             let (gw, gh) = (g.w.min(room.w), g.h.min(room.h - t));
-            let f = self.next_spot(gw, gh + t);
+            let f = self.next_spot(room, gw, gh + t);
             let w = self.win_mut(id);
             w.r = rect(f.x, f.y + t, gw, gh);
             if (gw, gh) != (g.w, g.h) {
@@ -1060,11 +1164,11 @@ impl Desktop {
 
     /// Where the next window goes that has no idea of its own. Each a little
     /// further along, so none hides another.
-    pub fn next_spot(&self, w: i32, h: i32) -> Rect {
-        let room = self.room();
-        let n = self.wins.iter().filter(|w| w.shown()).count() as i32;
+    pub fn next_spot(&self, room: Rect, w: i32, h: i32) -> Rect {
+        let n = self.wins.iter().filter(|w| w.shown() && !w.frame().intersect(&room).is_empty()).count() as i32;
         let (c, step) = (room.centered(w, h), n % 6 * 28 - 56);
-        rect((c.x + step).clamp(0, (room.w - w).max(0)), (c.y + step).clamp(0, (room.h - h).max(0)), w, h)
+        let within = |v: i32, from: i32, free: i32| v.clamp(from, from + free.max(0));
+        rect(within(c.x + step, room.x, room.w - w), within(c.y + step, room.y, room.h - h), w, h)
     }
 
     /// The app drew at a new size: adopt it.
@@ -1403,7 +1507,13 @@ impl Desktop {
         }
         match self.pointer_room() {
             Some(r) => self.moved(to.0.clamp(r.x as f32, r.right() as f32 - 1.0), to.1.clamp(r.y as f32, r.bottom() as f32 - 1.0)),
-            None => self.moved(to.0, to.1),
+            None => {
+                if self.shove(to) {
+                    return; // it goes on from there once the screens lie as they stand
+                }
+                let to = self.land(to);
+                self.moved(to.0, to.1);
+            }
         }
     }
 
@@ -1471,24 +1581,29 @@ impl Desktop {
                     return self.drag();
                 }
                 self.hurt_window(id);
-                let room = self.room();
+                let screen = self.here();
+                let (room, s) = (self.room_of(screen), self.screens[screen].r);
                 let w = self.win_mut(id);
+                w.home = None;
                 w.r.x = (x - dx) as i32;
-                w.r.y = ((y - dy) as i32).clamp(TITLE, room.h - 4);
+                w.r.y = ((y - dy) as i32).clamp(room.y + TITLE, room.bottom() - 4);
                 self.hurt_window(id);
                 self.tell_where(id);
                 self.grab = Grab::Move { id, dx, dy, moved: true, from };
-                let s = if y < 3.0 {
+                // where another screen follows, there is no edge to push against
+                let end = |x: f32, y: f32| !self.screens.iter().any(|o| o.r.contains(x as i32, y as i32));
+                let snap = if y < s.y as f32 + 3.0 && end(x, s.y as f32 - 1.0) {
                     Some(Place::Max)
-                } else if x < 3.0 {
+                } else if x < s.x as f32 + 3.0 && end(s.x as f32 - 1.0, y) {
                     Some(Place::Left)
-                } else if x > self.w as f32 - 4.0 {
+                } else if x > s.right() as f32 - 4.0 && end(s.right() as f32, y) {
                     Some(Place::Right)
                 } else {
                     None
                 };
-                if s != self.snap {
-                    self.snap = s;
+                let snap = snap.map(|p| (p, screen));
+                if snap != self.snap {
+                    self.snap = snap;
                     self.hurt_all();
                 }
             }
@@ -1534,11 +1649,13 @@ impl Desktop {
         if !down {
             match std::mem::replace(&mut self.grab, Grab::None) {
                 Grab::Move { id, from, .. } => {
-                    if let Some(p) = self.snap.take() {
+                    if let Some((p, screen)) = self.snap.take() {
                         // afterwards it goes back to where it came from, not to the edge
                         self.hurt_window(id);
-                        self.win_mut(id).r = from;
-                        self.place(id, p);
+                        let was = self.screen_of(&from);
+                        let (a, b) = (self.screens[was].r, self.screens[screen].r);
+                        self.win_mut(id).r = from.translate(b.x - a.x, b.y - a.y);
+                        self.place_on(id, p, screen);
                         self.hurt_all();
                     }
                 }
@@ -1566,7 +1683,7 @@ impl Desktop {
 
         let on = self.on.clone();
         // clicking elsewhere closes what had popped up
-        for id in [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Menu] {
+        for id in [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Screens, PanelId::Menu] {
             let keep = on == Target::Panel(id) || (on == Target::Panel(PanelId::Bar) && id != PanelId::Menu);
             if self.panels[&id].open && !keep {
                 self.open_panel(id, false);
@@ -1772,8 +1889,10 @@ impl Desktop {
             return;
         }
         // panels that are being typed into
-        for id in [PanelId::Menu, PanelId::Start, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Why] {
-            if self.panels[&id].open {
+        for id in [PanelId::Menu, PanelId::Start, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Screens, PanelId::Why] {
+            // one that came by itself takes nothing away from whoever is typing
+            let asked = id != PanelId::Screens || self.data.arrange.asked;
+            if self.panels[&id].open && asked {
                 if down {
                     if key == Key::Escape {
                         self.open_panel(id, false);
@@ -1817,6 +1936,7 @@ impl Desktop {
                 Key::Char('w') => self.toggle(PanelId::Why),
                 Key::Char('n') => self.toggle(PanelId::Net),
                 Key::Char('k') => self.toggle(PanelId::Devices),
+                Key::Char('p') => self.next_way(),
                 Key::Char('e') => self.launch("files", &[]),
                 Key::Char('i') => self.launch("settings", &[]),
                 Key::Char('r') | Key::Char('s') => self.open_panel(PanelId::Start, true),
@@ -1834,6 +1954,12 @@ impl Desktop {
                     }
                 }
                 _ => return false,
+            }
+            return true;
+        }
+        if only(|m| (m.logo, m.shift) = (true, true)) && matches!(key, Key::Left | Key::Right) {
+            if let Some(f) = self.front {
+                self.send_over(f, if key == Key::Left { -1 } else { 1 });
             }
             return true;
         }
@@ -1999,12 +2125,22 @@ impl Desktop {
             Input::Button(b, d) => self.button(b, d),
             Input::Scroll(l) => self.wheel(l),
             Input::Key(c, v) => self.key(c, v),
-            Input::LidClosed if can_sleep() => self.tell(ToSteward::Sleep),
-            Input::LidClosed => {}
+            Input::Lid(shut) => {
+                if self.lid(shut) {
+                    self.sleep();
+                }
+            }
         }
     }
 
     // ---- the rest of the system ----
+
+    /// If this PC can.
+    pub fn sleep(&mut self) {
+        if can_sleep() {
+            self.tell(ToSteward::Sleep);
+        }
+    }
 
     pub fn launch(&mut self, app: &str, args: &[String]) {
         // some apps are one of a kind: show the one there is
@@ -2028,6 +2164,9 @@ impl Desktop {
         self.tried = Instant::now();
         self.steward = Link::connect().ok();
         self.tell(ToSteward::IAmTheDesktop);
+        if !self.scr.now.is_empty() {
+            self.tell(ToSteward::Screens(self.scr.now.clone()));
+        }
         self.told = None;
         self.tell_focus();
     }
@@ -2071,6 +2210,7 @@ impl Desktop {
                     self.focus(id);
                 }
             }
+            FromSteward::ShowScreens => self.open_panel(PanelId::Screens, true),
             FromSteward::ShowNetworks => {
                 self.open_panel(PanelId::Why, false);
                 self.open_panel(PanelId::Net, true);
@@ -2150,6 +2290,7 @@ impl Desktop {
                 self.data.menu = Some((at, what));
                 self.open_panel(PanelId::Menu, true);
             }
+            Do::Screens(w) => self.wish(w),
             Do::Forget(entry) => {
                 if let Err(e) = std::fs::remove_file(&entry) {
                     eprintln!("desktop: {} stays: {e}", entry.display());
@@ -2180,7 +2321,7 @@ pub fn can_sleep() -> bool {
 pub fn above(p: Rect, room: Rect, (w, h): (i32, i32)) -> Rect {
     let (w, h) = (w.min(room.w), h.min(room.h));
     let c = p.centered(w, h);
-    rect(c.x.clamp(0, room.w - w), c.y.clamp(0, room.h - h), w, h)
+    rect(c.x.clamp(room.x, room.right() - w), c.y.clamp(room.y, room.bottom() - h), w, h)
 }
 
 /// Is (as good as) nothing of this window to be seen behind the others?

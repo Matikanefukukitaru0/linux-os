@@ -111,6 +111,23 @@ have none), or press Windows+K, and click what you want to connect. "Could not c
 
 The buttons and the volume on the headphones work as well. In a terminal, `bluetooth` does the same.
 
+### And a second screen
+
+Plug it in and there is more room. No settings to go through first:
+
+- **Push the mouse towards it.** Is it on the left? Push the mouse against the left edge and keep pushing: it comes out over there,
+  and Candor remembers for this screen, also when it is plugged in somewhere else. No boxes to drag around until they match your desk.
+- **No window gets lost.** Pull the plug, and the windows from there come to you. Plug it in again, and they go back to where they were.
+- **The mouse does not get stuck** at the edge where a large screen is next to a small one.
+- **It says why a screen shows less than it could.** If the cable or the socket cannot carry the full size, or only 30 pictures
+  a second, the panel says so, instead of leaving you with a blurry picture and a guess.
+- A new size that turns out to be unreadable goes back by itself after 15 seconds.
+
+![Two screens](docs/screens.png)
+
+Windows+P goes through the usual ways: more room, the same picture on both, only this one, only the other one.
+Windows+Shift+Left or Right sends a window over. A laptop with a screen plugged in can be closed and goes on over there.
+
 ### And new versions
 
 Candor gets them by itself, while you work, and never restarts on its own. A new version is written next to the one that runs, and
@@ -264,7 +281,9 @@ This is a first version, and it would be odd for it to hide its limits.
   sending files are not supported.
 - **AMD and Nvidia graphics** use the plain picture the firmware sets up, at one
   resolution and without sleep. Intel graphics have a real driver.
-- **One screen**, one user, no login password. Do not use it for secrets on a PC
+- **Several screens** need Intel graphics, for the same reason. They have only been tested with pretended ones so far. All of them show
+  things equally large, so on a very sharp one next to an ordinary one, choose a smaller size for it.
+- **One user**, no login password. Do not use it for secrets on a PC
   that others can reach.
 - The disk is not encrypted.
 - **New versions** replace everything except the small boot loader, which stays as it was installed. If a version starts, but something else in

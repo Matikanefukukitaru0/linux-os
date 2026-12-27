@@ -19,7 +19,8 @@ pub enum Input {
     Scroll(f32),
     /// 0 up, 1 down, 2 repeating
     Key(u16, i32),
-    LidClosed,
+    /// The laptop was closed, or opened.
+    Lid(bool),
 }
 
 const EV_SYN: u16 = 0;
@@ -117,6 +118,19 @@ impl Inputs {
 
     pub fn fds(&self) -> impl Iterator<Item = RawFd> + '_ {
         std::iter::once(self.watch).chain(self.devices.values().map(|d| d.file.as_raw_fd()))
+    }
+
+    /// The laptop is closed, says its switch.
+    pub fn shut(&self) -> bool {
+        self.devices.values().any(|d| {
+            let (mut on, mut has) = ([0u8; 4], [0u8; 4]);
+            let fd = d.file.as_raw_fd();
+            unsafe {
+                libc::ioctl(fd, ior(0x20 + EV_SW as u64, 4) as _, has.as_mut_ptr());
+                libc::ioctl(fd, ior(0x1b, 4) as _, on.as_mut_ptr());
+            }
+            has[0] & on[0] & 1 != 0
+        })
     }
 
     fn scan(&mut self) {
@@ -223,7 +237,7 @@ impl Device {
                             out.push(Input::Button(r.code, r.value != 0));
                         }
                         (EV_KEY, c) => out.push(Input::Key(c, r.value)),
-                        (EV_SW, 0) if r.value == 1 => out.push(Input::LidClosed),
+                        (EV_SW, 0) => out.push(Input::Lid(r.value == 1)),
                         (EV_SYN, 0) => {
                             if *rel != (0, 0) {
                                 let raw = (rel.0 as f32, rel.1 as f32);

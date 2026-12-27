@@ -33,7 +33,7 @@ class Dongle:
         self.alt = 0
         self.events, self.data = [], asyncio.Queue()
         self.reads, self.listening, self.speaking = [], False, False
-        self.voice_in, self.voice_out, self.n = bytearray(), bytearray(), 0
+        self.voice_in, self.voice_out, self.n = [], bytearray(), 0
         self.voices = 0
         self.able, self.to_type, self.hidden = {}, {}, 0
         self.past = collections.deque(maxlen=500)  # commands and events, for when something goes wrong
@@ -98,7 +98,10 @@ class Dongle:
         elif kind == BULK:
             ep, _, low, _, high = struct.unpack("<BBHIH", b[:10])
             if ep == 0x02:
-                self.air.write(b[10:] if self.part(b[10:]) else bytes([DATA]) + b[10:])
+                part = self.part(b[10:])
+                if not part:
+                    self.note("> keys", b[10:])
+                self.air.write(b[10:] if part else bytes([DATA]) + b[10:])
                 self.send(BULK, n, struct.pack("<BBHIH", ep, 0, low, 0, high))
             else:
                 self.reads.append((n, low | high << 16))
@@ -114,7 +117,7 @@ class Dongle:
         elif kind == SET_ALT:
             if b[0] == 1:
                 self.alt = b[1]
-                self.voice_in, self.voice_out = bytearray(), bytearray()
+                self.voice_in, self.voice_out = [], bytearray()
                 size = VOICE_SIZES[self.alt]
                 self.eps({0x00: (0, 0, 0, 64), 0x80: (0, 0, 0, 64), 0x81: (3, 1, 0, 16), 0x02: (2, 0, 0, 64), 0x82: (2, 0, 0, 64),
                           0x03: (1, 1, 1, size), 0x83: (1, 1, 1, size)})
@@ -148,6 +151,11 @@ class Dongle:
         elif kind == RESET:
             self.reads.clear()
 
+    def note(self, way, p):
+        """What two devices say to each other when they are paired with Bluetooth Low Energy."""
+        if p[6:8] == b"\6\0":
+            self.past.append((time.time(), way, p[8:48].hex()))
+
     left = 0
 
     def part(self, b):
@@ -172,6 +180,7 @@ class Dongle:
             self.send(INT, self.n, struct.pack("<BBH", 0x81, 0, len(e[i:i + 16])) + e[i:i + 16])
 
     async def from_air(self):
+        quiet = 0
         while True:
             kind = (await self.air_r.readexactly(1))[0]
             head = await self.air_r.readexactly({EVENT: 2, DATA: 4, VOICE: 3}[kind])
@@ -179,6 +188,8 @@ class Dongle:
             p = head + await self.air_r.readexactly(size)
             if kind == EVENT:
                 self.past.append((time.time(), "<", p[:40].hex()))
+                if p[0] == 0x08:
+                    quiet = time.time() + 0.03
                 p = self.typing(p)
                 if not p:
                     continue
@@ -187,10 +198,19 @@ class Dongle:
                 else:
                     self.events.append(p)
             elif kind == DATA:
+                # Over real air, the other side has its turn some 7 to 30 ms after the line became
+                # encrypted. If it answers at once, Linux hears that before it hears of the encryption,
+                # which arrives another way, and rejects its keys.
+                await asyncio.sleep(max(0, quiet - time.time()))
+                self.note("< keys", p)
                 self.data.put_nowait(p)
                 self.feed()
-            elif self.speaking:
-                self.voice_in += p
+            elif self.speaking and self.alt:
+                # Each begins with a USB packet of its own. If they followed each other without a
+                # gap, one that is left over from the call before would shift all that come after
+                # it, and Linux, which looks for the beginning there, would never find it again.
+                size = VOICE_SIZES[self.alt]
+                self.voice_in += [p[i:i + size] for i in range(0, len(p), size)]
 
     # The emulator has everyone compare numbers. With a keyboard, the PC shows
     # one that has to be typed there, so that part happens here.
@@ -231,10 +251,8 @@ class Dongle:
             if not self.speaking:
                 due = now()
                 continue
-            size = VOICE_SIZES[self.alt]
             while due < now():
                 due += 0.001
                 self.n += 1
-                d = bytes(self.voice_in[:size])
-                del self.voice_in[:size]
+                d = self.voice_in.pop(0) if self.voice_in else b""
                 self.send(ISO, self.n, struct.pack("<BBH", 0x83, 0, len(d)) + d)

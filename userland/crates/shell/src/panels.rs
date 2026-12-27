@@ -27,6 +27,8 @@ pub enum PanelId {
     /// Bluetooth.
     Devices,
     Sound,
+    /// Which screens are used, and how.
+    Screens,
     Toasts,
     /// What the volume keys show for a moment.
     Flash,
@@ -35,10 +37,12 @@ pub enum PanelId {
 }
 
 impl PanelId {
-    pub const TOP_DOWN: [PanelId; 10] =
-        [PanelId::Menu, PanelId::Flash, PanelId::Toasts, PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Start, PanelId::Bar, PanelId::Icons];
+    pub const TOP_DOWN: [PanelId; 11] = [
+        PanelId::Menu, PanelId::Flash, PanelId::Toasts, PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Screens, PanelId::Start,
+        PanelId::Bar, PanelId::Icons,
+    ];
     /// Those that share a corner of the screen.
-    const CORNER: [PanelId; 4] = [PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound];
+    const CORNER: [PanelId; 5] = [PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Screens];
 }
 
 #[derive(Default)]
@@ -69,6 +73,7 @@ pub enum Do {
     Tell(ToSteward),
     /// Change the volume, and show it.
     Loud(Ask),
+    Screens(crate::screens::Wish),
     NextLayout,
     Dismiss(usize),
     Menu((i32, i32), MenuFor),
@@ -93,6 +98,7 @@ pub struct Data {
     pub net: crate::networks::View,
     pub devices: crate::devices::View,
     pub sound: crate::sounds::View,
+    pub arrange: crate::screens::View,
     /// Since when the volume is shown, and whether it is the microphone's.
     pub flash: Option<(Instant, bool)>,
     /// Height the Why panel's contents asked for.
@@ -182,60 +188,69 @@ impl Desktop {
     }
 
     fn panel_rect(&self, id: PanelId) -> Rect {
-        let room = self.room();
-        match id {
-            PanelId::Bar => rect(0, self.h - BAR, self.w, BAR),
+        // as if the main screen were the only one, and began at 0, 0
+        let main = self.main();
+        let room = rect(0, 0, main.w, main.h - BAR);
+        if id == PanelId::Menu {
+            let Some(((x, y), what)) = &self.data.menu else { return rect(0, 0, 0, 0) };
+            let room = self.room_of(self.screen_at(*x, *y));
+            let items = self.menu_items(what);
+            let h = items.iter().map(|i| if i.0.label.is_empty() { 9 } else { 32 }).sum::<i32>() + 12;
+            let w = 250;
+            let y = if y + h > room.bottom() { y - h } else { *y };
+            return rect((*x).min(room.right() - w - 4), y.max(room.y + 4), w, h);
+        }
+        let r = match id {
+            PanelId::Bar => rect(0, main.h - BAR, main.w, BAR),
             PanelId::Start => {
                 let h = 560.min(room.h - 16);
-                rect(8, room.h - h - 8, 640.min(self.w - 16), h)
+                rect(8, room.h - h - 8, 640.min(main.w - 16), h)
             }
             PanelId::Why => {
                 let h = self.data.want.clamp(200, room.h - 16);
-                rect(self.w - 468.min(self.w - 8), room.h - h - 8, 460.min(self.w - 16), h)
+                rect(main.w - 468.min(main.w - 8), room.h - h - 8, 460.min(main.w - 16), h)
             }
             PanelId::Net => {
                 let h = self.data.net.want.clamp(120, room.h - 16);
-                rect(self.w - 408.min(self.w - 8), room.h - h - 8, 400.min(self.w - 16), h)
+                rect(main.w - 408.min(main.w - 8), room.h - h - 8, 400.min(main.w - 16), h)
             }
             PanelId::Devices => {
                 let h = self.data.devices.want.clamp(120, room.h - 16);
-                rect(self.w - 408.min(self.w - 8), room.h - h - 8, 400.min(self.w - 16), h)
+                rect(main.w - 408.min(main.w - 8), room.h - h - 8, 400.min(main.w - 16), h)
             }
             PanelId::Sound => {
                 let h = self.data.sound.want.clamp(120, room.h - 16);
-                rect(self.w - 408.min(self.w - 8), room.h - h - 8, 400.min(self.w - 16), h)
+                rect(main.w - 408.min(main.w - 8), room.h - h - 8, 400.min(main.w - 16), h)
+            }
+            PanelId::Screens => {
+                let h = self.data.arrange.want.clamp(120, room.h - 16);
+                rect(main.w - 408.min(main.w - 8), room.h - h - 8, 400.min(main.w - 16), h)
             }
             PanelId::Flash => {
                 let h = crate::sounds::flash_height(&self.state.sound, self.data.flash.is_some_and(|f| f.1));
-                rect((self.w - crate::sounds::FLASH_WIDTH) / 2, room.h - h - 24, crate::sounds::FLASH_WIDTH, h)
+                rect((main.w - crate::sounds::FLASH_WIDTH) / 2, room.h - h - 24, crate::sounds::FLASH_WIDTH, h)
             }
             PanelId::Toasts => {
                 let asking = crate::sounds::waiting(&self.state.sound).count() as i32;
                 let h: i32 = self.data.toasts.iter().map(|t| toast_height(&t.0) + 10).sum::<i32>() + asking * (QUESTION + 10);
                 // beside the "Why?" panel rather than over it, if there is room
                 let beside = match () {
-                    _ if self.w < 880 => 0,
+                    _ if main.w < 880 => 0,
                     _ if self.panels[&PanelId::Why].open => 468,
-                    _ if [PanelId::Net, PanelId::Devices, PanelId::Sound].iter().any(|p| self.panels[p].open) => 408,
+                    _ if [PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Screens].iter().any(|p| self.panels[p].open) => 408,
                     _ => 0,
                 };
-                rect(self.w - 398 - beside, room.h - h - 2, 390, h)
+                rect(main.w - 398 - beside, room.h - h - 2, 390, h)
             }
-            PanelId::Menu => {
-                let Some(((x, y), what)) = &self.data.menu else { return rect(0, 0, 0, 0) };
-                let items = self.menu_items(what);
-                let h = items.iter().map(|i| if i.0.label.is_empty() { 9 } else { 32 }).sum::<i32>() + 12;
-                let w = 250;
-                let y = if y + h > room.h { y - h } else { *y };
-                rect((*x).min(self.w - w - 4), y.max(4), w, h)
-            }
+            PanelId::Menu => unreachable!(),
             PanelId::Icons => {
                 let rows = (room.h - 16) / 98;
                 let n = self.data.icons.len() as i32;
                 let cols = (n + rows - 1) / rows.max(1);
                 rect(8, 8, cols * 96, rows.min(n) * 98)
             }
-        }
+        };
+        r.translate(main.x, main.y)
     }
 
     pub fn open_panel(&mut self, id: PanelId, open: bool) {
@@ -261,6 +276,8 @@ impl Desktop {
                     self.data.devices = crate::devices::View::new(&self.state);
                     self.tell(ToSteward::Bluetooth(Look::Watch(true)));
                 }
+                // it is opened again when the screens change
+                PanelId::Screens if !self.panels[&id].open => self.data.arrange = crate::screens::View::new(),
                 PanelId::Sound => {
                     self.data.sound = crate::sounds::View::new();
                     self.tell(ToSteward::Sound(Ask::Meters(true)));
@@ -313,12 +330,15 @@ impl Desktop {
 
     /// Has somebody asked for something that lies above all windows?
     pub fn panels_called(&self) -> bool {
-        self.switch.is_some() || [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Menu].iter().any(|p| self.panels[p].open)
+        self.switch.is_some() || [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Devices, PanelId::Sound, PanelId::Screens, PanelId::Menu].iter().any(|p| self.panels[p].open)
     }
 
     /// A film or a game that has the whole screen has the taskbar's part too.
     pub fn mind_bar(&mut self) {
-        let whole = self.front.and_then(|f| self.win(f)).is_some_and(|w| w.place == Place::Full && w.shown());
+        // it does so as well while somebody works on another screen
+        let on_main = |w: &&crate::desk::Win| w.shown() && !w.frame().intersect(&self.main()).is_empty();
+        let front = self.front.and_then(|f| self.win(f)).filter(on_main);
+        let whole = front.or_else(|| self.wins.iter().rev().find(on_main).filter(|_| self.front.is_some())).is_some_and(|w| w.place == Place::Full);
         let open = !whole || self.panels_called();
         if self.panels[&PanelId::Bar].open != open {
             self.open_panel(PanelId::Bar, open);
@@ -332,6 +352,9 @@ impl Desktop {
     }
 
     pub fn panel_event(&mut self, id: PanelId, ev: Ev) {
+        if id == PanelId::Screens && matches!(ev, Ev::Down { .. }) {
+            self.data.arrange.asked = true;
+        }
         let Some(mut p) = self.panels.remove(&id) else { return };
         let mut data = std::mem::take(&mut self.data);
         let mut acts = Vec::new();
@@ -385,6 +408,7 @@ impl Desktop {
             PanelId::Net => crate::networks::draw(&self.state, ui, &mut d.net, out),
             PanelId::Devices => crate::devices::draw(&self.state, ui, &mut d.devices, out),
             PanelId::Sound => crate::sounds::draw(&self.state, ui, &mut d.sound, out),
+            PanelId::Screens => crate::screens::draw(&self.scr, ui, &mut d.arrange, out),
             PanelId::Flash => crate::sounds::flash(&self.state.sound, d.flash.is_some_and(|f| f.1), ui),
             PanelId::Toasts => self.toasts(ui, d, out),
             PanelId::Menu => self.menu(ui, d, out),
@@ -455,6 +479,13 @@ impl Desktop {
                 out.push(Do::Toggle(PanelId::Devices));
             }
             crate::devices::symbol(&self.state.bluetooth, ui, b);
+        }
+        if self.scr.several() {
+            let b = r.cut_right(32).inset2(1, 7);
+            if bar_button(ui, "screens", b, self.panels.get(&PanelId::Screens).is_some_and(|p| p.open)).click {
+                out.push(Do::Toggle(PanelId::Screens));
+            }
+            crate::screens::symbol(ui, b);
         }
         if self.settings.layouts.len() > 1 {
             let k = r.cut_right(38).inset2(2, 7);
@@ -551,7 +582,8 @@ impl Desktop {
                 out.push(Do::Window(w.id));
             }
             if h.right {
-                out.push(Do::Menu((b.x, self.h - BAR - 4), MenuFor::Window(w.id)));
+                let m = self.main();
+                out.push(Do::Menu((m.x + b.x, m.bottom() - BAR - 4), MenuFor::Window(w.id)));
             }
             if h.hover && matches!(ui.ev, Some(Ev::Up { button: Button::Middle })) {
                 out.push(Do::CloseWindow(w.id));
@@ -1151,7 +1183,7 @@ impl Desktop {
     // ---- desktop icons ----
 
     fn icons(&self, ui: &mut Ui, d: &mut Data, out: &mut Vec<Do>) {
-        let rows = ((self.room().h - 16) / 98).max(1);
+        let rows = ((self.room_of(0).h - 16) / 98).max(1);
         for (i, ic) in d.icons.iter().enumerate() {
             let n = i as i32;
             let c = rect(n / rows * 96, n % rows * 98, 96, 98).inset(3);

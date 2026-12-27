@@ -194,6 +194,27 @@ of a real one. Behind it is the emulator that comes with BlueZ, and in the same 
 unpacked by a decoder of its own (`tests/bluetooth/sbc.py`) and checked for its pitch and for gaps. Pairing with a code that is typed on a keyboard is imitated by the adapter, because
 the emulator does not know it. How real adapters, distance and other radios nearby behave, only a real PC can tell.
 
+## Several screens
+
+Everything is drawn into one picture that is as large as all screens together, and each of them shows its part (`shell/src/out.rs`).
+That is the cheapest way without a graphics chip: a second screen costs its own dots in memory, and only what changes on it is drawn. What
+belongs where is decided in `shell/src/screens.rs`:
+
+- The kernel says when something was plugged in, on any of the graphics cards. The desktop waits 0.4 seconds for the plug to settle, reads what
+  the screen says about itself (EDID), and lights it. A screen is recognised by maker, model and serial number, not by its socket.
+- The main one has the taskbar, the symbols on the desktop and all panels. A new screen never takes that away, and never mirrors by itself:
+  what is on yours may not be meant for everybody in the room.
+- Nobody can know on which side a screen stands. It starts on the right, and as long as nobody has said otherwise, 260 dots of pushing against
+  another edge move it there. Corners do not count, as people throw the mouse there all the time.
+- When a screen goes, each window remembers where it was. If the only screen goes, which is what some do when they are switched off at
+  their button, nothing changes at all.
+- What a screen asks for is compared with what the graphics card offers for it. If the first is missing in the second, something between them cannot
+  carry it, and the panel says that. If the card refuses a size, or has too few feeders for one more screen, the next smaller one
+  is tried, and otherwise the reason is shown.
+- Programs learn of all screens in the usual ways, `wl_output` for Wayland and RandR for X11.
+
+What was chosen is in `~/.config/candor/screens.json`.
+
 ## New versions
 
 The disk has two places for the system, `a` and `b`. One runs, the other is free for the next version.
@@ -415,8 +436,8 @@ tests/run.py
 The first runs the unit tests. The second builds an image with a root shell on
 the serial port, which `tests/run.py` needs, and the third the access point for its Wi-Fi
 tests and the air between its Bluetooth devices. `tests/run.py` starts virtual PCs and uses them with a mouse and a keyboard, pulls
-sticks out in the middle of a copy, switches routers off, cuts the power, installs versions that do not start, and checks the
-filesystems afterwards. Run `./build.sh image iso` again before giving the image to
+sticks out in the middle of a copy and the plugs of screens out of their sockets, switches routers off, cuts the power,
+installs versions that do not start, and checks the filesystems afterwards. Run `./build.sh image iso` again before giving the image to
 anyone, so that the root shell is gone.
 
 ## Security, plainly

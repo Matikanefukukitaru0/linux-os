@@ -2,6 +2,7 @@
 //! Candor's own, open a window here.
 
 use crate::desk::{run_id, Desktop, Kind, Popup, Role, Surf, Win};
+use crate::screens::Spot;
 use crate::shm::{Buffer, Plan, Pool};
 use crate::xwm::ToX;
 use candor_ui::geom::{rect, Rect};
@@ -13,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use wayland_protocols::wp::cursor_shape::v1::server::{wp_cursor_shape_device_v1 as shape_dev, wp_cursor_shape_manager_v1 as shape_mgr};
 use wayland_protocols::xdg::decoration::zv1::server::{zxdg_decoration_manager_v1 as deco_mgr, zxdg_toplevel_decoration_v1 as deco};
 use wayland_protocols::xdg::shell::server::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
-use wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
+use wayland_server::backend::{ClientData, ClientId, DisconnectReason, GlobalId, ObjectId};
 use wayland_server::protocol::*;
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum};
 
@@ -28,7 +29,6 @@ pub fn globals(dh: &DisplayHandle) {
     dh.create_global::<Desktop, wl_subcompositor::WlSubcompositor, ()>(1, ());
     dh.create_global::<Desktop, wl_shm::WlShm, ()>(1, ());
     dh.create_global::<Desktop, wl_seat::WlSeat, ()>(5, ());
-    dh.create_global::<Desktop, wl_output::WlOutput, ()>(3, ());
     dh.create_global::<Desktop, xdg_wm_base::XdgWmBase, ()>(3, ());
     dh.create_global::<Desktop, wl_data_device_manager::WlDataDeviceManager, ()>(3, ());
     dh.create_global::<Desktop, deco_mgr::ZxdgDecorationManagerV1, ()>(1, ());
@@ -207,20 +207,98 @@ impl Dispatch<wl_buffer::WlBuffer, Buffer> for Desktop {
 
 // ---- screen ----
 
-impl GlobalDispatch<wl_output::WlOutput, ()> for Desktop {
-    fn bind(s: &mut Self, _: &DisplayHandle, _: &Client, r: New<wl_output::WlOutput>, _: &(), di: &mut DataInit<'_, Self>) {
-        let o = di.init(r, ());
-        o.geometry(0, 0, s.w * 254 / 960, s.h * 254 / 960, wl_output::Subpixel::Unknown, "Candor".into(), "Screen".into(), wl_output::Transform::Normal);
-        o.mode(wl_output::Mode::Current | wl_output::Mode::Preferred, s.w, s.h, 60_000);
-        if o.version() >= 2 {
-            o.scale(1);
-            o.done();
+/// A screen that programs know of.
+pub struct Shown {
+    spot: Spot,
+    global: GlobalId,
+    to: Vec<wl_output::WlOutput>,
+}
+
+/// What it is like. The size in millimetres is the one at which letters are
+/// as large as everywhere in Candor.
+fn describe(o: &wl_output::WlOutput, s: &Spot) {
+    let r = s.r;
+    o.geometry(r.x, r.y, r.w * 254 / 960, r.h * 254 / 960, wl_output::Subpixel::Unknown, "Candor".into(), "Screen".into(), wl_output::Transform::Normal);
+    o.mode(wl_output::Mode::Current | wl_output::Mode::Preferred, r.w, r.h, s.mhz as i32);
+    if o.version() >= 4 {
+        o.name(s.id.clone());
+    }
+    if o.version() >= 2 {
+        o.scale(1);
+        o.done();
+    }
+}
+
+impl GlobalDispatch<wl_output::WlOutput, String> for Desktop {
+    fn bind(s: &mut Self, _: &DisplayHandle, _: &Client, r: New<wl_output::WlOutput>, id: &String, di: &mut DataInit<'_, Self>) {
+        let o = di.init(r, id.clone());
+        let Some(shown) = s.outputs.iter_mut().find(|s| s.spot.id == *id) else { return };
+        describe(&o, &shown.spot);
+        shown.to.push(o.clone());
+        // its windows may be there already
+        for w in s.wins.iter().filter(|w| w.seen_on.contains(id) && w.surf.same_client_as(&o.id())) {
+            if let Some(f) = s.surfs.get(&w.surf) {
+                f.res.enter(&o);
+            }
         }
     }
 }
 
-impl Dispatch<wl_output::WlOutput, ()> for Desktop {
-    fn request(_: &mut Self, _: &Client, _: &wl_output::WlOutput, _: wl_output::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+impl Dispatch<wl_output::WlOutput, String> for Desktop {
+    fn request(_: &mut Self, _: &Client, _: &wl_output::WlOutput, _: wl_output::Request, _: &String, _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+    fn destroyed(s: &mut Self, _: ClientId, r: &wl_output::WlOutput, _: &String) {
+        for o in &mut s.outputs {
+            o.to.retain(|k| k != r);
+        }
+    }
+}
+
+impl Desktop {
+    /// Tell all programs which screens there are.
+    pub fn tell_outputs(&mut self) {
+        for s in self.screens.clone() {
+            match self.outputs.iter_mut().find(|o| o.spot.id == s.id) {
+                Some(o) if o.spot != s => {
+                    o.spot = s;
+                    o.to.iter().for_each(|t| describe(t, &o.spot));
+                }
+                Some(_) => {}
+                None => {
+                    let global = self.dh.create_global::<Desktop, wl_output::WlOutput, String>(4, s.id.clone());
+                    self.outputs.push(Shown { spot: s, global, to: vec![] });
+                }
+            }
+        }
+        // these last, as some programs do not survive a moment without any
+        let (screens, dh) = (&self.screens, &self.dh);
+        self.outputs.retain(|o| {
+            let stays = screens.iter().any(|s| s.id == o.spot.id);
+            if !stays {
+                dh.disable_global::<Desktop>(o.global.clone());
+            }
+            stays
+        });
+        self.xs.room(self.w, self.h, self.room_of(0));
+    }
+
+    /// Tell each program on which screens its windows are.
+    pub fn tell_where_shown(&mut self) {
+        for w in self.wins.iter_mut().filter(|w| w.mapped) {
+            let on = |s: &&Spot| !w.minimized && !s.r.intersect(&w.r).is_empty();
+            let now: Vec<&str> = self.screens.iter().filter(on).map(|s| s.id.as_str()).collect();
+            if now == w.seen_on || w.minimized {
+                continue;
+            }
+            let Some(f) = self.surfs.get(&w.surf) else { continue };
+            for o in &self.outputs {
+                let (is, was) = (now.contains(&o.spot.id.as_str()), w.seen_on.contains(&o.spot.id));
+                for t in o.to.iter().filter(|t| is != was && t.id().same_client_as(&w.surf)) {
+                    if is { f.res.enter(t) } else { f.res.leave(t) }
+                }
+            }
+            w.seen_on = now.into_iter().map(String::from).collect();
+        }
+    }
 }
 
 // ---- seat ----
@@ -332,6 +410,11 @@ pub struct Positioner {
 }
 
 impl Positioner {
+    /// What it belongs to, relative to its parent.
+    pub fn anchor(&self) -> Rect {
+        self.anchor_rect
+    }
+
     /// Where the pop-up goes, relative to its parent, so that it stays inside
     /// `room` (which is relative to the parent as well).
     pub fn place(&self, room: Rect) -> Rect {
@@ -475,7 +558,13 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ObjectId> for Desktop {
                 s.win_mut(id).parent = parent.filter(|p| *p != id);
             }
             R::UnsetMaximized | R::UnsetFullscreen => s.unplace(id),
-            R::SetFullscreen { .. } => s.place(id, crate::desk::Place::Full),
+            R::SetFullscreen { output } => {
+                let on = output.and_then(|o| o.data::<String>().and_then(|id| s.screens.iter().position(|s| s.id == *id)));
+                match on {
+                    Some(n) => s.place_on(id, crate::desk::Place::Full, n),
+                    None => s.place(id, crate::desk::Place::Full),
+                }
+            }
             R::SetMinimized => s.minimize(id),
             _ => {}
         }

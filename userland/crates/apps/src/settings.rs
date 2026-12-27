@@ -14,8 +14,9 @@ use candor_ui::text::{self, Font};
 use candor_ui::ui::{id_of, Align, Kind, Ui};
 use std::time::Duration;
 
-const PAGES: [(&str, &str); 9] = [
+const PAGES: [(&str, &str); 10] = [
     ("Look", "palette"),
+    ("Screens", "monitor"),
     ("Keyboard", "keyboard"),
     ("Clock", "clock"),
     ("Mouse and touchpad", "mouse-pointer"),
@@ -26,7 +27,7 @@ const PAGES: [(&str, &str); 9] = [
     ("About this PC", "info"),
 ];
 
-const UPDATES: usize = 7;
+const UPDATES: usize = 8;
 
 pub struct SettingsApp {
     s: Settings,
@@ -40,13 +41,14 @@ pub struct SettingsApp {
 impl SettingsApp {
     pub fn new(args: &[String]) -> Self {
         let page = match args.first().map(String::as_str) {
-            Some("keyboard") => 1,
-            Some("clock") => 2,
-            Some("sound") => 4,
-            Some("bluetooth") => 5,
-            Some("speed") => 6,
+            Some("screens") => 1,
+            Some("keyboard") => 2,
+            Some("clock") => 3,
+            Some("sound") => 5,
+            Some("bluetooth") => 6,
+            Some("speed") => 7,
             Some("updates") => UPDATES,
-            Some("about") => 8,
+            Some("about") => 9,
             _ => 0,
         };
         let trying = std::path::Path::new("/run/candor/trying").exists();
@@ -288,6 +290,17 @@ fn sound(ui: &mut Ui, mut r: Rect) {
     open(ui, r, Act::ShowSound);
 }
 
+fn screens(ui: &mut Ui, mut r: Rect) {
+    title(ui, &mut r, "It is all behind Windows+P");
+    ui.para(
+        r.cut_top(90),
+        "How many dots a screen shows. And with a second one: whether it gives you more room or shows the same, and where it stands. The taskbar has a symbol for it as long as there is more than one.",
+        14.0,
+        ui.th.dim,
+    );
+    open(ui, r, Act::ShowScreens);
+}
+
 fn bluetooth(ui: &mut Ui, mut r: Rect) {
     title(ui, &mut r, "It is all behind the Bluetooth symbol in the taskbar");
     ui.para(
@@ -386,18 +399,22 @@ impl App for SettingsApp {
         let r = r.inset2(24, 20);
         let any = match self.page {
             0 => self.look(ui, r),
-            1 => self.keyboard(ui, r),
-            2 => self.clock(ui, r),
-            3 => self.mouse(ui, r),
-            4 => {
+            1 => {
+                screens(ui, r);
+                false
+            }
+            2 => self.keyboard(ui, r),
+            3 => self.clock(ui, r),
+            4 => self.mouse(ui, r),
+            5 => {
                 sound(ui, r);
                 false
             }
-            5 => {
+            6 => {
                 bluetooth(ui, r);
                 false
             }
-            6 => self.speed(ui, r),
+            7 => self.speed(ui, r),
             UPDATES => self.updates.ui(ui, r, &mut self.s),
             _ => {
                 self.about(ui, r);

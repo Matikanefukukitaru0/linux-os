@@ -171,6 +171,8 @@ pub enum Trouble {
     NotPairing,
     /// The number was not confirmed, or a wrong code was typed.
     WrongCode,
+    /// The same, but nobody was asked for any.
+    NoKeys,
     /// Nobody did anything on the device for half a minute.
     TooSlow,
     /// It no longer knows this PC.
@@ -230,6 +232,7 @@ impl Failed {
             Trouble::Lost => format!("The connection to “{n}” broke off. Move it closer to the PC and try again."),
             Trouble::NotPairing => format!("“{n}” turned this PC away. {}", self.how_to_pair()),
             Trouble::WrongCode => format!("“{n}” and this PC did not agree on the code. Try again."),
+            Trouble::NoKeys => format!("“{n}” and this PC did not finish getting acquainted. {}", self.how_to_pair()),
             Trouble::TooSlow => format!("“{n}” waited for something to be done on it, and then gave up. Try again."),
             Trouble::Forgotten => format!(
                 "“{n}” no longer knows this PC. That happens when it was reset, or connected to many other devices or to another system on this PC since. Press “Forget” here, then connect it like a new one."

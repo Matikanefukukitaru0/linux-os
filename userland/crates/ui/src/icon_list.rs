@@ -26,6 +26,7 @@ icons! {
     "circle-x"
     "clipboard-paste"
     "clock"
+    "columns-2"
     "copy"
     "cpu"
     "disc-3"

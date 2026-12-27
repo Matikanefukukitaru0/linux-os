@@ -2,7 +2,7 @@
 
 use candor_core::net::hex;
 use candor_core::update::{Version, FILES};
-use ring::digest::{digest, SHA256};
+use ring::digest::{digest, SHA256, SHA512};
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -10,9 +10,11 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 pub const BLOCK: usize = 4096;
-/// Goes in front of what is signed, so that a signature made for something
-/// else can never pass for one of these.
-const PURPOSE: &str = "candor-update 1";
+/// The first line begins with it.
+const HEAD: &str = "candor-update 1";
+/// Is part of what is signed, so that a signature made for something else can
+/// never pass for one of these.
+const PURPOSE: &str = "candor-update";
 /// Two versions have to fit next to each other.
 const MOST: u64 = 240 << 20;
 
@@ -38,13 +40,26 @@ pub struct Release {
     pub blocks: Item,
 }
 
+/// What `ssh-keygen -Y sign -n candor-update` signs instead of the text itself
+/// (PROTOCOL.sshsig of OpenSSH). Windows, Linux and macOS all have that program,
+/// so the makers need no other for their key.
+fn to_sign(text: &[u8]) -> Vec<u8> {
+    let sum = digest(&SHA512, text);
+    let mut all = b"SSHSIG".to_vec();
+    for part in [PURPOSE.as_bytes(), b"", b"sha512", sum.as_ref()] {
+        all.extend((part.len() as u32).to_be_bytes());
+        all.extend(part);
+    }
+    all
+}
+
 /// The first line holds the signature, and the rest is what was signed.
 pub fn check(text: &[u8], keys: &[String]) -> Result<Release, String> {
     let bad = |what: &str| Err(format!("What came as a new version of Candor is not one: {what}. Nothing was changed."));
     let Some(at) = text.iter().position(|b| *b == b'\n') else { return bad("it is cut off") };
     let (first, rest) = (String::from_utf8_lossy(&text[..at]).into_owned(), &text[at + 1..]);
-    let Some(signature) = first.strip_prefix(PURPOSE).and_then(|s| unhex(s.trim())) else { return bad("it is something else") };
-    let signed = [PURPOSE.as_bytes(), b"\n", rest].concat();
+    let Some(signature) = first.strip_prefix(HEAD).and_then(|s| unhex(s.trim())) else { return bad("it is something else") };
+    let signed = to_sign(rest);
     let fits = |k: &String| unhex(k).is_some_and(|k| UnparsedPublicKey::new(&ED25519, k).verify(&signed, &signature).is_ok());
     if !keys.iter().any(fits) {
         return bad("its signature is not that of Candor's makers");
@@ -179,8 +194,8 @@ pub mod tests {
     pub fn signed(r: &impl Serialize) -> (Vec<u8>, String) {
         let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
         let body = serde_json::to_vec(r).unwrap();
-        let s = pair.sign(&[PURPOSE.as_bytes(), b"\n", &body].concat());
-        ([format!("{PURPOSE} {}\n", hex(s.as_ref())).as_bytes(), &body].concat(), hex(pair.public_key().as_ref()))
+        let s = pair.sign(&to_sign(&body));
+        ([format!("{HEAD} {}\n", hex(s.as_ref())).as_bytes(), &body].concat(), hex(pair.public_key().as_ref()))
     }
 
     pub fn release(sizes: [u64; 4]) -> Release {
@@ -209,7 +224,7 @@ pub mod tests {
         // a signature over the same words for another purpose
         let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
         let body = serde_json::to_vec(&r).unwrap();
-        let other = [format!("{PURPOSE} {}\n", hex(pair.sign(&body).as_ref())).as_bytes(), &body].concat();
+        let other = [format!("{HEAD} {}\n", hex(pair.sign(&body).as_ref())).as_bytes(), &body].concat();
         assert!(check(&other, &keys).is_err());
     }
 

@@ -16,7 +16,7 @@ import array, glob, json, math, os, re, shutil, struct, subprocess, sys, tempfil
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import versions
 from mozilla import VERSION, Mozilla
-from vm import OUT, VM
+from vm import OUT, TOP, VM
 
 ISO = os.environ.get("ISO", f"{OUT}/candor.iso")
 SHOTS = os.environ.get("SHOTS")
@@ -2126,10 +2126,15 @@ def updates():
         os.mkdir(d)
         with open(f"{web.all}/{versions.GOOD}/candor.update", "rb") as f:
             text = f.read()
-        with open(f"{d}/body", "wb") as f:
-            f.write(b"candor-update 1\n" + text.split(b"\n", 1)[1])
-        sign = subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", f"{web.all}/stranger.pem", "-in", f"{d}/body"], check=True, capture_output=True).stdout
-        web.instead[f"{versions.GOOD}/candor.update"] = b"candor-update 1 " + sign.hex().encode() + b"\n" + text.split(b"\n", 1)[1]
+        with open(f"{d}/candor.txt", "wb") as f:
+            f.write(text.split(b"\n", 1)[1])
+        versions.sign(f"{web.all}/stranger", f"{d}/candor.txt")
+        with open(f"{d}/updates.json", "w") as f:
+            f.write('{"keys": []}')
+        for step in (["trust", f"{web.all}/stranger.pub", f"{d}/updates.json"], ["seal", d, f"{d}/updates.json"]):
+            subprocess.run([sys.executable, "-I", f"{TOP}/tools/release.py", *step], check=True, stdout=subprocess.DEVNULL)
+        with open(f"{d}/candor.update", "rb") as f:
+            web.instead[f"{versions.GOOD}/candor.update"] = f.read()
         v.open("settings", "updates")
         v.keys("meta_l", "up")
         time.sleep(1)

@@ -2,22 +2,29 @@
 """What build.sh needs for new versions.
 
   release.py version CHANGES.md                 the newest version in it, as JSON
-  release.py trust KEY updates.json             writes the public half of KEY into it, so that
-                                                the next image believes what KEY signs
-  release.py make FOLDER KEY version.json updates.json FILE...
-                                                writes FOLDER/blocks and FOLDER/candor.update,
-                                                signed with KEY (a PEM file, Ed25519)
+  release.py trust KEY.pub updates.json         writes this public key into it, so that the next
+                                                image believes what its other half signs
+  release.py make FOLDER version.json FILE...   writes FOLDER/blocks, and FOLDER/candor.txt, which
+                                                is what has to be signed:
+                                                ssh-keygen -Y sign -f KEY -n candor-update candor.txt
+  release.py seal FOLDER updates.json           makes FOLDER/candor.update out of candor.txt and
+                                                candor.txt.sig, if PCs will believe that signature
+
+It never needs the secret half of the key.
 """
+import base64
 import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 
 BLOCK = 4096
-PURPOSE = b"candor-update 1"
+HEAD = b"candor-update 1"
+PURPOSE = b"candor-update"
 
 
 def version(path):
@@ -41,20 +48,28 @@ def about(path):
     return {"name": os.path.basename(path), "size": size, "sha256": whole.hexdigest()}, b"".join(sums)
 
 
-def sign(key, data):
-    with tempfile.NamedTemporaryFile() as f:
-        f.write(data)
-        f.flush()
-        # Ed25519 wants the data in a file, not from a pipe
-        return subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", f.name], check=True, stdout=subprocess.PIPE).stdout
+def public(path):
+    """The 32 bytes that matter in a line like “ssh-ed25519 AAAA… candor”."""
+    text = open(path, encoding="utf-8-sig").read()
+    if "PRIVATE KEY" in text:
+        sys.exit(f"{path} is the secret half of the key. Only the other one, which ends in .pub, belongs here.")
+    words = text.split()
+    parts = strings(base64.b64decode(words[1])) if words[:1] == ["ssh-ed25519"] and len(words) > 1 else []
+    if len(parts) != 2 or parts[0] != b"ssh-ed25519" or len(parts[1]) != 32:
+        sys.exit(f"{path} is not a public key made with “ssh-keygen -t ed25519”.")
+    return parts[1].hex()
 
 
-def public(key):
-    der = subprocess.run(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"], check=True, stdout=subprocess.PIPE).stdout
-    head = bytes.fromhex("302a300506032b6570032100")
-    if not der.startswith(head) or len(der) != len(head) + 32:
-        sys.exit(f"{key} is not an Ed25519 key.")
-    return der[len(head):].hex()
+def strings(data):
+    """SSH writes the length in front of everything."""
+    all = []
+    while data:
+        n = struct.unpack(">I", data[:4])[0]
+        if len(data) < 4 + n:
+            sys.exit("Something is cut off there.")
+        all.append(data[4:4 + n])
+        data = data[4 + n:]
+    return all
 
 
 def trust(key, path):
@@ -67,10 +82,7 @@ def trust(key, path):
     print(f"{path} trusts {mine}")
 
 
-def make(folder, key, version_file, source, files):
-    # or no PC would believe it
-    if public(key) not in json.load(open(source, encoding="utf-8"))["keys"]:
-        sys.exit(f"The image does not trust {key}. “./build.sh key image iso” changes that.")
+def make(folder, version_file, files):
     parts = [about(f) for f in files]
     sums = b"".join(p[1] for p in parts)
     with open(os.path.join(folder, "blocks"), "wb") as f:
@@ -80,10 +92,39 @@ def make(folder, key, version_file, source, files):
         "files": [p[0] for p in parts],
         "blocks": {"name": "blocks", "size": len(sums), "sha256": hashlib.sha256(sums).hexdigest()},
     }
-    body = json.dumps(release, ensure_ascii=False, indent=1).encode()
-    signature = sign(key, PURPOSE + b"\n" + body)
+    with open(os.path.join(folder, "candor.txt"), "wb") as f:
+        # only letters that every program and every way of sending leaves alone
+        f.write(json.dumps(release, indent=1).encode("ascii"))
+
+
+def seal(folder, source):
+    with open(os.path.join(folder, "candor.txt"), "rb") as f:
+        body = f.read()
+    lines = open(os.path.join(folder, "candor.txt.sig"), encoding="utf-8-sig").read().split("\n")
+    data = base64.b64decode("".join(l.strip() for l in lines if not l.startswith("-----")))
+    if data[:10] != b"SSHSIG\0\0\0\1":
+        sys.exit("candor.txt.sig is not a signature made with “ssh-keygen -Y sign”.")
+    key, purpose, _, kind, signature = strings(data[10:])
+    key, signature = strings(key)[1], strings(signature)[1]
+    if purpose != PURPOSE or kind != b"sha512":
+        sys.exit(f"It was signed for “{purpose.decode()}” with {kind.decode()}. It takes “-n {PURPOSE.decode()}”, and sha512.")
+    if key.hex() not in json.load(open(source, encoding="utf-8"))["keys"]:
+        sys.exit(f"The image does not trust the key that signed this: {key.hex()}")
+    signed = b"SSHSIG" + b"".join(struct.pack(">I", len(p)) + p for p in (PURPOSE, b"", kind, hashlib.sha512(body).digest()))
+    if not right(key, signed, signature):
+        sys.exit("The signature does not belong to this candor.txt.")
     with open(os.path.join(folder, "candor.update"), "wb") as f:
-        f.write(PURPOSE + b" " + signature.hex().encode() + b"\n" + body)
+        f.write(HEAD + b" " + signature.hex().encode() + b"\n" + body)
+
+
+def right(key, data, signature):
+    with tempfile.TemporaryDirectory() as d:
+        for name, what in (("key", bytes.fromhex("302a300506032b6570032100") + key), ("data", data), ("sig", signature)):
+            with open(f"{d}/{name}", "wb") as f:
+                f.write(what)
+        # Ed25519 wants the data in a file, not from a pipe
+        return subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER", "-inkey", f"{d}/key", "-in", f"{d}/data",
+                               "-sigfile", f"{d}/sig"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
 def main():
@@ -92,8 +133,10 @@ def main():
             print(json.dumps(version(path), ensure_ascii=False))
         case ["trust", key, source]:
             trust(key, source)
-        case ["make", folder, key, version_file, source, *files] if files:
-            make(folder, key, version_file, source, files)
+        case ["make", folder, version_file, *files] if files:
+            make(folder, version_file, files)
+        case ["seal", folder, source]:
+            seal(folder, source)
         case _:
             sys.exit(__doc__)
 

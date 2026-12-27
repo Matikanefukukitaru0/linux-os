@@ -35,10 +35,10 @@ def prepare(iso, install):
     shutil.rmtree(os.path.dirname(f), ignore_errors=True)
     os.makedirs(f)
     for name in ("candor", "stranger"):
-        run("openssl", "genpkey", "-algorithm", "ed25519", "-out", f"{f}/{name}.pem")
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", f"{f}/{name}")
     with open(f"{f}/updates.json", "w") as o:
         json.dump({"newest": f"https://{HOST}/newest/candor.update", "files": f"https://{HOST}/v{{version}}/{{file}}", "keys": []}, o)
-    run(sys.executable, "-I", f"{TOP}/tools/release.py", "trust", f"{f}/candor.pem", f"{f}/updates.json")
+    run(sys.executable, "-I", f"{TOP}/tools/release.py", "trust", f"{f}/candor.pub", f"{f}/updates.json")
     run("xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/candor", f"{f}/old", stderr=subprocess.DEVNULL)
     run("chmod", "-R", "u+w", f"{f}/old")
     run("fsck.erofs", f"--extract={f}/root", "--no-preserve-owner", f"{f}/old/system.img", stderr=subprocess.DEVNULL)
@@ -79,9 +79,16 @@ def version(f, name):
         # it ends in the middle
         os.truncate(f"{d}/start.img", os.path.getsize(f"{d}/start.img") // 2)
     shutil.copy(f"{f}/root/usr/lib/candor/boot/menu.cfg", d)
-    run(sys.executable, "-I", f"{TOP}/tools/release.py", "make", d, f"{f}/candor.pem", f"{share}/version.json", f"{f}/updates.json",
+    run(sys.executable, "-I", f"{TOP}/tools/release.py", "make", d, f"{share}/version.json",
         *(f"{d}/{n}" for n in ("linux", "start.img", "system.img", "menu.cfg")))
+    sign(f"{f}/candor", f"{d}/candor.txt")
+    run(sys.executable, "-I", f"{TOP}/tools/release.py", "seal", d, f"{f}/updates.json")
     shutil.rmtree(f"{d}-root")
+
+
+def sign(key, path):
+    """The way it is done for real, on whatever PC the key is kept."""
+    run("ssh-keygen", "-Y", "sign", "-f", key, "-n", "candor-update", path, stderr=subprocess.DEVNULL)
 
 
 class Releases(Web):

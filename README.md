@@ -241,17 +241,37 @@ and about 90 libraries as well. Single steps work too, for example
 ### New versions
 
 Installed PCs fetch new versions from the address in `image/updates.json`, and believe those that are signed with a key they know.
-Make that key once, on a PC that is yours alone. It ends up in `~/.config/candor/release.pem`. Keep a copy somewhere safe, and never
-put it into this repository: whoever has it can change every PC with Candor, and without it these PCs take no new version from you again.
+That key is made once, on a PC that is yours alone. Windows, Linux and macOS have the program for it:
 
 ```bash
-./build.sh key
+ssh-keygen -t ed25519 -C candor -f candor-release
+```
+
+`candor-release` is the secret half. Give it a password, keep a copy somewhere safe, and never put it into this repository: whoever has it can
+change every PC with Candor, and without it these PCs take no new version from you again. `candor-release.pub` is the other half, and no secret.
+New images trust it after this:
+
+```bash
+CANDOR_KEY=candor-release.pub ./build.sh key
 ```
 
 For each version, write what is new at the top of `CHANGES.md`, and then:
 
 ```bash
 ./build.sh userland image iso release
+```
+
+That puts a small file into `out/release`, `candor.txt`. It says what is new, and holds the checksums of all the rest. Take it to the PC with the key, and sign it
+(this needs OpenSSH 8.1 or later):
+
+```bash
+ssh-keygen -Y sign -f candor-release -n candor-update candor.txt
+```
+
+Put the `candor.txt.sig` that this makes next to it. The last step checks it:
+
+```bash
+./build.sh seal
 ```
 
 `out/release` then holds everything that belongs on the internet. On GitHub, that is a release with the tag `v` and the number, for example `v0.3`.

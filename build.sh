@@ -7,8 +7,9 @@
 #
 # Steps: fetch kernel musl busybox e2fsprogs grub wifi glibc gcc libraries userland image iso
 #        testtools (what tests/run.py needs for the Wi-Fi tests, not in the image)
-#        key (once: makes the key that new versions are signed with)
-#        release (signs what image and iso made, and puts it into out/release)
+#        key (once: new images believe what this key signs; CANDOR_KEY=file.pub ./build.sh key)
+#        release (puts what image and iso made into out/release, with candor.txt to sign)
+#        seal (puts the signature candor.txt.sig to it, and checks it)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 TOP=$PWD OUT=$PWD/out
@@ -318,27 +319,28 @@ iso() {
 		"$m"
 }
 
-# Where the key for signing lives: outside of the sources and of out/, because
+# The public half of the key for signing. The secret half is never needed here:
 # whoever has it can put a new version on every PC with Candor.
-KEY=${CANDOR_KEY:-$HOME/.config/candor/release.pem}
-
 key() {
-	if [ -e "$KEY" ]; then echo "There is a key already: $KEY"; else
-		mkdir -p "$(dirname "$KEY")"
-		(umask 077; openssl genpkey -algorithm ed25519 -out "$KEY")
-	fi
-	# from now on, images believe what is signed with it
-	python3 -I tools/release.py trust "$KEY" image/updates.json
+	[ -n "${CANDOR_KEY:-}" ] || { echo "Say where the public key is: CANDOR_KEY=candor-release.pub ./build.sh key" >&2; return 1; }
+	python3 -I tools/release.py trust "$CANDOR_KEY" image/updates.json
 }
 
-# Everything that belongs to a version, ready to be put on the internet.
+# Everything that belongs to a version. Once candor.txt is signed, “seal” makes it ready for the internet.
 release() {
 	local r=$OUT/release from=$OUT/root/usr/share/candor
 	if grep -q candor.serial "$OUT/menu.cfg"; then echo "This image was made for tests. Build it again without CANDOR_CMDLINE." >&2; return 1; fi
 	cmp "$from/updates.json" image/updates.json || { echo "Run “./build.sh image iso” first: updates.json has changed since." >&2; return 1; }
+	grep -q '"[0-9a-f]\{64\}"' image/updates.json || { echo "The image trusts no key yet, so no PC would take this version. See “New versions” in README.md." >&2; return 1; }
 	rm -rf "$r"; mkdir -p "$r"
 	cp "$OUT/linux" "$OUT/medium/candor/start.img" "$OUT/medium/candor/system.img" "$OUT/menu.cfg" "$OUT/candor.iso" "$r/"
-	python3 -I tools/release.py make "$r" "$KEY" "$from/version.json" "$from/updates.json" "$r"/{linux,start.img,system.img,menu.cfg}
+	python3 -I tools/release.py make "$r" "$from/version.json" "$r"/{linux,start.img,system.img,menu.cfg}
+}
+
+seal() {
+	python3 -I tools/release.py seal "$OUT/release" image/updates.json
+	# it is in candor.update now
+	rm "$OUT/release/candor.txt" "$OUT/release/candor.txt.sig"
 }
 
 step() {

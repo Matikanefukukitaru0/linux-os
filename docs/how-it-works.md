@@ -220,7 +220,8 @@ What was chosen is in `~/.config/candor/screens.json`.
 The disk has two places for the system, `a` and `b`. One runs, the other is free for the next version.
 
 1. **Looking.** About once a day, a process fetches the description of the newest version: its number, what is new, size and SHA-256 of each file.
-   It is signed with Ed25519. The public key is in the image. This process has a user of its own that owns one folder and nothing else.
+   It is signed with Ed25519, the way `ssh-keygen -Y sign` does it, so the secret key can stay on a PC that does not build Candor. The public
+   key is in the image. This process has a user of its own that owns one folder and nothing else.
 2. **Comparing.** A release also has a list with a short checksum of each block of 4096 bytes. The process makes the same for the version on the
    disk, which takes about as long as reading 150 MB, and fetches only the blocks that are missing, as ranges of the files. If it is
    interrupted, even by the power going, it finds what it has already in the same way.

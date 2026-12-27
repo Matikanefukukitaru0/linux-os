@@ -243,8 +243,8 @@ fn lacking(missing: &[String]) -> (String, bool) {
         "a web browser as a building block"
     } else if any(&["libgtk-4", "libadwaita"]) {
         "GTK 4 (Candor has GTK 3)"
-    } else if any(&["libpulse", "libpipewire", "libjack"]) {
-        "a sound system (Candor has only the simplest one, ALSA)"
+    } else if any(&["libpipewire", "libjack"]) {
+        "another sound system (Candor speaks PulseAudio's language and ALSA's)"
     } else {
         "the ones listed below"
     };

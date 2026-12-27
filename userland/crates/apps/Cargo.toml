@@ -13,3 +13,4 @@ vte.workspace = true
 ureq.workspace = true
 rustls.workspace = true
 ring.workspace = true
+symphonia.workspace = true

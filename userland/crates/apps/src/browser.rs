@@ -527,9 +527,6 @@ impl Browser {
                 if memory > 0 && memory < 1_900 << 20 {
                     point(ui, &mut r, "triangle-alert", &format!("Web pages are hungry. With {} of memory, expect it to be slow with more than a page or two open.", words::size(memory)), true);
                 }
-                if !blocked {
-                    point(ui, &mut r, "volume-x", "Candor has no sound yet, so videos play without it.", false);
-                }
                 if self.languages.len() > 1 {
                     r.cut_top(4);
                     let mut l = r.cut_top(34);

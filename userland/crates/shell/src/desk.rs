@@ -7,6 +7,7 @@ use crate::panels::{Do, Panel, PanelId};
 use crate::wl::{Clip, Positioner};
 use candor_core::keys::{Key, Keyboard, Mods};
 use candor_core::proto::{Act, FromSteward, Link, RunState, State, ToSteward};
+use candor_core::sound::Ask;
 use candor_core::settings::{home, Settings};
 use candor_core::{apps, clock};
 use candor_ui::geom::{rect, Rect};
@@ -1286,7 +1287,7 @@ impl Desktop {
 
         let on = self.on.clone();
         // clicking elsewhere closes what had popped up
-        for id in [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Menu] {
+        for id in [PanelId::Start, PanelId::Why, PanelId::Net, PanelId::Sound, PanelId::Menu] {
             let keep = on == Target::Panel(id) || (on == Target::Panel(PanelId::Bar) && id != PanelId::Menu);
             if self.panels[&id].open && !keep {
                 self.open_panel(id, false);
@@ -1475,7 +1476,7 @@ impl Desktop {
             return;
         }
         // panels that are being typed into
-        for id in [PanelId::Menu, PanelId::Start, PanelId::Net, PanelId::Why] {
+        for id in [PanelId::Menu, PanelId::Start, PanelId::Net, PanelId::Sound, PanelId::Why] {
             if self.panels[&id].open {
                 if down {
                     if key == Key::Escape {
@@ -1583,12 +1584,52 @@ impl Desktop {
                 self.open_panel(PanelId::Net, true);
                 true
             }
+            Key::Other(113) if !repeat => self.loud(Ask::ToggleMute),
+            Key::Other(114) => self.loud(Ask::Nudge(-5)),
+            Key::Other(115) => self.loud(Ask::Nudge(5)),
+            Key::Other(c @ 163..=166) if !repeat => {
+                use candor_core::sound::Key as Music;
+                self.tell(ToSteward::Music([Music::Next, Music::PlayPause, Music::Previous, Music::Stop][c as usize - 163]));
+                false // programs may know what to do with it, too
+            }
+            // the crossed-out microphone on laptops
+            Key::Other(248) | Key::Other(190) if !repeat => self.loud(Ask::ToggleMicMute),
             Key::Other(116) if !repeat => {
                 self.data.power = true;
                 self.open_panel(PanelId::Start, true);
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Change the volume, and show it for a moment. Always true, so that a
+    /// key that did it goes no further.
+    pub fn loud(&mut self, a: Ask) -> bool {
+        self.data.flash = Some((Instant::now(), a == Ask::ToggleMicMute));
+        self.ask_sound(a);
+        // the panel shows it as well
+        self.open_panel(PanelId::Flash, !self.panels[&PanelId::Sound].open);
+        true
+    }
+
+    fn ask_sound(&mut self, a: Ask) {
+        self.state.sound.expect(&a);
+        self.tell(ToSteward::Sound(a));
+        self.sound_changed();
+    }
+
+    fn sound_changed(&mut self) {
+        for id in [PanelId::Bar, PanelId::Sound, PanelId::Flash] {
+            self.panel_changed(id);
+        }
+    }
+
+    /// The volume is only shown for a moment.
+    pub fn age_flash(&mut self) {
+        if self.data.flash.is_some_and(|f| f.0.elapsed() > Duration::from_millis(1400)) {
+            self.data.flash = None;
+            self.open_panel(PanelId::Flash, false);
         }
     }
 
@@ -1686,12 +1727,18 @@ impl Desktop {
                         self.hurt_window(id);
                     }
                 }
+                let asking = |s: &State| crate::sounds::waiting(&s.sound).map(|l| l.key.clone()).collect::<Vec<_>>();
+                let question = asking(&self.state) != asking(&s);
                 let trying = self.state.trying != s.trying;
                 self.data.net.news(&self.state.wifi, &s.wifi);
                 self.state = *s;
                 self.panel_changed(PanelId::Bar);
                 self.panel_changed(PanelId::Net);
                 self.panel_changed(PanelId::Why);
+                self.sound_changed();
+                if question {
+                    self.show_toasts();
+                }
                 if trying {
                     self.read_desktop_folder(); // "Install Candor" comes or goes
                 }
@@ -1707,6 +1754,16 @@ impl Desktop {
             FromSteward::ShowNetworks => {
                 self.open_panel(PanelId::Why, false);
                 self.open_panel(PanelId::Net, true);
+            }
+            FromSteward::ShowSound => {
+                self.open_panel(PanelId::Why, false);
+                self.open_panel(PanelId::Sound, true);
+            }
+            FromSteward::Meters(m) => {
+                if m != self.data.sound.meters {
+                    self.data.sound.meters = m;
+                    self.panel_changed(PanelId::Sound);
+                }
             }
             FromSteward::History(h) => {
                 self.data.history = h;
@@ -1760,7 +1817,9 @@ impl Desktop {
             }
             Do::Focus(id) => self.focus(id),
             Do::CloseWindow(id) => self.close(id),
+            Do::Tell(ToSteward::Sound(a) | ToSteward::Do(Act::Sound(a))) => self.ask_sound(a),
             Do::Tell(m) => self.tell(m),
+            Do::Loud(a) => drop(self.loud(a)),
             Do::NextLayout => self.next_layout(),
             Do::Dismiss(i) => self.dismiss(i),
             Do::Menu(at, what) => {

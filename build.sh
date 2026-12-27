@@ -246,7 +246,7 @@ image() {
 drivers() {
 	mkdir -p "$1/lib/firmware"
 	cp -r "$OUT/modules/lib/modules" "$1/lib/"
-	find "$1/lib/modules" \( -name "*hwsim*" -o -name build -o -name source \) -delete
+	find "$1/lib/modules" \( -name "*hwsim*" -o -name "*aloop*" -o -name build -o -name source \) -delete
 	find "$1/lib/modules" -name "*.ko" -print0 | xargs -0 -P"$JOBS" -n8 xz --check=crc32 --lzma2=dict=1MiB
 	local v; v=$(basename "$1"/lib/modules/*)
 	depmod -b "$1" "$v"

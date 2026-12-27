@@ -6,6 +6,7 @@ mod desk;
 mod dma;
 mod input;
 mod networks;
+mod sounds;
 mod out;
 mod paint;
 mod panels;
@@ -198,6 +199,7 @@ pub fn run(args: &[String]) {
             next_second = Instant::now() + Duration::from_secs(1);
             desk.check_answers();
             desk.age_toasts();
+            desk.age_flash();
             if time_asleep() != slept {
                 // the screen may have forgotten everything
                 slept = time_asleep();

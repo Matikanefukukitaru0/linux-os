@@ -103,7 +103,7 @@ fn home() {
     std::fs::create_dir_all("/data/home/you").ok();
     let _ = mount("/data/home", "/home", "", libc::MS_BIND, "");
     chown(HOME, USER);
-    for d in ["Desktop", "Documents", "Downloads", "Pictures", ".config", ".config/candor", ".local", ".local/share", ".local/share/applications"] {
+    for d in ["Desktop", "Documents", "Downloads", "Music", "Pictures", ".config", ".config/candor", ".local", ".local/share", ".local/share/applications"] {
         let p = format!("{HOME}/{d}");
         if std::fs::create_dir(&p).is_ok() {
             chown(&p, USER);

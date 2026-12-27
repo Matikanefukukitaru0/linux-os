@@ -28,6 +28,7 @@ pub fn places() -> Vec<(String, &'static str, PathBuf)> {
         ("Desktop".to_string(), "monitor", h.join("Desktop")),
         ("Documents".into(), "file-text", h.join("Documents")),
         ("Downloads".into(), "download", h.join("Downloads")),
+        ("Music".into(), "music", h.join("Music")),
         ("Pictures".into(), "image", h.join("Pictures")),
     ];
     let mut m: Vec<_> = std::fs::read_dir("/media").map(|d| d.flatten().collect()).unwrap_or_default();

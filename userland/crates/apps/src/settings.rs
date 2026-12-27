@@ -3,20 +3,22 @@
 use candor_core::clock;
 use candor_core::graphics::{self, Drawer};
 use candor_core::keys::layouts;
+use candor_core::proto::{Act, Link, ToSteward};
 use candor_core::settings::Settings;
 use candor_core::words;
 use candor_ui::canvas::{rgb, Color};
 use candor_ui::client::App;
 use candor_ui::geom::{rect, Rect};
 use candor_ui::text::{self, Font};
-use candor_ui::ui::{id_of, Align, Ui};
+use candor_ui::ui::{id_of, Align, Kind, Ui};
 use std::time::Duration;
 
-const PAGES: [(&str, &str); 6] = [
+const PAGES: [(&str, &str); 7] = [
     ("Look", "palette"),
     ("Keyboard", "keyboard"),
     ("Clock", "clock"),
     ("Mouse and touchpad", "mouse-pointer"),
+    ("Sound", "volume-2"),
     ("Speed", "gauge"),
     ("About this PC", "info"),
 ];
@@ -34,8 +36,9 @@ impl SettingsApp {
         let page = match args.first().map(String::as_str) {
             Some("keyboard") => 1,
             Some("clock") => 2,
-            Some("speed") => 4,
-            Some("about") => 5,
+            Some("sound") => 4,
+            Some("speed") => 5,
+            Some("about") => 6,
             _ => 0,
         };
         let trying = std::path::Path::new("/run/candor/trying").exists();
@@ -262,6 +265,24 @@ fn city(zone: &str) -> String {
     zone.rsplit('/').next().unwrap_or(zone).replace('_', " ")
 }
 
+/// All of it is one click away from the taskbar. Two places for the same
+/// thing would only be one more place to look.
+fn sound(ui: &mut Ui, mut r: Rect) {
+    title(ui, &mut r, "It is all behind the speaker in the taskbar");
+    ui.para(
+        r.cut_top(72),
+        "How loud everything is, and each program on its own. Where sound comes out. Who may listen to the microphone. And if you hear nothing, why.",
+        14.0,
+        ui.th.dim,
+    );
+    if ui.button(r.cut_top(34).cut_left(Ui::button_width("Open it")), "Open it", Kind::Main) {
+        if let Ok(mut l) = Link::connect() {
+            l.send(&ToSteward::Do(Act::ShowSound));
+            l.flush();
+        }
+    }
+}
+
 fn title(ui: &mut Ui, r: &mut Rect, t: &str) {
     let c = r.cut_top(30);
     ui.text(rect(c.x, c.y, c.w, 24), t, Font::Bold, 15.0, ui.th.text, Align::Left);
@@ -336,7 +357,11 @@ impl App for SettingsApp {
             1 => self.keyboard(ui, r),
             2 => self.clock(ui, r),
             3 => self.mouse(ui, r),
-            4 => self.speed(ui, r),
+            4 => {
+                sound(ui, r);
+                false
+            }
+            5 => self.speed(ui, r),
             _ => {
                 self.about(ui, r);
                 false

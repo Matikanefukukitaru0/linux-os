@@ -166,6 +166,11 @@ recipes() {
 	lib mesa-tools ""
 	lib llvm ""
 	lib mesa "llvm mesa-tools libglvnd libdrm wayland-protocols expat zlib"
+	# sound, as programs play it, and the films they show with it
+	lib libsndfile ""
+	lib pulseaudio "libsndfile glib"
+	lib alsa-plugins "alsa-lib pulseaudio"
+	lib ffmpeg ""
 	# not a library, but many programs are started by a script for it
 	lib bash ""
 }
@@ -329,6 +334,25 @@ make_mesa() {
 		-Dglvnd=enabled -Dgles1=disabled -Dgles2=enabled -Dllvm=enabled -Dshared-llvm=disabled -Dmesa-clc=system -Dprecomp-compiler=system -Dxmlconfig=enabled -Dexpat=enabled \
 		-Dzstd=disabled -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dspirv-tools=disabled
 }
+make_libsndfile() { CFLAGS="$CFLAGS -std=gnu17" conf libsndfile --disable-external-libs --disable-mpeg --disable-alsa --disable-sqlite --disable-full-suite --disable-octave; }
+# Only what programs speak to a sound server with. The server is our own.
+make_pulseaudio() {
+	mes pulseaudio -Ddaemon=false -Dclient=true -Ddoxygen=false -Dman=false -Dtests=false -Dglib=enabled -Ddbus=disabled -Dx11=disabled -Dalsa=disabled -Dasyncns=disabled \
+		-Dgtk=disabled -Dopenssl=disabled -Dspeex=disabled -Dfftw=disabled -Dgsettings=disabled -Davahi=disabled -Dsystemd=disabled -Dvalgrind=disabled -Dbashcompletiondir=no -Dzshcompletiondir=no
+}
+# Programs that speak to the sound chip directly end up at the server as well.
+make_alsa_plugins() {
+	conf alsa-plugins --enable-pulseaudio --disable-jack --disable-usbstream --disable-mix --disable-samplerate --disable-oss --disable-a52 --disable-lavrate --disable-libav \
+		--disable-arcamav --disable-aaf --disable-maemo-plugin --without-speex
+}
+# The film and sound formats that browsers leave to the system.
+make_ffmpeg() {
+	room ffmpeg
+	env -u CC -u CXX -u CFLAGS -u CXXFLAGS -u LDFLAGS "$(src ffmpeg)/configure" --enable-cross-compile --cross-prefix=$HOSTED- --pkg-config=false --arch=x86_64 --target-os=linux \
+		--prefix=/usr --libdir=/usr/lib64 --shlibdir=/usr/lib64 --enable-shared --disable-static --disable-programs --disable-doc --disable-debug --disable-autodetect \
+		--disable-av{device,format,filter} --disable-sw{scale,resample} --disable-network --disable-everything --enable-decoder=h264,hevc,aac,aac_latm --enable-parser=h264,hevc,aac,aac_latm
+	make -s -j"$JOBS"; make -s install DESTDIR="$SYS"
+}
 make_bash() {
 	conf bash --without-bash-malloc --disable-nls --without-installed-readline CC_FOR_BUILD=gcc CFLAGS_FOR_BUILD="-O1 -std=gnu17" bash_cv_termcap_lib=gnutermcap
 }
@@ -362,10 +386,11 @@ shared() {
 		case ${f##*/} in IBM* | EBCDIC* | CP1[01][0-9][0-9]*) continue ;; esac
 		$HOSTED-strip --strip-unneeded -o "$l/gconv/${f##*/}" "$f"
 	done
-	for d in gtk-3.0/3.0.0/printbackends gbm; do
+	for d in gtk-3.0/3.0.0/printbackends gbm pulseaudio alsa-lib; do
 		mkdir -p "$l/$d"; for f in "$SYS/usr/lib64/$d"/*.so; do $HOSTED-strip --strip-unneeded -o "$l/$d/${f##*/}" "$f"; done
 	done
 
+	rm "$l"/pulseaudio/libpulsedsp.so "$l"/alsa-lib/*_conf_pulse.so
 	for f in bash dbus-daemon; do $HOSTED-strip -o "$r/bin/$f" "$SYS/usr/bin/$f"; chmod 755 "$r/bin/$f"; done
 	# starts whatever opens a file, for programs that have one opened
 	mkdir -p "$r/usr/libexec"; $HOSTED-strip -o "$r/usr/libexec/gio-launch-desktop" "$SYS/usr/libexec/gio-launch-desktop"; chmod 755 "$r/usr/libexec/gio-launch-desktop"

@@ -18,6 +18,7 @@ pub const APPS: &[AppInfo] = &[
     AppInfo { id: "browser", name: "Get Firefox", about: "A web browser, straight from the people who make it", icon: "globe", color: 0x3559C7, words: "internet web browser online website google chrome edge explorer www http" },
     AppInfo { id: "notepad", name: "Notepad", about: "Write things down. It keeps drafts by itself", icon: "notebook-pen", color: 0x2F7FC1, words: "text editor write note word" },
     AppInfo { id: "pictures", name: "Pictures", about: "Look at photos and images", icon: "image", color: 0x8A5BC7, words: "photo image viewer png jpg" },
+    AppInfo { id: "music", name: "Music", about: "Play songs and recordings", icon: "music", color: 0xC2487B, words: "sound audio song player media mp3 flac wav listen" },
     AppInfo { id: "paint", name: "Paint", about: "Draw", icon: "brush", color: 0xD0577E, words: "draw picture mspaint sketch" },
     AppInfo { id: "calculator", name: "Calculator", about: "Sums, with the working shown", icon: "calculator", color: 0x3E8E7E, words: "math sum add calc" },
     AppInfo { id: "mines", name: "Minesweeper", about: "The classic", icon: "flag", color: 0x5E7A3A, words: "game play mine" },
@@ -48,8 +49,9 @@ pub fn for_file(path: &Path) -> &'static str {
     let ext = name.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "png" | "jpg" | "jpeg" => "pictures",
-        // what every browser shows
-        "html" | "htm" | "xhtml" | "pdf" | "svg" | "webp" | "gif" | "avif" | "mp4" | "webm" => "browser",
+        "mp3" | "flac" | "ogg" | "oga" | "wav" | "m4a" | "aac" | "aif" | "aiff" => "music",
+        // what every browser shows, or plays
+        "html" | "htm" | "xhtml" | "pdf" | "svg" | "webp" | "gif" | "avif" | "mp4" | "webm" | "opus" | "weba" => "browser",
         _ => "notepad",
     }
 }

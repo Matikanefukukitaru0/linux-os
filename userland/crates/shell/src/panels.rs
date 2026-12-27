@@ -5,6 +5,7 @@ use crate::desk::{Desktop, BAR};
 use candor_core::net::WifiAsk;
 use candor_core::proto::{Act, DriveState, Entry, RunState, Span, ToSteward};
 use candor_core::settings::home;
+use candor_core::sound::{Ask, Doing};
 use candor_core::why::Level;
 use candor_core::installed::{self, Installed};
 use candor_core::{apps, calc, clock, program, words};
@@ -22,14 +23,19 @@ pub enum PanelId {
     Start,
     Why,
     Net,
+    Sound,
     Toasts,
+    /// What the volume keys show for a moment.
+    Flash,
     Menu,
     Icons,
 }
 
 impl PanelId {
-    pub const TOP_DOWN: [PanelId; 7] =
-        [PanelId::Menu, PanelId::Toasts, PanelId::Why, PanelId::Net, PanelId::Start, PanelId::Bar, PanelId::Icons];
+    pub const TOP_DOWN: [PanelId; 9] =
+        [PanelId::Menu, PanelId::Flash, PanelId::Toasts, PanelId::Why, PanelId::Net, PanelId::Sound, PanelId::Start, PanelId::Bar, PanelId::Icons];
+    /// Those that share a corner of the screen.
+    const CORNER: [PanelId; 3] = [PanelId::Why, PanelId::Net, PanelId::Sound];
 }
 
 #[derive(Default)]
@@ -58,6 +64,8 @@ pub enum Do {
     Focus(u32),
     CloseWindow(u32),
     Tell(ToSteward),
+    /// Change the volume, and show it.
+    Loud(Ask),
     NextLayout,
     Dismiss(usize),
     Menu((i32, i32), MenuFor),
@@ -80,6 +88,9 @@ pub struct Data {
     icons: Vec<Icon>,
     icon_chosen: Option<usize>,
     pub net: crate::networks::View,
+    pub sound: crate::sounds::View,
+    /// Since when the volume is shown, and whether it is the microphone's.
+    pub flash: Option<(Instant, bool)>,
     /// Height the Why panel's contents asked for.
     want: i32,
 }
@@ -103,6 +114,7 @@ fn face(path: &Path) -> (&'static str, u32) {
     match apps::for_file(path) {
         "program" => program::glance(path).map_or(("app-window", 0x8A93A3), |g| (g.0, g.1)),
         "pictures" => ("image", 0x8A5BC7),
+        "music" => ("music", 0xC2487B),
         "files" => ("file-archive", 0x9A6B2F),
         "browser" => ("globe", 0x3559C7),
         _ => ("file-text", 0x5B86B5),
@@ -181,13 +193,22 @@ impl Desktop {
                 let h = self.data.net.want.clamp(120, room.h - 16);
                 rect(self.w - 408.min(self.w - 8), room.h - h - 8, 400.min(self.w - 16), h)
             }
+            PanelId::Sound => {
+                let h = self.data.sound.want.clamp(120, room.h - 16);
+                rect(self.w - 408.min(self.w - 8), room.h - h - 8, 400.min(self.w - 16), h)
+            }
+            PanelId::Flash => {
+                let h = crate::sounds::flash_height(&self.state.sound, self.data.flash.is_some_and(|f| f.1));
+                rect((self.w - crate::sounds::FLASH_WIDTH) / 2, room.h - h - 24, crate::sounds::FLASH_WIDTH, h)
+            }
             PanelId::Toasts => {
-                let h: i32 = self.data.toasts.iter().map(|t| toast_height(&t.0) + 10).sum();
+                let asking = crate::sounds::waiting(&self.state.sound).count() as i32;
+                let h: i32 = self.data.toasts.iter().map(|t| toast_height(&t.0) + 10).sum::<i32>() + asking * (QUESTION + 10);
                 // beside the "Why?" panel rather than over it, if there is room
                 let beside = match () {
                     _ if self.w < 880 => 0,
                     _ if self.panels[&PanelId::Why].open => 468,
-                    _ if self.panels[&PanelId::Net].open => 408,
+                    _ if self.panels[&PanelId::Net].open || self.panels[&PanelId::Sound].open => 408,
                     _ => 0,
                 };
                 rect(self.w - 398 - beside, room.h - h - 2, 390, h)
@@ -228,13 +249,27 @@ impl Desktop {
                     self.data.net = crate::networks::View::new(&self.state);
                     self.tell(ToSteward::Wifi(WifiAsk::Watch(true)));
                 }
+                PanelId::Sound => {
+                    self.data.sound = crate::sounds::View::new();
+                    self.tell(ToSteward::Sound(Ask::Meters(true)));
+                }
                 _ => {}
+            }
+            if PanelId::CORNER.contains(&id) {
+                for other in PanelId::CORNER {
+                    if other != id && self.panels[&other].open {
+                        self.open_panel(other, false);
+                    }
+                }
             }
         } else if id == PanelId::Start {
             self.data.power = false;
         } else if id == PanelId::Net && self.panels[&id].open {
             self.data.net = Default::default(); // there may be a password in it
             self.tell(ToSteward::Wifi(WifiAsk::Watch(false)));
+        } else if id == PanelId::Sound && self.panels[&id].open {
+            self.data.sound = Default::default();
+            self.tell(ToSteward::Sound(Ask::Meters(false)));
         }
         let p = &self.panels[&id];
         let old = p.r;
@@ -255,7 +290,7 @@ impl Desktop {
         if id != PanelId::Bar {
             self.panel_changed(PanelId::Bar);
         }
-        if matches!(id, PanelId::Why | PanelId::Net) && self.panels[&PanelId::Toasts].open {
+        if PanelId::CORNER.contains(&id) && self.panels[&PanelId::Toasts].open {
             self.open_panel(PanelId::Toasts, true); // make way, or come back
         }
         self.repoint();
@@ -319,6 +354,8 @@ impl Desktop {
             PanelId::Start => self.start(ui, d, out),
             PanelId::Why => self.why(ui, d, out),
             PanelId::Net => crate::networks::draw(&self.state, ui, &mut d.net, out),
+            PanelId::Sound => crate::sounds::draw(&self.state, ui, &mut d.sound, out),
+            PanelId::Flash => crate::sounds::flash(&self.state.sound, d.flash.is_some_and(|f| f.1), ui),
             PanelId::Toasts => self.toasts(ui, d, out),
             PanelId::Menu => self.menu(ui, d, out),
             PanelId::Icons => self.icons(ui, d, out),
@@ -359,6 +396,23 @@ impl Desktop {
             let mut a = r.cut_right(w);
             ui.icon(a.cut_left(26), ic, 18, if b.percent <= 10.0 && !b.charging { bar::TROUBLE } else { bar::DIM });
             ui.text(a, &label, Font::Ui, 12.5, bar::DIM, Align::Left);
+        }
+        let sound = &self.state.sound;
+        let b = r.cut_right(36).inset2(2, 7);
+        let h = bar_button(ui, "sound", b, self.panels.get(&PanelId::Sound).is_some_and(|p| p.open));
+        match ui.ev {
+            _ if h.click => out.push(Do::Toggle(PanelId::Sound)),
+            Some(Ev::Scroll(l)) if h.hover => out.push(Do::Loud(Ask::Nudge(if l > 0.0 { -5 } else { 5 }))),
+            Some(Ev::Up { button: Button::Middle }) if h.hover => out.push(Do::Loud(Ask::ToggleMute)),
+            _ => {}
+        }
+        crate::sounds::symbol(sound, ui, b);
+        if crate::sounds::listened(sound) {
+            let b = r.cut_right(32).inset2(1, 7);
+            if bar_button(ui, "mic", b, false).click {
+                out.push(Do::Toggle(PanelId::Sound));
+            }
+            ui.icon(b, "mic", 17, bar::BUSY);
         }
         let b = r.cut_right(36).inset2(2, 7);
         if bar_button(ui, "net", b, self.panels.get(&PanelId::Net).is_some_and(|p| p.open)).click {
@@ -472,6 +526,11 @@ impl Desktop {
             let i = t.cut_left(34.min(b.w)).centered(22, 22);
             app_tile(&mut ui.cv, i, self.sign(w));
             let run = self.run_state(w);
+            if self.state.sound.playing.iter().any(|p| p.doing == Doing::Playing && w.run_id.as_ref() == Some(&p.id)) {
+                let c = rect(i.right() - 8, i.bottom() - 9, 15, 15);
+                ui.cv.round_rect(c, 7, bar::BACK);
+                ui.icon(c, "volume-2", 11, bar::TEXT);
+            }
             if run != RunState::Running {
                 ui.cv.round_rect(i, 5, scale(bar::BACK, 150));
                 let ic = if run == RunState::Napping { "moon" } else { "pause" };
@@ -523,6 +582,7 @@ impl Desktop {
         for (label, ic, app, arg) in [
             ("Documents", "file-text", "files", Some("Documents")),
             ("Pictures", "image", "files", Some("Pictures")),
+            ("Music", "music", "files", Some("Music")),
             ("Downloads", "download", "files", Some("Downloads")),
             ("This PC", "monitor", "files", None),
             ("Settings", "settings", "settings", None),
@@ -616,6 +676,7 @@ impl Desktop {
             App(&'a apps::AppInfo),
             Program(&'a Installed),
             Networks,
+            Sound,
             File(&'a Path),
             Sum(String),
         }
@@ -630,6 +691,9 @@ impl Desktop {
         let q = d.query.trim().to_lowercase();
         if ["wi-fi", "wifi", "internet", "network", "wireless"].iter().any(|w| w.starts_with(&q)) {
             hits.push(Hit::Networks);
+        }
+        if ["sound", "volume", "audio", "speakers", "headphones", "microphone", "mute"].iter().any(|w| w.starts_with(&q)) {
+            hits.push(Hit::Sound);
         }
         hits.extend(
             d.found
@@ -671,6 +735,10 @@ impl Desktop {
                         tile(&mut ui.cv, pic, "wifi", 0x3E6FB5);
                         ("Wi-Fi and internet".into(), "Join a network, or see why there is no internet".into())
                     }
+                    Hit::Sound => {
+                        tile(&mut ui.cv, pic, "volume-2", 0x3E6FB5);
+                        ("Sound and microphone".into(), "How loud, where it comes out, and why there is nothing to hear".into())
+                    }
                     Hit::File(p) => {
                         let (ic, color) = face(p);
                         tile(&mut ui.cv, pic, ic, color);
@@ -687,13 +755,14 @@ impl Desktop {
             }
         });
         if let Some(h) = go.and_then(|g| hits.get(g)) {
-            if matches!(h, Hit::Networks) {
+            if matches!(h, Hit::Networks | Hit::Sound) {
                 out.push(Do::Hide(PanelId::Start));
             }
             out.push(match h {
                 Hit::App(a) => open(a.id, &[]),
                 Hit::Program(p) => Do::Launch("program".into(), p.args(None)),
                 Hit::Networks => Do::Toggle(PanelId::Net),
+                Hit::Sound => Do::Toggle(PanelId::Sound),
                 Hit::File(p) => {
                     let (app, args) = open_file(p);
                     Do::Launch(app, args)
@@ -885,7 +954,11 @@ impl Desktop {
         if i < self.data.toasts.len() {
             self.data.toasts.remove(i);
         }
-        let any = !self.data.toasts.is_empty();
+        self.show_toasts();
+    }
+
+    pub fn show_toasts(&mut self) {
+        let any = !self.data.toasts.is_empty() || crate::sounds::waiting(&self.state.sound).next().is_some();
         self.open_panel(PanelId::Toasts, any);
     }
 
@@ -905,13 +978,29 @@ impl Desktop {
             t.1.elapsed().as_secs() < life
         });
         if self.data.toasts.len() != n {
-            self.open_panel(PanelId::Toasts, !self.data.toasts.is_empty());
+            self.show_toasts();
         }
     }
 
     fn toasts(&self, ui: &mut Ui, d: &mut Data, out: &mut Vec<Do>) {
         let th = ui.th;
         let mut r = ui.full();
+        for l in crate::sounds::waiting(&self.state.sound) {
+            let c = r.cut_top(QUESTION);
+            r.cut_top(10);
+            ui.cv.round_rect(c, 10, th.card);
+            ui.cv.round_border(c, 10, 1.0, th.line);
+            ui.icon(rect(c.x + 12, c.y + 12, 24, 24), "mic", 21, th.busy);
+            ui.text(rect(c.x + 46, c.y + 12, c.w - 60, 22), &format!("May {} listen?", l.name), Font::Bold, 14.5, th.text, Align::Left);
+            ui.para(rect(c.x + 46, c.y + 36, c.w - 62, 60), "It wants to use the microphone. Until you decide, it hears silence.", 13.5, th.dim);
+            let mut b = rect(c.x + 46, c.bottom() - 42, c.w - 62, 30);
+            for (label, yes) in [("Allow", true), ("Don't allow", false)] {
+                if ui.button(b.cut_left(Ui::button_width(label)), label, Kind::Normal) {
+                    out.push(Do::Tell(ToSteward::Sound(Ask::Listen(l.key.clone(), yes))));
+                }
+                b.cut_left(8);
+            }
+        }
         for (i, (e, _)) in d.toasts.iter().enumerate() {
             let c = r.cut_top(toast_height(e));
             r.cut_top(10);
@@ -1054,6 +1143,9 @@ fn cap(s: &str) -> String {
 fn tell_app(d: &Desktop, id: u32, f: fn(String) -> Act) -> Vec<Do> {
     d.win(id).and_then(|w| w.run_id.clone()).map(|r| Do::Tell(ToSteward::Do(f(r)))).into_iter().collect()
 }
+
+/// The height of a question about the microphone.
+const QUESTION: i32 = 122;
 
 fn toast_height(e: &Entry) -> i32 {
     let lines = text::wrap(Font::Ui, 13.5, &e.text, 390.0 - 62.0).len() as i32;

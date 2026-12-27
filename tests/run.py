@@ -11,7 +11,7 @@ Each test runs in a process of its own and takes about a minute at most, even
 without hardware help. Needs qemu-system-x86, qemu-system-gui,
 qemu-system-modules-opengl, xvfb, imagemagick, ovmf, dosfstools, exfatprogs, mtools
 and e2fsprogs."""
-import glob, json, os, re, shutil, subprocess, sys, tempfile, time, zipfile, zlib
+import array, glob, json, math, os, re, shutil, struct, subprocess, sys, tempfile, time, wave, zipfile, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mozilla import HOSTS, VERSION, Mozilla
@@ -785,6 +785,270 @@ def browser():
         assert "firefox" not in v.sh(f"cat {home}/.config/mimeapps.list")
         # nothing for programs from elsewhere is left running
         assert wait(lambda: not v.sh("pidof dbus-daemon"), 30), "the message bus still runs"
+
+
+# ---- sound ----
+
+def tone(path, hz, seconds, rate=44100):
+    """A song of one tone. Its end fits its beginning, so that two of them make one."""
+    n = int(rate * seconds)
+    with wave.open(path, "wb") as f:
+        f.setparams((2, 2, rate, n, "NONE", ""))
+        f.writeframes(b"".join(struct.pack("<hh", *[int(12000 * math.sin(2 * math.pi * hz * i / rate))] * 2) for i in range(n)))
+
+
+def heard(name, start=0.0, quiet=0.0008):
+    """What came out of a sound chip: (when, how long, tone in Hz, strength, longest hole in ms) for each stretch between pauses."""
+    with open(f"{WORK}/{name}.wav", "rb") as f:
+        b = f.read()[44:]
+    a = array.array("h", b[:len(b) // 4 * 4])
+    a, rate, th = a[0::2], 48000, quiet * 32768
+    loud = [i for i in range(int(start * rate), len(a)) if abs(a[i]) > th]
+    out, first = [], 0
+    for k in range(1, len(loud) + 1):
+        if k == len(loud) or loud[k] - loud[k - 1] > rate // 4:
+            if k > first:
+                p = a[loud[first]:loud[k - 1] + 1]
+                ups = sum(1 for i in range(1, len(p)) if p[i - 1] < 0 <= p[i])
+                hole = max((loud[i] - loud[i - 1] for i in range(first + 1, k)), default=0)
+                out.append((loud[first] / rate, len(p) / rate, ups / len(p) * rate, max(map(abs, p)) / 32768, hole / rate * 1000))
+            first = k
+    return out
+
+
+def seconds_heard(name):
+    return max(0, os.path.getsize(f"{WORK}/{name}.wav") - 44) / 4 / 48000
+
+
+class Sounding:
+    """A PC with a sound chip and a USB socket for another one, whose sound is written down."""
+
+    def __init__(self, files, chip="hda-duplex", **k):
+        """`files` puts what the PC shall find on a disk into a folder."""
+        d = f"{WORK}/songs"
+        os.makedirs(d)
+        files(d)
+        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", d, f"{d}.img", "24M"], check=True)
+        out = lambda n: ["-audiodev", f"wav,id={n},path={WORK}/{n}.wav,out.frequency=48000"]
+        self.v = v = start(disks=[f"{d}.img"], extra=[*out("chip"), *out("usb"), "-device", "intel-hda", "-device", f"{chip},audiodev=chip"], **k)
+        v.sh("mkdir -p /run/songs; mount -o ro /dev/sda /run/songs")
+
+    def __enter__(self):
+        return self.v
+
+    def __exit__(self, *e):
+        return self.v.__exit__(*e)
+
+
+def sound(v, what, seconds=10):
+    """Wait until the state of sound is like this."""
+    r = wait(lambda: (s := v.state()["sound"]) and what(s) and s, seconds)
+    assert r, json.dumps(v.state()["sound"]) + "\n" + v.sh("tail -20 /run/log/sound*; dmesg | tail -5")
+    return r
+
+
+def out_of(name):
+    return lambda s: any(o["used"] and name in o["name"] for o in s["outputs"])
+
+
+def usb_sound(v, there):
+    if there:
+        v.q("device_add", driver="usb-audio", bus="usb.0", id="phones", audiodev="usb")
+    else:
+        v.q("device_del", id="phones")
+
+
+@test
+def sound_plays():
+    """Music without gaps while everything around it breaks, volume keys, USB sound, and headphones that are pulled out."""
+    def files(d):
+        for n in (1, 2):
+            tone(f"{d}/{n}.wav", 441, 7)
+        tone(f"{d}/3.wav", 441, 60)
+    with Sounding(files) as v:
+        assert v.sh("stat -c '%a %u' /dev/snd/pcmC0D0p") == "600 901", v.sh("ls -la /dev/snd")
+        assert out_of("Speakers")(v.state()["sound"])
+        v.sh("cp /run/songs/* /home/you/Music/; chown 1000:1000 /home/you/Music/*")
+        v.open("music")
+        v.keys("spc")
+        sound(v, lambda s: s["playing"] and s["playing"][0]["doing"] == "Playing")
+        time.sleep(1.5)
+        shot(v, "music")
+
+        # two songs, one after the other, while an app takes all it can get and the steward dies
+        v.sh("sh -c 'while :; do :; done' & sh -c 'while :; do :; done' & sh -c 'while :; do :; done' & sleep 2; kill -9 $(cat /sys/fs/cgroup/steward/cgroup.procs); sleep 1; kill %1 %2 %3")
+        assert wait(lambda: seconds_heard("chip") > 9.5, 15)
+        parts = heard("chip")
+        print("music:", ", ".join(f"{b:.1f} s of {hz:.1f} Hz, longest hole {hole:.1f} ms" for _, b, hz, _, hole in parts))
+        assert len(parts) == 1 and abs(parts[0][2] - 441) < 1 and parts[0][4] < 2, parts
+
+        # louder and louder, then silent
+        assert v.state()["sound"]["volume"] == 60
+        v.keys("volumeup")
+        v.keys("volumeup")
+        time.sleep(0.3)
+        shot(v, "sound-flash")
+        sound(v, lambda s: s["volume"] == 70)
+        time.sleep(1.2)
+        parts = heard("chip", seconds_heard("chip") - 0.8)
+        want = 12000 / 32768 * 0.7 ** 3
+        assert abs(parts[-1][3] / want - 1) < 0.03, (parts, want)
+        v.keys("audiomute")
+        sound(v, lambda s: s["muted"])
+        time.sleep(1.5)
+        assert not heard("chip", seconds_heard("chip") - 0.8), "it is muted, and still something can be heard"
+        v.click(1253, 745)
+        time.sleep(0.8)
+        shot(v, "sound-muted")
+        v.keys("esc")
+        v.keys("audiomute")
+        sound(v, lambda s: not s["muted"])
+
+        # who plugs something in wants to use it
+        usb_sound(v, True)
+        sound(v, out_of("QEMU USB Audio"))
+        time.sleep(3)
+        parts = heard("usb")
+        assert parts and abs(parts[-1][2] - 441) < 2 and parts[-1][4] < 2, (parts, v.sh("sound"))
+        usb_sound(v, False)
+        s = sound(v, out_of("Speakers"))
+        assert s["hushed"] is None
+
+        # if the sound server itself dies, a new one is there at once, and the player says what happened
+        usb_sound(v, True)
+        sound(v, out_of("QEMU USB Audio"))
+        product = v.sh("ls /sys/bus/usb/devices/*/product | while read f; do grep -q 'USB Audio' $f && echo $f; done")
+        v.sh(f"echo 'Loud Headphones' > /run/product; mount --bind /run/product {product}; kill -9 $(ps -o pid,args | awk '/[s]ound-server/{{print $1}}')")
+        sound(v, out_of("Loud Headphones"))
+        time.sleep(0.5)
+        shot(v, "music-server-died")
+        v.keys("spc")
+        sound(v, lambda s: s["playing"] and s["playing"][0]["doing"] == "Playing")
+
+        # headphones pulled out: not a sound from the speakers until it is asked for
+        time.sleep(1)
+        usb_sound(v, False)
+        s = sound(v, out_of("Speakers"))
+        assert s["hushed"] == "Loud Headphones", s
+        time.sleep(1.5)
+        shot(v, "sound-pulled")
+        was = seconds_heard("chip")
+        time.sleep(1.5)
+        assert not heard("chip", was), "the speakers play although the headphones were pulled out"
+        assert "Loud Headphones" in v.sh("sound")
+        v.sh("sound unmute")
+        sound(v, lambda s: s["hushed"] is None)
+        time.sleep(1.5)
+        assert heard("chip", was), "it stays silent"
+        noises = v.sh("sound noises")
+        assert "Music" in noises, noises
+
+
+ASKS = r"""
+#include <pulse/simple.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <errno.h>
+int main() {
+    pa_sample_spec s = {PA_SAMPLE_S16LE, 16000, 1};
+    int e = 0;
+    FILE *f = fopen("/home/you/heard.txt", "w");
+    setvbuf(f, 0, _IONBF, 0);
+    /* past the server, it does not work */
+    fprintf(f, "direct %d\n", open("/dev/snd/pcmC0D0c", O_RDWR) < 0 ? errno : 0);
+    pa_simple *p = pa_simple_new(0, "Ears", PA_STREAM_RECORD, 0, "listening", &s, 0, 0, &e);
+    if (!p) { fprintf(f, "no %d\n", e); return 1; }
+    for (;;) {
+        short b[8000];
+        int most = 0, i, ups = 0;
+        if (pa_simple_read(p, b, sizeof b, &e) < 0) { fprintf(f, "end %d\n", e); return 1; }
+        for (i = 0; i < 8000; i++) if (abs(b[i]) > most) most = abs(b[i]);
+        for (i = 1; i < 8000; i++) ups += b[i - 1] < 0 && b[i] >= 0;
+        fprintf(f, "%d %d\n", most, ups * 2);
+    }
+}
+"""
+
+# as old programs play: straight to ALSA
+BEEPS = r"""
+#include <alsa/asoundlib.h>
+#include <math.h>
+int main(int n, char **v) {
+    snd_pcm_t *p;
+    short b[882];
+    if (snd_pcm_open(&p, v[1], SND_PCM_STREAM_PLAYBACK, 0) < 0) return 1;
+    if (snd_pcm_set_params(p, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, 44100, 1, 100000) < 0) return 2;
+    for (int i = 0; i < atoi(v[2]) * 100; i++) {
+        for (int k = 0; k < 441; k++) b[2 * k] = b[2 * k + 1] = 16000 * sin((i * 441 + k) * 2 * M_PI * 500 / 44100);
+        snd_pcm_writei(p, b, 441);
+    }
+    return snd_pcm_drain(p);
+}
+"""
+
+
+@test
+def sound_listens():
+    """A program hears silence until it may use the microphone; none gets past the question; every noise has a name."""
+    def files(d):
+        env = {**os.environ, "PATH": f"{OUT}/tools/gcc/bin:{os.environ['PATH']}"}
+        for name, source, libs in (("ears", ASKS, ["-lpulse-simple", "-lpulse"]), ("beeps", BEEPS, ["-lasound", "-lm"])):
+            with open(f"{WORK}/{name}.c", "w") as f:
+                f.write(source)
+            subprocess.run(["x86_64-candor-linux-gnu-gcc", "-w", "-o", f"{d}/{name}", f"{WORK}/{name}.c", *libs], check=True, env=env)
+        shutil.copy(glob.glob(f"{OUT}/modules/lib/modules/*/kernel/sound/drivers/snd-aloop.ko")[0], d)
+    with Sounding(files) as v:
+        home = "/home/you"
+        # a second sound card whose microphone hears what we play into it
+        v.sh(f"insmod /run/songs/snd-aloop.ko; cp /run/songs/ears /run/songs/beeps {home}/; chown 1000:1000 {home}/*")
+        s = sound(v, lambda s: len(s["inputs"]) == 2)
+        assert len({i["name"] for i in s["inputs"]}) == 2, "two microphones of the same name"
+        v.sh("sound use 'Microphone (Loop'")
+        sound(v, lambda s: any(i["used"] and "Loopback" in i["name"] for i in s["inputs"]))
+        v.sh("(while :; do /run/songs/beeps plughw:CARD=Loopback,DEV=1 20; done) > /dev/null 2>&1 &")
+
+        run = lambda f: (v.sh(f"open {home}/{f}"), wait(lambda: any(a["open"] for a in v.state()["apps"]), 10), time.sleep(0.8), v.keys("ret"))
+        run("ears")
+        levels = lambda: [tuple(map(int, l.split())) for l in v.sh(f"cat {home}/heard.txt").split("\n")[1:]]
+        sound(v, lambda s: s["listening"] and s["listening"][0]["allowed"] is None)
+        assert wait(lambda: len(levels()) >= 3, 10), v.sh(f"cat {home}/heard.txt")
+        shot(v, "sound-asks")
+        assert "direct 13" in v.sh(f"cat {home}/heard.txt"), "a program can open the microphone itself"
+        assert all(l == (0, 0) for l in levels()), levels()
+        v.click(1046, 683)
+        sound(v, lambda s: s["listening"][0]["allowed"] is True)
+        n = len(levels()) + 1
+        assert wait(lambda: len(levels()) > n + 2, 10)
+        assert all(most > 3000 and abs(hz - 500) <= 6 for most, hz in levels()[n:]), levels()
+        shot(v, "sound-listens")
+        assert "is listening" in v.sh("sound")
+        v.sh("sound ears deaf")
+        sound(v, lambda s: s["listening"][0]["allowed"] is False)
+        n = len(levels()) + 1
+        assert wait(lambda: len(levels()) > n + 1, 10)
+        assert all(l == (0, 0) for l in levels()[n:]), levels()
+        # and that answer is kept, by root's leave alone
+        assert v.sh("setuidgid you cat /data/sound/settings.json") != v.sh("cat /data/sound/settings.json")
+        # its window opens late, because it says nothing
+        assert wait(lambda: any(a["open"] and a["front"] for a in v.state()["apps"]), 25), v.state()["apps"]
+        time.sleep(0.5)
+        v.keys("alt", "f4")
+        assert wait(lambda: not v.state()["sound"]["listening"], 10)
+
+        # one of those programs that know nothing of a sound server
+        v.sh(f"printf '#!/bin/sh\n{home}/beeps default 2\n' > {home}/beep.sh; chmod 755 {home}/beep.sh; chown 1000:1000 {home}/beep.sh")
+        run("beep.sh")
+        assert wait(lambda: seconds_heard("chip") > 1.8, 15), (seconds_heard("chip"), v.sh("sound noises"))
+        time.sleep(1)
+        parts = heard("chip")
+        assert len(parts) == 1 and abs(parts[0][2] - 500) < 2 and abs(parts[0][1] - 2) < 0.1 and parts[0][4] < 2, parts
+        assert "beep.sh" in v.sh("sound noises"), v.sh("sound noises")
+        v.click(1253, 745)
+        time.sleep(0.8)
+        v.click(1140, 685)
+        time.sleep(0.8)
+        shot(v, "sound-noise")
 
 
 # ---- sticks ----

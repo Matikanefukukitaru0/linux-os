@@ -1,6 +1,7 @@
 //! All of Candor is one program that goes by many names. Sharing one file
 //! means sharing one copy in memory, which matters on a PC with little of it.
 
+mod sound;
 mod why;
 mod wifi;
 
@@ -11,16 +12,22 @@ fn main() {
     if name == "candor" && !args.is_empty() {
         name = args.remove(0);
     }
+    if matches!(name.as_str(), "--list" | "why" | "what" | "wifi" | "sound") {
+        // `sound | head -1` is no reason to crash
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     match name.as_str() {
         "init" => candor_init::run(),
         "steward" => candor_steward::run(),
         "install-worker" => candor_steward::install_worker(args.first().map_or("", |a| a)),
         "desktop" => candor_shell::run(&args),
         // the names it goes by, for building the system image
-        "--list" => candor_core::apps::APPS.iter().map(|a| a.id).chain(["why", "what", "open", "xdg-open", "wifi"]).for_each(|a| println!("{a}")),
+        "--list" => candor_core::apps::APPS.iter().map(|a| a.id).chain(["why", "what", "open", "xdg-open", "wifi", "sound"]).for_each(|a| println!("{a}")),
         "why" => why::run(&args),
         "what" => why::what(&args),
         "wifi" => wifi::run(&args),
+        "sound" => sound::run(&args),
+        "sound-server" => candor_sound::run(),
         // the second is what programs from elsewhere call it
         "open" | "xdg-open" => why::open(&args),
         app if candor_apps::run(app, &args) => {}

@@ -1336,7 +1336,7 @@ fn kind_word(p: &Path) -> String {
 }
 
 /// "file 10" after "file 9": digits are compared as numbers.
-fn natural(s: &str) -> Vec<(bool, u64, String)> {
+pub fn natural(s: &str) -> Vec<(bool, u64, String)> {
     let low = s.to_lowercase();
     let mut out = Vec::new();
     let mut rest = low.as_str();

@@ -13,6 +13,8 @@ pub mod net;
 pub mod packed;
 pub mod program;
 pub mod proto;
+pub mod pulse;
 pub mod settings;
+pub mod sound;
 pub mod why;
 pub mod words;

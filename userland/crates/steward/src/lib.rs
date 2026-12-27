@@ -10,12 +10,14 @@ mod images;
 mod install;
 mod measure;
 mod net;
+mod sound;
 mod sys;
 mod wifi;
 
 use apps::Apps;
 use candor_core::proto::{Act, Entry, FromSteward, Link, RunState, State, ToSteward};
 use candor_core::settings::Settings;
+use candor_core::sound::{Ask, FromSound, ToSound};
 use candor_core::why::{self, Finding, Fix, Level};
 use candor_core::{clock, words};
 use diary::Diary;
@@ -87,6 +89,7 @@ struct Steward {
     net: net::Net,
     radio: wifi::Wifi,
     wifi: candor_core::net::Wifi,
+    sound: sound::Server,
     /// Pointed out that there are networks to choose from.
     offered: bool,
     diary: Diary,
@@ -127,6 +130,7 @@ pub fn run() -> ! {
         net: net::Net::new(bell.clone()),
         radio: wifi::Wifi::start(bell.clone()),
         wifi: Default::default(),
+        sound: sound::Server::start(),
         offered: false,
         diary: Diary::open("/data/diary.jsonl"),
         install: None,
@@ -164,6 +168,7 @@ pub fn run() -> ! {
             (squeeze.as_ref().map_or(-1, |f| f.as_raw_fd()), libc::POLLPRI),
             (high.as_ref().map_or(-1, |f| f.as_raw_fd()), libc::POLLPRI),
             (s.install.as_ref().map_or(-1, |i| i.fd()), libc::POLLIN),
+            (s.sound.fd(), libc::POLLIN),
         ];
         let clients_at = fds.len();
         fds.extend(s.clients.iter().map(|c| (c.link.fd(), libc::POLLIN | if c.link.wants_write() { libc::POLLOUT } else { 0 })));
@@ -208,6 +213,9 @@ pub fn run() -> ! {
         }
         if ready[7] != 0 {
             s.install_news();
+        }
+        if ready[8] != 0 {
+            s.sound_news();
         }
         for i in 0..s.clients.len().min(ready.len() - clients_at) {
             if ready[clients_at + i] & libc::POLLOUT != 0 {
@@ -316,6 +324,7 @@ impl Steward {
                 let s = FromSteward::State(Box::new(self.state()));
                 self.clients[i].link.send(&s);
             }
+            ToSteward::Do(Act::Sound(a)) => self.hear(i, ToSteward::Sound(a)),
             ToSteward::Do(a) => self.act(a),
             ToSteward::Focus { front, visible, open } => {
                 self.apps.focus(front, &visible, &open, &self.settings);
@@ -327,6 +336,15 @@ impl Steward {
                 self.offered = true; // they found it
                 self.radio.ask(wifi::Ask::User(a));
             }
+            // Whether a program may listen is not for programs to say.
+            ToSteward::Sound(_) if self.clients[i].app.as_deref().is_some_and(|a| a.starts_with("program-")) => {}
+            ToSteward::Sound(a) => self.sound.send(&ToSound::Ask(a)),
+            ToSteward::Music(k) if self.clients[i].desktop => {
+                for c in self.clients.iter_mut().filter(|c| c.app.as_deref().is_some_and(|a| a.starts_with("music-"))) {
+                    c.link.send(&FromSteward::Music(k));
+                }
+            }
+            ToSteward::Music(_) => {}
             ToSteward::History => {
                 self.net.check();
                 let h = FromSteward::History(self.diary.spans.iter().cloned().collect());
@@ -399,6 +417,12 @@ impl Steward {
                     c.link.send(&FromSteward::ShowNetworks);
                 }
             }
+            Act::ShowSound => {
+                for c in self.clients.iter_mut().filter(|c| c.desktop) {
+                    c.link.send(&FromSteward::ShowSound);
+                }
+            }
+            Act::Sound(a) => self.sound.send(&ToSound::Ask(a)),
             Act::Show(id) => {
                 self.apps.wake(&id);
                 for c in self.clients.iter_mut().filter(|c| c.desktop) {
@@ -447,6 +471,7 @@ impl Steward {
         while let Some((pid, signal, code)) = sys::reap() {
             self.net.reaped(pid);
             self.bus.reaped(pid);
+            self.sound.reaped(pid);
             self.radio.ask(wifi::Ask::Ended(pid));
             if self.install.as_ref().is_some_and(|i| i.pid == pid) {
                 self.install_news();
@@ -469,6 +494,7 @@ impl Steward {
         sys::hand_over_devices();
         self.net.look();
         self.radio.ask(wifi::Ask::Look);
+        self.sound.send(&ToSound::Look);
         for (name, files) in self.drives.scan() {
             let text = match files.as_slice() {
                 [] => "Something was still being written to it. Put it back in and check the last thing you changed.".to_string(),
@@ -478,6 +504,36 @@ impl Steward {
                 }
             };
             self.log(Level::Trouble, &format!("{name} was pulled out too soon"), &text, true);
+        }
+        self.show(true);
+    }
+
+    fn sound_news(&mut self) {
+        for m in self.sound.news() {
+            match m {
+                FromSound::Who(id) => {
+                    // the desktop's own sounds
+                    let (key, name) = self.apps.who(&id).unwrap_or(("candor".into(), "Candor".into()));
+                    self.sound.send(&ToSound::Program { id, key, name });
+                }
+                FromSound::State(s) => {
+                    self.sound.view = *s;
+                    self.apps.sounding = self.sound.busy();
+                }
+                FromSound::Meters(m) => {
+                    for c in self.clients.iter_mut().filter(|c| c.desktop) {
+                        c.link.send(&FromSteward::Meters(m.clone()));
+                    }
+                }
+                FromSound::Pulled { what, to } => self.note(Entry {
+                    time: clock::now(),
+                    level: Level::Good,
+                    title: format!("{what} came out"),
+                    text: format!("Something was playing, so {} stay quiet until you say otherwise.", candor_core::sound::lower(&to)),
+                    fix: Some(Fix { label: "Play anyway".into(), act: Act::Sound(Ask::PlayAnyway) }),
+                    show: true,
+                }),
+            }
         }
         self.show(true);
     }
@@ -568,6 +624,7 @@ impl Steward {
         self.meter.tick(&self.drives);
         self.apps.tick();
         self.bus.tick(self.apps.any_from_elsewhere());
+        self.sound.tick();
         let mut snap = self.meter.snapshot(self.apps.samples(), self.install.is_some().then(|| "installing itself on a disk".to_string()));
         let (name, bars) = self.wifi.joined().map_or(("", None), |j| (j.1, Some(j.2)));
         (snap.reach, snap.via) = self.net.reach(name);
@@ -609,6 +666,7 @@ impl Steward {
             wifi_address: self.net.wifi_address(),
             reach: self.net.reach("").0,
             brightness: m.brightness,
+            sound: self.sound.view.clone(),
             trying: self.trying,
         }
     }

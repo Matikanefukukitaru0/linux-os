@@ -149,12 +149,19 @@ pub fn ask_init(signal: i32) {
     unsafe { libc::kill(1, signal) };
 }
 
-/// Screens and input devices belong to the person using them.
+/// Screens and input devices belong to the person using them, and sound
+/// devices to the sound server.
 pub fn hand_over_devices() {
     for dir in ["/dev/dri", "/dev/input"] {
         for n in names(dir) {
             chown(&format!("{dir}/{n}"), crate::USER);
         }
+    }
+    // nobody but the sound server gets to these
+    for n in names("/dev/snd") {
+        let p = format!("/dev/snd/{n}");
+        chown(&p, crate::sound::ITS_USER);
+        chmod(&p, 0o600);
     }
 }
 

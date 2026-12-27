@@ -5,7 +5,7 @@
 Candor is a Linux distribution made from scratch: its own desktop, its own system
 service, its own apps and installer, on top of the plain Linux kernel. It uses no
 other distribution's packages. It looks and works like Windows where that helps,
-fits on a 124 MB image (46 MB of that are the makers' files for Wi-Fi cards, and 50 MB
+fits on a 129 MB image (46 MB of that are the makers' files for Wi-Fi cards, and about 53 MB
 libraries for programs you download, half of it for 3D graphics), and uses about 30 MB of
 memory at the desktop.
 
@@ -74,6 +74,24 @@ and what usually helps. A wrong password is called a wrong password.
 Click the network symbol in the taskbar, or press Windows+N. In a terminal, `wifi` does
 the same.
 
+### And sound
+
+"Why do I hear nothing?" is answered like the other questions. Candor follows the sound from the program to your ear and names
+the place where it stops: the program is muted, the volume is at zero, the plug sits in the wrong
+socket, the monitor says that it has no speakers, there is no driver for the sound chip. Where a button can put it right, there is one.
+
+![The sound panel](docs/sound.png)
+
+- **What was that noise?** A list of what made a sound in the last minutes, and when. One click silences the culprit for good.
+- Pull out the headphones, and the music does not blare out of the speakers. It is quiet until you say otherwise.
+- A program that wants to use the **microphone** has to ask first. Until you answer, it hears silence. While something listens, the taskbar shows it.
+- Each program has its own volume, and keeps it.
+
+Click the speaker in the taskbar, use the volume keys, or turn the wheel over it. In a terminal, `sound` does the same.
+**Music** plays MP3, FLAC, Ogg Vorbis, WAV, AIFF and M4A, a folder at a time and without gaps.
+
+![Why there is no sound](docs/silent.png)
+
 ### And a browser
 
 Candor comes without one, which keeps it small. **Get Firefox**, in the Start menu and on the taskbar,
@@ -127,7 +145,7 @@ that disk first. Until then your files are kept in memory only, and gone when yo
 switch off.
 
 Good to know: Windows key opens Start and you can type at once, Windows+arrow
-snaps, Windows+E opens Files, Windows+N shows networks, Windows+W asks why, Alt+Tab switches, Print takes
+snaps, Windows+E opens Files, Windows+N shows networks, the volume keys work, Windows+W asks why, Alt+Tab switches, Print takes
 a screenshot.
 
 ## Build it
@@ -155,15 +173,16 @@ rustup target add x86_64-unknown-linux-musl
 
 This downloads the sources listed in `sources.txt` (about 1.2 GB, half of it firmware), checks them against their
 checksums, and ends with `out/candor.iso`. The first time takes a while, because it builds a compiler
-and about 50 libraries as well. Single steps work too, for example
+and about 55 libraries as well. Single steps work too, for example
 `./build.sh userland image iso`.
 
 ## What it cannot do
 
 This is a first version, and it would be odd for it to hide its limits.
 
-- **No sound yet**, in no program: none in the browser, no app that plays sound or video, no volume control.
-  Kdenlive opens, but refuses to show its preview without sound.
+- **Sound** comes from the sockets and speakers of the PC, from monitors, and from USB. There is no Bluetooth. The built-in speakers and
+  microphones of many laptops made since about 2019 need extra files from their makers, and stay silent; Candor says so. Sound goes to one
+  place at a time, in stereo. The Music app does not play Opus and Windows Media files, and there is no video player yet. Browsers play films.
 - **3D graphics** (OpenGL) come from the graphics chip only on PCs with Intel graphics from about 2007
   on, except for the first Atom netbooks. Everywhere else, AMD and Nvidia included, the processor draws them:
   right, but slowly. Enough for Krita or Telegram, not for most games. There is no Vulkan, which newer games need.

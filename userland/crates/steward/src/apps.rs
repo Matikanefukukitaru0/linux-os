@@ -67,6 +67,8 @@ pub struct Apps {
     bell: Bell,
     last_nap: Instant,
     settings: Settings,
+    /// Those that play something or listen, and must not fall asleep over it.
+    pub sounding: Vec<String>,
 }
 
 /// The running app a process belongs to.
@@ -143,7 +145,7 @@ impl App {
 impl Apps {
     /// Apps that are already running stay ours when the steward is restarted.
     pub fn adopt(bell: Bell) -> Apps {
-        let mut a = Apps { list: Vec::new(), next: 1, bell, last_nap: Instant::now(), settings: crate::users_settings() };
+        let mut a = Apps { list: Vec::new(), next: 1, bell, last_nap: Instant::now(), settings: crate::users_settings(), sounding: Vec::new() };
         for id in names(GROUP) {
             let Some((app, n)) = id.rsplit_once('-') else { continue };
             let Ok(n) = n.parse::<u32>() else { continue };
@@ -236,6 +238,11 @@ impl Apps {
 
     pub fn exists(&self, id: &str) -> bool {
         self.list.iter().any(|a| a.id == id)
+    }
+
+    /// What stays the same about an app every time it is opened, and its name.
+    pub fn who(&self, id: &str) -> Option<(String, String)> {
+        self.list.iter().find(|a| a.id == id).map(|a| (a.file.clone().unwrap_or(a.app.clone()), a.name.clone()))
     }
 
     /// Whether there are any that may be using the message bus.
@@ -381,6 +388,7 @@ impl Apps {
             .list
             .iter()
             .filter(|a| a.run == RunState::Running && !a.front && a.over.is_none() && a.starting.is_none() && !["install", "browser"].contains(&a.app.as_str()))
+            .filter(|a| !self.sounding.contains(&a.id))
             .filter(|a| (!a.visible || urgent) && a.last_front.elapsed() > Duration::from_secs(5))
             // putting something tiny to sleep gains nothing
             .filter(|a| a.memory.saturating_sub(a.packed) > 8 << 20)

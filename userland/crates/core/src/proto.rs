@@ -30,6 +30,9 @@ pub enum Act {
     Open { app: String, args: Vec<String> },
     /// Show the Wi-Fi networks.
     ShowNetworks,
+    /// Something about sound, and the panel for it.
+    Sound(crate::sound::Ask),
+    ShowSound,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -53,6 +56,9 @@ pub enum ToSteward {
     Sleep,
     Brightness(f32),
     Wifi(WifiAsk),
+    Sound(crate::sound::Ask),
+    /// One of the keys for music was pressed.
+    Music(crate::sound::Key),
     /// Open the AppImage that this app has open as this file.
     OpenImage { fd: i32 },
     /// The clock is wrong. Ask the internet for the time.
@@ -74,6 +80,11 @@ pub enum FromSteward {
     /// Put this app's window in front.
     ShowWindow(String),
     ShowNetworks,
+    ShowSound,
+    /// How loud everything is, while somebody wants to know.
+    Meters(crate::sound::Meters),
+    /// For whoever plays music.
+    Music(crate::sound::Key),
     /// The folder where the image is open now, or why it is not.
     Image(Result<String, String>),
 }
@@ -171,6 +182,7 @@ pub struct State {
     pub reach: Reach,
     /// None where the screen's brightness cannot be set.
     pub brightness: Option<f32>,
+    pub sound: crate::sound::Sound,
     /// Running from the stick or disc, with nothing kept after switching off.
     pub trying: bool,
 }

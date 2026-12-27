@@ -276,8 +276,8 @@ impl Worker {
         self.view.radio = radio;
     }
 
-    /// Everything but Wi-Fi is part of the kernel, so a device without a
-    /// driver is either a Wi-Fi card or something we have nothing for.
+    /// Everything but Wi-Fi and sound is part of the kernel, so a device
+    /// without a driver is one of those or something we have nothing for.
     fn load_drivers(&mut self) {
         let mut wanted = vec![];
         // some Broadcom cards are a small bus of their own

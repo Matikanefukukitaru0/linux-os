@@ -12,11 +12,14 @@ pub struct Picture {
 const MOST: usize = 60_000_000;
 
 pub fn load(path: &Path) -> Result<Picture, String> {
-    let data = std::fs::read(path).map_err(|e| format!("The file could not be read: {e}"))?;
+    from_bytes(&std::fs::read(path).map_err(|e| format!("The file could not be read: {e}"))?)
+}
+
+pub fn from_bytes(data: &[u8]) -> Result<Picture, String> {
     if data.starts_with(b"\x89PNG") {
-        png(&data)
+        png(data)
     } else if data.starts_with(&[0xff, 0xd8]) {
-        jpeg(&data)
+        jpeg(data)
     } else {
         Err("Candor can open PNG and JPEG pictures. This is something else.".into())
     }

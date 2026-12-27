@@ -66,6 +66,11 @@ mesa-26.3.3 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025 htt
 
 bash-5.3 0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba https://ftp.gnu.org/gnu/bash/bash-5.3.tar.gz https://ftpmirror.gnu.org/gnu/bash/bash-5.3.tar.gz
 shared-mime-info-2.5.1 ea248ea157b7fa0165f4fe282c84919fa84c3f175553642f229c8f1ab7539128 https://gitlab.freedesktop.org/xdg/shared-mime-info/-/archive/2.5.1/shared-mime-info-2.5.1.tar.gz
+# sound
+pulseaudio-17.0 053794d6671a3e397d849e478a80b82a63cb9d8ca296bd35b73317bb5ceb87b5 https://www.freedesktop.org/software/pulseaudio/releases/pulseaudio-17.0.tar.xz
+alsa-plugins-1.2.12 7bd8a83d304e8e2d86a25895d8dcb0ef0245a8df32e271959cdbdc6af39b66f2 https://www.alsa-project.org/files/pub/plugins/alsa-plugins-1.2.12.tar.bz2
+libsndfile-1.2.2 3799ca9924d3125038880367bf1468e53a1b7e3686a934f098b7e1d286cdb80e https://github.com/libsndfile/libsndfile/releases/download/1.2.2/libsndfile-1.2.2.tar.xz
+ffmpeg-8.1.4 8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz
 
 # Only needed to build those
 cmake-21.1.8.src 85735f20fd8c81ecb0a09abb0c267018475420e93b65050cc5b7634eab744de9 https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/cmake-21.1.8.src.tar.xz

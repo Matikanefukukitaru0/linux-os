@@ -132,6 +132,42 @@ What to know about it:
   internet, a silent router, sign-in pages. For 44 common cards the test checks that their driver is
   found and loads. Whether each card then works, only the card can tell.
 
+## Sound
+
+Programs on Linux usually speak to a sound server called PulseAudio, or to one that pretends to be it. Candor has a server of its
+own (`userland/crates/sound`) that speaks the same language, so programs need not know the difference. Those that speak
+to the sound chip directly, through ALSA, are led to it as well.
+
+Why not take one of the existing ones? Because the questions that Candor answers have to be answered where the sound passes through. Which
+program made that noise, whether it is silent itself or was silenced, whether anything is plugged in: the server knows it, tells the steward, and
+everything else (the panel, `sound`, the Music app) only shows it. It is also small: it is part of Candor's one program, and uses
+less than 3 MB of memory of its own while it plays.
+
+- It runs as a user of its own, and only that user may open the sound devices. So no program can listen to the microphone past
+  the server, and the server cannot read your files. Which program is asking, it finds out from the kernel and not from the program.
+- It asks for its place on the processor ahead of everything else (`SCHED_RR`), and keeps between 24 and 150 ms of sound in hand, as much as the
+  programs allow. If it was late once, it keeps more from then on.
+- When nothing has played for five seconds, it closes the device and sleeps.
+- If the steward has to be started anew, the sound goes on, and the new steward finds the server again.
+- An app that plays or listens is not put to sleep when memory runs low. If the others asleep do not make enough room, the app that wants more is
+  put on hold instead, and says so.
+- Playing 44,100 Hz music alone, the chip is set to 44,100 Hz, and nothing is converted. Otherwise the server converts, with a
+  filter whose errors are at least 72 dB below the loudest sound.
+- The microphone's "no" is not an error. A program that is told "no" often gives up for good or crashes, so it hears silence instead, and can hear you
+  as soon as you allow it.
+- If a device refuses to work, sound goes to the next best one, and the panel says why.
+
+The Music app reads files with [Symphonia](https://github.com/pdeljanov/Symphonia). It hands over four seconds at a time and
+sleeps in between. For programs from elsewhere there is FFmpeg with only the parts for H.264, HEVC and AAC, which is what browsers leave to the system.
+
+What was tried, and what was not: Intel's HD Audio and a USB device as QEMU pretends them, and the kernel's loopback device for
+the microphone. The tests record what the chip is told to play and check its pitch, its strength and that there
+are no gaps. How real chips, sockets and speakers behave, only a real PC can tell.
+
+Not there: Bluetooth, the firmware for the digital signal processors in newer laptops, JACK and PipeWire programs, more than two speakers,
+an output for each program, and recording what the PC plays. The play, pause and skip keys of a keyboard reach the Music app, but not a
+browser or other programs.
+
 ## Programs from elsewhere
 
 - What a file is, is read from its contents and not from its name (`core/src/program.rs`): which
@@ -192,7 +228,7 @@ Which ones, was decided by counting: `tools/library-survey.py` went through the 
 popular programs (browsers, editors, chat, games, graphics) and listed what they expect
 from the system and do not bring along. What several of them want is there: glibc and the C++ runtime,
 GLib, GTK 3 with what it draws and writes with, the X11 and Wayland client libraries,
-fonts, NSS, CUPS, ALSA and udev as libraries, D-Bus, and a few small ones. With them come some
+fonts, NSS, CUPS, ALSA, PulseAudio and udev as libraries, the parts of FFmpeg that browsers need for films, D-Bus, and a few small ones. With them come some
 things that programs look for: certificates (Mozilla's list), time zones, text encodings,
 the fonts, a list of file types, a keyboard, and Bash for their start scripts.
 
@@ -200,19 +236,20 @@ the fonts, a list of file types, a keyboard, and Bash for their start scripts.
 builds first, so nothing is taken from the system that you build on. Candor's own apps use none of it. The
 libraries take room on the disk, but no memory until a program asks for them.
 
-Not there on purpose, for now: Vulkan, a sound server, X11 itself, and libraries for 32-bit programs.
+Not there on purpose, for now: Vulkan, X11 itself, and libraries for 32-bit programs.
 
 What that comes to, tried with the makers' own downloads in the emulator:
 
 | Program | Result |
 |---|---|
-| Firefox, Visual Studio Code, Inkscape | work |
+| Firefox | works, with sound, the microphone, and films in H.264 with AAC |
+| Visual Studio Code, Inkscape | work |
 | Google Chrome for Testing | works, also with a web page; the usual Chrome only comes as .deb or .rpm |
 | Deno | works |
 | GIMP | works; its first start is long, because it asks each of its plug-ins once |
 | Krita, Telegram, Sublime Text, Blender | work, with 3D graphics; Blender was only tried with a graphics chip |
 | Zed | works; it warns when the processor draws |
-| Kdenlive | opens, but its preview insists on a sound server |
+| Kdenlive | works: takes in a film and plays it, with sound; its first start is long |
 
 ### 3D graphics
 
@@ -247,7 +284,8 @@ In QEMU without hardware help (a slow, emulated PC), by `tests/run.py`:
 
 | What | Result |
 |---|---|
-| Image | 124 MB, of which 46 MB firmware and 6 MB drivers for Wi-Fi, and 50 MB shared libraries and what belongs to them, half of it for 3D graphics |
+| Image | 129 MB, of which 46 MB firmware and 6 MB drivers for Wi-Fi, and about 53 MB shared libraries and what belongs to them, half of it for 3D graphics. Sound made it 5 MB larger, with its drivers and film formats |
+| Playing an MP3 | 2.7 MB of memory for the sound server, 1.7 MB for the Music app, 25 wake-ups a second for both; no gap in the sound while three programs take all the processor they can get and the steward is killed |
 | Drawing 3D pictures with the processor, 1366 × 768, two see-through layers (on a server's processor, not in the emulator) | about 150 a second |
 | Memory in use at the desktop, on a PC with 256 MB | 26 to 32 MB |
 | From switching on to the desktop, installed on a disk | 9 to 10 s (BIOS), 13 to 15 s (UEFI) |

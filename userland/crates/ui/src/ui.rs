@@ -466,6 +466,53 @@ impl<'a> Ui<'a> {
         changed
     }
 
+    /// From 0 to 100. Returns true if it was moved. `level` is how far
+    /// something reaches right now, 0 to 1.
+    pub fn slider(&mut self, r: Rect, name: &str, value: &mut u8, level: f32, lively: bool) -> bool {
+        let id = id_of((name, "slider"));
+        let h = self.press(id, r);
+        let track = rect(r.x + 9, r.y + r.h / 2 - 3, (r.w - 18).max(1), 6);
+        let there = ((self.mouse.0 - track.x) * 100 / track.w).clamp(0, 100);
+        let held = self.mem.active == id;
+        let old = *value as i32;
+        let new = match &self.ev {
+            Some(Ev::Down { button: Button::Left, .. }) if h.hover => there,
+            Some(Ev::Move) if held => there,
+            Some(Ev::Scroll(d)) if h.hover => old - (d.abs() * 5.0 / 3.0).ceil() as i32 * d.signum() as i32,
+            Some(Ev::Key(k)) if self.mem.focus == id => match k.key {
+                Key::Right | Key::Up => old + 5,
+                Key::Left | Key::Down => old - 5,
+                Key::Home => 0,
+                Key::End => 100,
+                _ => old,
+            },
+            _ => old,
+        };
+        let new = new.clamp(0, 100);
+        *value = new as u8;
+        if new != old || matches!(self.ev, Some(Ev::Scroll(_))) && h.hover {
+            self.ev = None;
+        }
+        let th = self.th;
+        self.cv.round_rect(track, 3, th.press);
+        let at = |v: f32| (track.w as f32 * v) as i32;
+        // while it is held, the hand is right and the news is late
+        let shown = if held && self.drawing { there } else { new } as f32 / 100.0;
+        let color = if lively { th.accent } else { th.dim };
+        if shown > 0.0 {
+            self.cv.round_rect(rect(track.x, track.y, at(shown).max(6), 6), 3, crate::canvas::scale(color, 110));
+        }
+        let reach = level.min(shown);
+        if reach > 0.0 {
+            self.cv.round_rect(rect(track.x, track.y, at(reach).max(6), 6), 3, color);
+        }
+        let d = if h.hover || held { 18 } else { 16 };
+        let knob = rect(track.x + at(shown) - d / 2, r.y + r.h / 2 - d / 2, d, d);
+        self.cv.round_rect(knob, d / 2, color);
+        self.focus_ring(id, knob, d / 2);
+        new != old
+    }
+
     pub fn progress(&mut self, r: Rect, done: f32) {
         self.cv.round_rect(r, r.h / 2, self.th.press);
         let w = (r.w as f32 * done.clamp(0.0, 1.0)) as i32;

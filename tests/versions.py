@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from vm import OUT, TOP
 from web import Web
 
-HOST = "updates.example.org"
+HOST, STORE = "updates.example.org", "store.example.net"
 GOOD, NO_START, NO_DESKTOP = "1.1", "1.2", "1.3"
 CHANGES = ["Windows open a little faster.", "The calculator knows percent."]
 
@@ -92,17 +92,22 @@ def sign(key, path):
 
 
 class Releases(Web):
-    """The place where new versions are."""
+    """The place where new versions are. Like GitHub, it leads from the newest version to its
+    number, and from there to another server, each time anew."""
 
     def __init__(self, d, iso):
         self.all, self.newest = folder(iso), None
         # what differs from what was made
         self.instead = {}
-        super().__init__(d, [HOST])
+        super().__init__(d, [HOST, STORE])
 
     def answer(self, path):
-        _, where, name = path.split("/")
-        v = self.newest if where == "newest" else where.removeprefix("v")
+        _, where, name = path.partition("?")[0].split("/")
+        if where == "newest":
+            return f"https://{HOST}/v{self.newest}/{name}"
+        if where.startswith("v"):
+            return f"https://{STORE}/{where[1:]}/{name}?for=a%20while"
+        v = where
         if f"{v}/{name}" in self.instead:
             return self.instead[f"{v}/{name}"], True
         try:
@@ -110,6 +115,10 @@ class Releases(Web):
                 return f.read(), name not in ("candor.update", "blocks")
         except OSError:
             return None
+
+    def came_for(self):
+        """The files of a version that were asked for, other than what is said about it."""
+        return [a for a in self.asked if a[0] == STORE and "/candor.update" not in a[1]]
 
     def attach(self, v):
         """The installed Candor believes in this place, as the later ones do by themselves."""

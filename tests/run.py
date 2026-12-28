@@ -2146,7 +2146,7 @@ def updates():
         shot(v, "updates-first")
         assert "signature is not that of Candor's makers" in v.sh("update now")
         shot(v, "updates-stranger")
-        assert not any("/v" in a[1] for a in web.asked), web.asked
+        assert web.asked and not web.came_for(), web.asked
         web.instead.clear()
 
         # the real one, over a slow connection that breaks twice
@@ -2203,7 +2203,7 @@ def updates():
         v.click(283, 166)
         assert wait(lambda: web.asked and stage(v)[0] != "Looking", 30), updates_of(v)
         time.sleep(3)
-        assert stage(v)[0] == "Nothing" and not any("/v" in a[1] for a in web.asked), (updates_of(v), web.asked)
+        assert stage(v)[0] == "Nothing" and not web.came_for(), (updates_of(v), web.asked)
         assert f"Candor {versions.GOOD} is still here, and you went back from it" in v.sh("update"), v.sh("update")
         shot(v, "updates-left")
 
@@ -2251,8 +2251,18 @@ def fails(name, **k):
         # one gives up in the kernel, twice; the other sees for itself that it is hopeless
         what, often = (b"Rebooting in 10 seconds", 2) if name == versions.NO_START else (b"reboot: Restarting system", 2)
         was = log().count(what)
-        # the PC stands still if nobody listens to what it says
-        assert wait(lambda: v.forget() or log().count(what) == was + often, 120), log()[-3000:]
+        ends, seen = lambda: log().count(b"Restarting system") + log().count(b"Rebooting in 10 seconds"), 0
+
+        def done():
+            nonlocal seen
+            # the PC stands still if nobody listens to what it says
+            v.forget()
+            if ends() > seen:
+                seen = ends()
+                v.unlearn()
+            return log().count(what) == was + often
+
+        assert wait(done, 120), log()[-3000:]
         v.back()
         assert updates_of(v)["now"]["name"] == old
         print(f"{old} is back after {time.time() - t:.0f} s")

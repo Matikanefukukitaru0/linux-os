@@ -37,6 +37,11 @@ class Web:
                 a = me.answer(self.path)
                 if a is None:
                     return self.send_error(404)
+                if isinstance(a, str):
+                    self.send_response(302)
+                    self.send_header("Location", a)
+                    self.send_header("Content-Length", "0")
+                    return self.end_headers()
                 data, large = a
                 start, end = 0, len(data)
                 if r := re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers["Range"] or ""):
@@ -76,7 +81,7 @@ class Web:
         self.net = f",guestfwd=tcp:10.0.2.100:443-cmd:{sys.executable} -I {os.path.abspath(__file__)} {self.http.server_address[1]}"
 
     def answer(self, path):
-        """What is there, and whether it is a large file; or None."""
+        """What is there, and whether it is a large file; or the address where it is; or None."""
 
     def lead(self, v):
         """The names of these servers lead here."""

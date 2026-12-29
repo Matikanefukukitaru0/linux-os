@@ -350,8 +350,9 @@ release() {
 	python3 -I tools/release.py make "$r" "$from/version.json" "$r"/{linux,start.img,system.img,menu.cfg}
 }
 
-# One archive with this repository and the makers' archives where build.sh looks for them. Only the
-# firmware is missing, which has no source, apart from the one kind whose source is put in here.
+# This repository, and the makers' archives where build.sh looks for them. Only the firmware is
+# missing, which has no source, apart from the one kind whose source is put in here. It comes in
+# parts that every way of sending can carry, and that all unpack into the same folder.
 sources() {
 	local version name sum urls f at list=$OUT/sources; version=$(python3 -Ic 'import json, sys; print(json.loads(sys.argv[1])["name"])' "$(python3 -I tools/release.py version CHANGES.md)")
 	git diff --quiet HEAD || { echo "Commit your changes first, so that the source is that of the version." >&2; return 1; }
@@ -365,8 +366,18 @@ sources() {
 			*) get "$name" "$sum" $urls; ln "$f" "$list/$at/out/downloads/" ;;
 		esac
 	done < sources.txt
-	tar cf "$OUT/release/$at.tar" -C "$list" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" "$at"
-	rm -rf "$list"; ls -l "$OUT/release/$at.tar"
+	rm -f "$OUT/release/$at"*.tar
+	local part=1 room=$((450 * 1000 * 1000)) all=0 size
+	( cd "$list"; export LC_ALL=C; find "$at" ! -type d ! -path "$at/out/*" -printf '%s %p\n' | sort -k2; find "$at/out" -type f -printf '%s %p\n' | sort -k2 ) > "$list/all"
+	while read -r size f; do
+		all=$((all + size))
+		if [ $all -gt $room ]; then part=$((part + 1)) all=$size; fi
+		echo "$f" >> "$list/$part"
+	done < "$list/all"
+	for f in $(seq $part); do
+		tar cf "$OUT/release/$at-$f.tar" -C "$list" --files-from="$list/$f" --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH"
+	done
+	rm -rf "$list"; ls -l "$OUT/release/$at"*
 }
 
 seal() {

@@ -301,7 +301,7 @@ Put the `candor.txt.sig` that this makes next to it. The last step checks it:
 ./build.sh seal
 ```
 
-Most of what is in Candor comes with a licence that asks to hand out its source code along with it. This puts all of it into one file, next to the rest:
+Most of what is in Candor comes with a licence that asks to hand out its source code along with it. This puts all of it next to the rest, in parts that unpack into the same folder:
 
 ```bash
 ./build.sh sources

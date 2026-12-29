@@ -102,7 +102,7 @@ enum News {
 
 /// The clock may be the only thing that is wrong. Ask for the right time, and
 /// see whether it came.
-fn clock_was_set(stop: &AtomicBool) -> bool {
+pub fn clock_was_set(stop: &AtomicBool) -> bool {
     let Ok(mut l) = Link::connect() else { return false };
     l.send(&ToSteward::SetClock);
     let (wall, begin) = (SystemTime::now(), Instant::now());
@@ -336,18 +336,22 @@ impl Browser {
         self.state.apps.iter().any(|a| a.file.as_deref().is_some_and(|f| file == std::path::Path::new(f)))
     }
 
-    /// What stands in the way of being online, if anything does.
     fn offline(&self) -> Option<String> {
-        if self.state.reach == Reach::Online || self.link.is_none() {
-            return None;
-        }
-        let via = self.state.wifi.joined().map_or("your network".into(), |j| format!("“{}”", j.1));
-        Some(match self.state.reach.words(&via) {
-            Some((title, _)) => format!("{title}."),
-            None if matches!(self.state.cable, Network::Connected { .. }) || self.state.wifi_address.is_some() => return None, // still looking
-            None => "This PC is not connected to the internet yet.".into(),
-        })
+        offline(&self.state, self.link.is_some())
     }
+}
+
+/// What stands in the way of being online, if anything does.
+pub fn offline(s: &State, linked: bool) -> Option<String> {
+    if s.reach == Reach::Online || !linked {
+        return None;
+    }
+    let via = s.wifi.joined().map_or("your network".into(), |j| format!("“{}”", j.1));
+    Some(match s.reach.words(&via) {
+        Some((title, _)) => format!("{title}."),
+        None if matches!(s.cable, Network::Connected { .. }) || s.wifi_address.is_some() => return None, // still looking
+        None => "This PC is not connected to the internet yet.".into(),
+    })
 }
 
 impl Drop for Browser {

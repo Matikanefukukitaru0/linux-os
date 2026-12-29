@@ -9,12 +9,13 @@
 
 Each test runs in a process of its own and takes about a minute at most, even
 without hardware help. Needs qemu-system-x86, qemu-system-gui,
-qemu-system-modules-opengl, xvfb, imagemagick, ovmf, dosfstools, exfatprogs, mtools,
+qemu-system-modules-opengl, xvfb, imagemagick, gcc-mingw-w64, ovmf, dosfstools, exfatprogs, mtools,
 e2fsprogs and python3-cryptography."""
 import array, glob, json, math, os, re, shutil, struct, subprocess, sys, tempfile, time, wave, zipfile, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import versions
+from github import GitHub
 from mozilla import VERSION, Mozilla
 from vm import OUT, TOP, VM
 
@@ -371,7 +372,7 @@ def programs_run():
 
         # and those that cannot run
         words = v.sh(f"cd {home}; what *")
-        for w in ("setup.exe: Windows program, 64-bit, cannot run here", "hello-arm: Linux program for other processors, cannot run here",
+        for w in ("setup.exe: Windows program, 64-bit, runs here once you have Wine", "hello-arm: Linux program for other processors, cannot run here",
                   "thing.py: Python script, cannot run here", "deploy: Bash script, runs here", "ask.sh: script, runs here", "small: Linux program, 32-bit, runs here"):
             assert w in words, f"{w}\n{words}"
         for name in ("setup.exe", "thing.py", "deploy"):
@@ -1096,14 +1097,14 @@ def seconds_heard(name):
 class Sounding:
     """A PC with a sound chip and a USB socket for another one, whose sound is written down."""
 
-    def __init__(self, files, chip="hda-duplex", extra=(), **k):
+    def __init__(self, files, chip="hda-duplex", extra=(), chip3d=False, **k):
         """`files` puts what the PC shall find on a disk into a folder."""
         d = f"{WORK}/songs"
         os.makedirs(d)
         files(d)
         subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", d, f"{d}.img", "24M"], check=True)
         out = lambda n: ["-audiodev", f"wav,id={n},path={WORK}/{n}.wav,out.frequency=48000"]
-        self.v = v = start(disks=[f"{d}.img"], extra=[*out("chip"), *out("usb"), "-device", "intel-hda", "-device", f"{chip},audiodev=chip", *extra], **k)
+        self.v = v = start(disks=[f"{d}.img"], extra=[*out("chip"), *out("usb"), "-device", "intel-hda", "-device", f"{chip},audiodev=chip", *extra], chip=chip3d, **k)
         v.sh("mkdir -p /run/songs; mount -o ro /dev/sda /run/songs")
 
     def __enter__(self):
@@ -1216,6 +1217,309 @@ def sound_plays():
         assert heard("chip", was), "it stays silent"
         noises = v.sh("sound noises")
         assert "Music" in noises, noises
+
+
+# ---- programs for Windows ----
+
+def for_windows(img=True):
+    """Windows programs on a stick, and Wine beside them."""
+    d, source = f"{WORK}/windows", f"{os.path.dirname(os.path.abspath(__file__))}/windows.c"
+    os.mkdir(d)
+    libs = ["-lole32", "-luuid", "-ld3d9", "-lwinmm"]
+    build = lambda bits, name, *more: subprocess.run([f"{'x86_64' if bits == 64 else 'i686'}-w64-mingw32-gcc", "-w", "-O1", "-s", "-mwindows", "-o", f"{d}/{name}", source, *more, *libs], check=True)
+    build(64, "fox.exe")
+    build(32, "setup.exe")
+    build(64, "missing.exe", "-DGONE", library(d))
+    for name in ("crash", "game"):
+        shutil.copy(f"{d}/fox.exe", f"{d}/{name}.exe")
+    with open(f"{WORK}/ask.c", "w") as f:
+        f.write('#include <stdio.h>\nint main() { char s[99]; printf("What is your name? "); fflush(stdout); scanf("%s", s); printf("Hello, %s\\n", s); return 7; }')
+    subprocess.run(["x86_64-w64-mingw32-gcc", "-w", "-s", "-o", f"{d}/ask.exe", f"{WORK}/ask.c"], check=True)
+    # the header of one that was made with .NET is all that matters here
+    with open(f"{d}/fox.exe", "rb") as f:
+        b = bytearray(f.read())
+    at = struct.unpack_from("<I", b, 0x3C)[0] + 24 + 112 + 14 * 8
+    struct.pack_into("<II", b, at, 0x2000, 72)
+    with open(f"{d}/net.exe", "wb") as f:
+        f.write(b)
+    with open(f"{d}/old.exe", "wb") as f:
+        f.write(from_1992())
+    if img:
+        os.symlink(f"{OUT}/windows.img", f"{d}/windows.img")
+    f = stick("stick")
+    subprocess.run(["mcopy", "-i", f, *glob.glob(f"{d}/*.*"), "::"], check=True)
+    return f
+
+
+def from_1992():
+    """A program for Windows 3.1, put together by hand as no compiler here makes them: it says hello, and ends."""
+    code, calls = bytearray(), []
+
+    def call(module, number):
+        code.extend(b"\x9a\xff\xff\0\0")
+        calls.append(struct.pack("<BBHHH", 3, 1, len(code) - 4, module, number))
+
+    call(1, 91)                                    # InitTask, which leaves the instance in di
+    code += b"\x31\xc0\x50"
+    call(1, 30)                                    # WaitEvent(0)
+    code += b"\x57"
+    call(2, 5)                                     # InitApp(instance)
+    data = bytes(16) + b"Hello from 1992\0Old fox\0"
+    code += b"\x6a\0\x1e\x68" + struct.pack("<H", 16) + b"\x1e\x68" + struct.pack("<H", 32) + b"\x6a\0"
+    call(2, 1)                                     # MessageBox(0, …, …, 0)
+    code += b"\xb8\0\x4c\xcd\x21"
+    names = b"\3OLD\0\0\0"
+    modules = struct.pack("<HH", 1, 8)
+    imported = b"\0\6KERNEL\4USER"
+    at_segments, at_names = 64, 64 + 16
+    at_modules = at_names + len(names)
+    at_imported = at_modules + len(modules)
+    at_entries = at_imported + len(imported)
+    segments = struct.pack("<8H", 0x20, len(code), 0x0150, len(code), 0x30, len(data), 0x0051, len(data))
+    head = struct.pack("<2sBBHHIHHHHHHHHHHHHHHHHIHHHBBHHHH", b"NE", 5, 10, at_entries, 2, 0, 0x0302, 2, 4096, 8192, 0, 1, 0, 2, 2, 2, 0,
+                       at_segments, at_names, at_names, at_modules, at_imported, 0, 0, 4, 0, 2, 0, 0, 0, 0, 0x030A)
+    b = bytearray(b"MZ" + bytes(22) + b"\x40\0" + bytes(34) + struct.pack("<I", 0x80))
+    b = b.ljust(0x80, b"\0") + head + segments + names + modules + imported + bytes(2)
+    b = b.ljust(0x200, b"\0") + code + struct.pack("<H", len(calls)) + b"".join(calls)
+    return b.ljust(0x300, b"\0") + data
+
+
+def library(d):
+    """What leads a program to a DLL that is nowhere."""
+    with open(f"{WORK}/gone.c", "w") as f:
+        f.write("__declspec(dllexport) void gone(void) {}")
+    subprocess.run(["x86_64-w64-mingw32-gcc", "-shared", "-o", f"{WORK}/gone.dll", f"{WORK}/gone.c", f"-Wl,--out-implib,{WORK}/libgone.a"], check=True)
+    return f"{WORK}/libgone.a"
+
+
+WINE = "/home/you/Programs/Windows"
+
+
+class Windows:
+    """A PC that has got Wine already, with Windows programs in Downloads."""
+
+    def __init__(self, v, seeded=True):
+        self.v = v
+        plug(v, "s", for_windows(seeded))
+        v.sh("cp /media/HOLIDAY/*.exe /home/you/Downloads/; chown 1000:1000 /home/you/Downloads/*")
+        if seeded:
+            v.sh(f"mkdir -p {WINE}; cp /media/HOLIDAY/windows.img /usr/share/candor/windows.json {WINE}/; chown -R 1000:1000 /home/you/Programs")
+
+    def notes(self):
+        return self.v.sh("cat /home/you/Documents/fox.txt 2>/dev/null").replace("\r", "").split("\n")
+
+    def open(self, name, seconds=100):
+        """Open one, agree, and wait for its window."""
+        self.v.sh(f"open /home/you/Downloads/{name}")
+        assert wait(lambda: self.app(name, "open"), 8), name
+        time.sleep(1.2)
+        self.v.keys("ret")
+        time.sleep(1)
+        return self.window(name, seconds)
+
+    def app(self, name, what="id"):
+        return next((a[what] for a in self.v.state()["apps"] if a["name"] == name), None)
+
+    def window(self, name, seconds=100):
+        assert wait(lambda: self.app(name, "open") and self.app(name, "front"), seconds), (name, self.v.state()["apps"], self.v.sh("tail -n 20 /run/log/apps/*"))
+        time.sleep(1.5)
+
+    def place(self):
+        """Where the last one that said so has its contents."""
+        at = [m for m in (re.match(r"at (\d+),(\d+)$", n) for n in self.notes()) if m]
+        return tuple(map(int, at[-1].groups())) if at else None
+
+    def installed(self):
+        return self.v.sh(f"cat {WINE}/installed.txt")
+
+
+@test
+def windows_fetched():
+    """Wine comes with one click when it is first needed, and is thrown away if it is not what it should be."""
+    with open(f"{OUT}/windows.img", "rb") as f:
+        good = f.read()
+    hub = GitHub(WORK, good[:50_000_000] + b"?" + good[50_000_001:])
+    with start(memory=1536, net=hub.net) as v:
+        w = Windows(v, False)
+        words = v.sh("cd /home/you/Downloads; what fox.exe setup.exe net.exe")
+        assert "fox.exe: Windows program, 64-bit" in words and "setup.exe: Windows program, 32-bit" in words, words
+        v.sh("open /home/you/Downloads/fox.exe")
+        assert wait(lambda: w.app("fox.exe", "open"), 8)
+        time.sleep(1.2)
+        v.keys("ret")
+        assert wait(lambda: v.app("windows"), 8), "nobody offers to get Wine"
+        time.sleep(1.5)
+        shot(v, "windows-offer")
+
+        # there is no way to it yet
+        here = lambda: v.sh(f"ls -A {WINE} 2>/dev/null").split()
+        v.keys("ret")
+        time.sleep(3)
+        assert not here(), here()
+        hub.lead(v)
+        hub.vouch(v)
+        # one byte is wrong
+        hub.pace = 20_000_000
+        v.keys("ret")
+        time.sleep(3)
+        shot(v, "windows-fetching")
+        hub.pace = 0
+        assert wait(lambda: hub.sent >= len(good) and not here(), 40), (hub.sent, here())
+        time.sleep(1)
+        shot(v, "windows-damaged")
+        # and now it is right
+        hub.data = good
+        v.keys("ret")
+        assert wait(lambda: "installed.txt" in here(), 100), here()
+        time.sleep(2)
+        shot(v, "windows-ready")
+        v.keys("ret")
+        w.window("fox.exe")
+        assert w.notes()[0] == "Z:\\home\\you\\Downloads ", w.notes()
+        assert [f for f in here() if f.startswith(".") and f != ".update-timestamp"] == []
+
+
+@test
+def windows_programs():
+    """A Windows installer runs, what it installs is in the Start menu, works, and goes again without a trace."""
+    with start(memory=1536) as v:
+        w = Windows(v)
+        w.open("fox.exe")
+        x, y = w.place()
+        shot(v, "windows-fox")
+        assert x > 60 and y > 60, "it is stuck in the corner"
+        assert v.pixel(x + 300, y + 100) == 0xC82814, hex(v.pixel(x + 300, y + 100))
+
+        # its keys, and what was copied in a program of Candor's, by a click from there
+        v.open("notepad")
+        v.type("from candor")
+        v.keys("ctrl", "a")
+        v.keys("ctrl", "c")
+        v.keys("meta_l", "right")
+        time.sleep(1)
+        assert not w.app("fox.exe", "front")
+        v.click(x + 60, y + 33)
+        time.sleep(0.5)
+        assert w.app("fox.exe", "front")
+        v.keys("ctrl", "v")
+        v.type(" and me")
+        time.sleep(0.5)
+        v.keys("alt", "tab")
+        time.sleep(0.8)
+        # one click both brings it to the front and presses the button
+        assert not w.app("fox.exe", "front")
+        v.click(x + 60, y + 76)
+        assert wait(lambda: "pressed: from candor and me" in w.notes(), 6), w.notes()
+        shot(v, "windows-pressed")
+        # what it opens goes to Candor's own apps
+        for what, app in (("Z:\\home\\you\\Documents\\fox.txt", "notepad"), ("Z:\\home\\you\\Music", "files")):
+            v.click(x + 60, y + 33)
+            v.keys("home")
+            v.keys("shift", "end")
+            v.type(what)
+            v.click(x + 60, y + 76)
+            mine = lambda: re.search(f"{app} /home/you/{what[12:]}$".replace("\\", "/"), v.sh("ps -o args"), re.M)
+            assert wait(mine, 20), (what, w.notes(), v.sh("ps -o args"))
+            time.sleep(1)
+            shot(v, f"windows-opens-{app}")
+            v.keys("alt", "f4")
+            assert wait(lambda: not mine(), 8), app
+            v.click(x + 200, y - 15)
+            assert wait(lambda: w.app("fox.exe", "front"), 5), app
+        v.keys("alt", "f4")
+        assert wait(lambda: not w.app("fox.exe"), 10), "it does not end"
+
+        # an installer with 32 bits, which has no window
+        v.sh("open /home/you/Downloads/setup.exe")
+        assert wait(lambda: w.app("setup.exe", "open"), 8)
+        time.sleep(1.2)
+        v.keys("ret")
+        assert wait(lambda: "Fox Editor\t7.1\tThe Foxes" in w.installed(), 40), (w.installed(), w.notes())
+        time.sleep(2)
+        shot(v, "windows-installed")
+        v.keys("esc")
+        assert wait(lambda: not w.app("setup.exe"), 5)
+        v.keys("meta_l")
+        time.sleep(0.8)
+        v.type("fox ed")
+        time.sleep(0.8)
+        shot(v, "windows-start")
+        v.keys("ret")
+        w.window("Fox Editor", 40)
+        assert 'C:\\Program Files\\Fox Editor "a letter" /new' in w.notes(), w.notes()
+        shot(v, "windows-editor")
+
+        # nobody takes Wine away from under it
+        v.open("windows")
+        v.keys("meta_l", "left")
+        time.sleep(1)
+        shot(v, "windows-list")
+        v.sh("pkill -f 'fox.exe'")
+        assert wait(lambda: not w.app("Fox Editor"), 10)
+        v.click(615, 155)
+        time.sleep(1)
+        shot(v, "windows-remove")
+        v.click(615, 677)
+        assert wait(lambda: "Fox" not in w.installed(), 30), w.installed()
+        assert not v.sh(f"find {WINE}/drive_c -name 'Fox Editor.lnk'")
+        time.sleep(2)
+
+        # and all of it
+        v.click(85, 677)
+        time.sleep(1)
+        shot(v, "windows-remove-all")
+        v.click(615, 677)
+        assert wait(lambda: v.sh("ls -A /home/you/Programs") == "", 20), v.sh("ls -lA /home/you/Programs")
+        assert wait(lambda: not v.sh("pidof wineserver Xwayland"), 15), v.sh("ps")
+        assert "stopped working" not in v.sh("why diary"), v.sh("why diary")
+        time.sleep(1)
+        shot(v, "windows-removed")
+
+
+@test
+def windows_truths():
+    """Windows programs that only write, that crash, lack a file, need .NET or are ancient: Candor says what is the matter."""
+    with start(memory=1536) as v:
+        w = Windows(v)
+        w.open("ask.exe")
+        time.sleep(3)
+        v.type("Sam")
+        v.keys("ret")
+        time.sleep(3)
+        shot(v, "windows-ask")
+        v.keys("esc")
+        assert wait(lambda: not w.app("ask.exe"), 5)
+        for name in ("crash.exe", "missing.exe"):
+            w.open(name, 40)
+            shot(v, f"windows-{name}")
+            v.keys("esc")
+            assert wait(lambda: not w.app(name), 5)
+        # Windows itself has not run these since it has 64 bits
+        w.open("old.exe", 40)
+        shot(v, "windows-old")
+        v.keys("ret")
+        assert wait(lambda: not w.app("old.exe"), 15), v.sh("ps")
+        v.sh("open /home/you/Downloads/net.exe")
+        time.sleep(2)
+        v.keys("ret")
+        assert wait(lambda: v.app("windows"), 8), "nobody offers to get .NET"
+        time.sleep(1)
+        shot(v, "windows-net")
+
+
+@test
+def windows_games():
+    """A Windows game draws with Direct3D, and is heard."""
+    with Sounding(lambda d: None, memory=1536, chip3d=True) as v:
+        w = Windows(v)
+        w.open("game.exe")
+        assert wait(lambda: "20 pictures" in w.notes(), 40), w.notes()
+        print(next(n for n in w.notes() if n.startswith("drawn by")))
+        x, y = w.place()
+        assert v.pixel(x + 100, y + 150) == 0x336699, hex(v.pixel(x + 100, y + 150))
+        shot(v, "windows-game")
+        # a processor that is made up of programs does not get everything done in time
+        assert wait(lambda: any(300 < p[2] < 450 and p[1] > 2.5 for p in heard("chip")), 15), heard("chip")
 
 
 ASKS = r"""

@@ -6,9 +6,11 @@
 #   ./build.sh userland image iso       only these steps
 #
 # Steps: fetch kernel musl busybox e2fsprogs grub wifi glibc gcc libraries userland image iso
+#        windows (what runs Windows programs, a file of its own: out/windows.img)
 #        testtools (what tests/run.py needs for the Wi-Fi tests, not in the image)
 #        key (once: new images believe what this key signs; CANDOR_KEY=file.pub ./build.sh key)
 #        release (puts what image and iso made into out/release, with candor.txt to sign)
+#        sources (puts the source code of all that is in there next to it, as the licences ask)
 #        seal (puts the signature candor.txt.sig to it, and checks it)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
@@ -21,20 +23,26 @@ CMDLINE=${CANDOR_CMDLINE:-}
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1766600000}
 mkdir -p "$SRC" "$DL" "$PRE" "$OUT/logs"
 . tools/libraries.sh
+. tools/windows.sh
+
+# Sees to it that one of the archives is there, and calls it $f.
+get() {
+	local name=$1 sum=$2 url; shift 2
+	for url in "$@"; do
+		f=$DL/${url##*/}
+		[ -e "$f" ] || curl -fsSL --retry 3 --connect-timeout 20 -o "$f.part" "$url" && mv -f "$f.part" "$f" 2>/dev/null || true
+		if [ -e "$f" ] && echo "$sum  $f" | sha256sum -c --status; then return; fi
+		rm -f "$f"
+	done
+	echo "Could not get $name, or it is not the file it should be." >&2; return 1
+}
 
 fetch() {
-	local name sum urls url
+	local name sum urls f
 	while read -r name sum urls; do
 		case "$name" in ''|'#'*) continue ;; esac
 		[ -e "$SRC/$name/.ready" ] && continue
-		local ok=
-		for url in $urls; do
-			local f=$DL/${url##*/}
-			[ -e "$f" ] || curl -fsSL --retry 3 --connect-timeout 20 -o "$f.part" "$url" && mv -f "$f.part" "$f" 2>/dev/null || true
-			if [ -e "$f" ] && echo "$sum  $f" | sha256sum -c --status; then ok=1; break; fi
-			rm -f "$f"
-		done
-		[ "$ok" ] || { echo "Could not get $name, or it is not the file it should be." >&2; return 1; }
+		get "$name" "$sum" $urls
 		rm -rf "${SRC:?}/$name"
 		tar xf "$f" -C "$SRC"
 		if [ -d "$TOP/patches/$name" ]; then
@@ -248,7 +256,7 @@ image() {
 	cp image/grub.cfg "$b/grub.cfg"
 	sed "s|@CMDLINE@|quiet loglevel=3 $CMDLINE|" image/menu.cfg > "$b/menu.cfg"
 	python3 -I tools/release.py version CHANGES.md > "$r/usr/share/candor/version.json"
-	cp image/updates.json "$r/usr/share/candor/updates.json"
+	cp image/updates.json image/windows.json "$r/usr/share/candor/"
 	local v; v=$(python3 -I -c 'import json, sys; print(json.load(sys.stdin)["name"])' < "$r/usr/share/candor/version.json")
 	printf 'NAME="Candor"\nID=candor\nPRETTY_NAME="Candor %s"\nVERSION_ID=%s\n' "$v" "$v" > "$r/etc/os-release"
 
@@ -334,7 +342,31 @@ release() {
 	grep -q '"[0-9a-f]\{64\}"' image/updates.json || { echo "The image trusts no key yet, so no PC would take this version. See “New versions” in README.md." >&2; return 1; }
 	rm -rf "$r"; mkdir -p "$r"
 	cp "$OUT/linux" "$OUT/medium/candor/start.img" "$OUT/medium/candor/system.img" "$OUT/menu.cfg" "$OUT/candor.iso" "$r/"
+	# Wine is not part of a version, but PCs look for it beside the first one that knows it
+	if grep -q "/v$(python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1]))["name"])' "$from/version.json")/" image/windows.json; then
+		python3 -I tools/release.py check "$OUT/windows.img" "$from/windows.json"
+		cp "$OUT/windows.img" "$r/"
+	fi
 	python3 -I tools/release.py make "$r" "$from/version.json" "$r"/{linux,start.img,system.img,menu.cfg}
+}
+
+# One archive with this repository and the makers' archives where build.sh looks for them. Only the
+# firmware is missing, which has no source, apart from the one kind whose source is put in here.
+sources() {
+	local version name sum urls f at list=$OUT/sources; version=$(python3 -Ic 'import json, sys; print(json.loads(sys.argv[1])["name"])' "$(python3 -I tools/release.py version CHANGES.md)")
+	git diff --quiet HEAD || { echo "Commit your changes first, so that the source is that of the version." >&2; return 1; }
+	at=candor-$version-source
+	rm -rf "$list"; mkdir -p "$list/$at/out/downloads" "$OUT/release"
+	git archive HEAD | tar x -C "$list/$at"
+	while read -r name sum urls; do
+		case "$name" in
+			''|'#'*) ;;
+			linux-firmware-*) mkdir "$list/$at/firmware"; get "$name" "$sum" $urls; tar xf "$f" -C "$list/$at/firmware" --strip-components=1 "$name"/{carl9170fw,WHENCE} ;;
+			*) get "$name" "$sum" $urls; ln "$f" "$list/$at/out/downloads/" ;;
+		esac
+	done < sources.txt
+	tar cf "$OUT/release/$at.tar" -C "$list" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" "$at"
+	rm -rf "$list"; ls -l "$OUT/release/$at.tar"
 }
 
 seal() {

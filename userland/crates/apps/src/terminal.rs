@@ -5,6 +5,7 @@ use candor_core::program::{self, Run};
 use candor_core::proto::Link;
 use candor_core::settings::home;
 use candor_core::why::Level;
+use candor_core::windows;
 use candor_ui::canvas::rgb;
 use candor_ui::client::App;
 use candor_ui::geom::{rect, Rect};
@@ -500,8 +501,11 @@ impl Terminal {
     pub fn program(path: &Path, how: &Run, more: &[String]) -> Self {
         let mut args = program::command(path, how);
         args.extend(more.iter().cloned());
-        let dir = path.parent().unwrap_or(Path::new("/")).to_string_lossy().into_owned();
+        let dir = program::folder(path, how).to_string_lossy().into_owned();
         let mut env = vec![];
+        if let Run::Windows(_) = how {
+            env = windows::environment();
+        }
         if let Run::Inside(folder) = how {
             // what an AppImage is told about itself
             let file = path.to_string_lossy().into_owned();
@@ -531,7 +535,7 @@ impl Terminal {
         let args: Vec<CString> = args.iter().map(|a| c(a)).collect();
         let args: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect();
         let env: Vec<CString> = std::env::vars()
-            .filter(|(k, _)| k != "TERM")
+            .filter(|(k, _)| k != "TERM" && !more.iter().any(|m| m.0 == k))
             .chain([("TERM".to_string(), "xterm-256color".to_string())])
             .chain(more.iter().map(|(k, v)| (k.to_string(), v.clone())))
             .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
@@ -593,6 +597,16 @@ impl Terminal {
         l[l.len().saturating_sub(12)..].iter().map(|l| if l.ends_with(' ') { format!("{} ", l.trim_end()) } else { l.clone() }).collect()
     }
 
+    /// Everything it said that is still there.
+    fn all_words(&self) -> String {
+        let line = |l: &Vec<Cell>| {
+            let l: String = l.iter().map(|c| c.c).collect();
+            // one that is full goes on in the next
+            if l.ends_with(' ') { l.trim_end().to_string() + "\n" } else { l }
+        };
+        self.g.history.iter().chain(&self.g.lines).map(line).collect()
+    }
+
     /// What it started may crash long after its own end.
     fn collect_rest(&mut self) {
         let Some(o) = self.once.as_mut().filter(|o| o.stay) else { return };
@@ -621,13 +635,20 @@ impl Terminal {
             unsafe { libc::kill(self.pid, libc::SIGKILL) };
         }
         let signal = libc::WIFSIGNALED(s).then(|| libc::WTERMSIG(s));
-        let code = libc::WEXITSTATUS(s);
+        let mut code = libc::WEXITSTATUS(s);
+        let for_windows = matches!(o.how, Run::Windows(_));
+        let mut hint = None;
+        if signal.is_some() || code != 0 {
+            hint = program::hint(&if for_windows { self.all_words() } else { self.last_words() });
+        }
+        let Some(o) = &self.once else { return };
+        if hint.is_none() && matches!(o.how, Run::Windows(k) if !k.console) {
+            // There, whoever has windows can end with any number, and nobody minds.
+            code = 0;
+        }
         let (mut text, level) = program::ended(&o.name, &o.path, signal, code, !o.spoke);
-        if level != Level::Good {
-            let hint = program::hint(&self.last_words());
-            if let (Some(h), Some(o)) = (hint, &self.once) {
-                text = format!("“{}” could not go on. {h}", o.name);
-            }
+        if let Some(h) = hint {
+            text = format!("“{}” could not go on. {h}", o.name);
         }
         if let Some(o) = &mut self.once {
             o.end = Some((signal, code, text, level));
@@ -656,9 +677,14 @@ impl Terminal {
     /// End the way the program did, for the steward to see and explain.
     pub fn leave_likewise(&mut self) -> ! {
         let Some(Once { path, end: Some((signal, code, text, level)), .. }) = &self.once else { std::process::exit(0) };
+        // a Windows program is followed by pages of numbers when it fails
+        let all = self.all_words();
+        let known = all.lines().find(|l| program::hint(l).is_some()).filter(|_| *code != 0);
         let said = self.g.lines.iter().rev().map(|l| l.iter().map(|c| c.c).collect::<String>()).find(|l| !l.trim().is_empty());
         if !path.exists() && *level == Level::Trouble {
             eprintln!("{text}");
+        } else if let Some(l) = known {
+            eprintln!("{l}");
         } else if let Some(l) = said {
             eprintln!("{}", l.trim());
         }

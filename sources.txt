@@ -126,3 +126,8 @@ iw-6.17 7d182e498289ab39b257da6780d562e415377107f50358ee5b55b8cfe40b1e33 https:/
 # Only for the tests: Bluetooth devices to connect to
 bumble-0.0.236 cea9fbd8b8a9ff78567bc4a97b35d54c72fcf10109476a24518d01394fbbd982 https://files.pythonhosted.org/packages/source/b/bumble/bumble-0.0.236.tar.gz
 pyee-16.1.2 4f5a310ecb8200aa9c35ee9332c964ab3eb241f1572e7c259fe7050f5c9a62b8 https://files.pythonhosted.org/packages/source/p/pyee/pyee-16.1.2.tar.gz
+
+# Windows programs (not in the image: tools/windows.sh)
+wine-11.0 c07a6857933c1fc60dff5448d79f39c92481c1e9db5aa628db9d0358446e0701 https://dl.winehq.org/wine/source/11.0/wine-11.0.tar.xz
+gnutls-3.8.14 7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz
+libtasn1-4.21.0 1d8a444a223cc5464240777346e125de51d8e6abf0b8bac742ac84609167dc87 https://ftp.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz https://ftpmirror.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz

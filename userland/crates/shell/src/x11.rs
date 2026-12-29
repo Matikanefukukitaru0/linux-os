@@ -297,9 +297,12 @@ impl Desktop {
         let (room, t) = (self.room_of(on), if a.framed { TITLE } else { 0 });
         let fixed = a.max.0 > 0 && a.max == a.min;
         let (w, h) = if fixed { (a.r.w, a.r.h) } else { (a.r.w.min(room.w), a.r.h.min(room.h - t)) };
+        // Windows programs leave it to Windows where theirs go, and Wine puts all
+        // of those into the corner.
+        let corner = self.xs.list[&n].run_id.as_deref() == Some(candor_core::windows::ITS_ID) && a.framed && a.r.x < 12 && a.r.y < 40;
         // A question that has to be answered first belongs in front of what it
         // is about. Some programs work that out before they are where they end up.
-        if a.meant && !(a.modal && parent.is_some()) {
+        if a.meant && !corner && !(a.modal && parent.is_some()) {
             return self.in_room(rect(a.r.x, a.r.y + if a.still { 0 } else { t }, w, h), t);
         }
         let f = match parent {
@@ -368,7 +371,10 @@ impl Desktop {
             self.damage_surface(&surf);
             return self.repoint();
         }
-        let mut w = Win::new(Kind::X11(n, x), surf.clone(), s.run_id.clone());
+        // All Windows programs share one server, so there it is the window that
+        // says whose it is. It is Wine that writes this, not the program.
+        let run_id = if s.run_id.as_deref() == Some(candor_core::windows::ITS_ID) { crate::desk::run_id(g.about.pid).or(s.run_id.clone()) } else { s.run_id.clone() };
+        let mut w = Win::new(Kind::X11(n, x), surf.clone(), run_id);
         w.app_id = "program".into();
         (w.r, w.back_to, w.place, w.minimized) = if whole { (g.float.unwrap(), g.r, Place::Full, false) } else { (g.r, g.back_to, g.place, g.about.minimized) };
         w.asked = (w.r.w, w.r.h);

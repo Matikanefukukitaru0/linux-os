@@ -489,6 +489,9 @@ pub fn ending(name: &str, signal: Option<i32>, code: i32, out_of_memory: bool, l
             format!("There was no memory left at all, and it was using the most. {safe}"),
         ));
     }
+    if let Some(known) = crate::program::hint(last_words).filter(|_| signal.is_none() && code != 0) {
+        return Some((title, format!("{known} {safe}")));
+    }
     let text = match signal {
         Some(libc::SIGSEGV) | Some(libc::SIGBUS) => "It tried to use memory that does not belong to it, so it was stopped. That is a mistake in the app, not something you did.",
         Some(libc::SIGABRT) | Some(libc::SIGTRAP) => "It noticed something had gone wrong inside and gave up. That is a mistake in the app, not something you did.",

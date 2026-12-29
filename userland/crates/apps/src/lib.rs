@@ -18,6 +18,8 @@ mod taskmanager;
 mod terminal;
 mod troublemaker;
 mod updates;
+mod windows;
+mod wine;
 mod x11;
 
 use candor_ui::client::run as window;
@@ -43,6 +45,8 @@ pub fn run(name: &str, args: &[String]) -> bool {
             x11::attend();
             window(terminal::Terminal::new(args))
         }
+        "windows" => window(windows::Programs::new(args)),
+        "wine" => wine::host(),
         "troublemaker" => window(troublemaker::Troublemaker::new(args)),
         _ => return false,
     }

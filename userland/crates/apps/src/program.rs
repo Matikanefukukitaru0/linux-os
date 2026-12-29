@@ -10,21 +10,27 @@ use candor_core::keys::Key;
 use candor_core::program::{self, Answer, Program, Run, Windows};
 use candor_core::proto::{Act, FromSteward, Link, ToSteward};
 use candor_core::settings::home;
-use candor_core::{installed, words};
+use candor_core::{installed, windows, words};
 use candor_ui::client::{run as window, App};
 use candor_ui::geom::rect;
 use candor_ui::text::{self, Font};
-use candor_ui::ui::{tile, Kind, Ui};
+use candor_ui::ui::{own_picture, tile, Kind, Ui};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub fn run(args: &[String]) {
     // "--go": the user has just said yes
-    let go = args.first().is_some_and(|a| a == "--go");
+    // "--anyway": and without something that it should have
+    let anyway = args.first().is_some_and(|a| a == "--anyway");
+    let go = anyway || args.first().is_some_and(|a| a == "--go");
     let Some(path) = args.get(go as usize).map(PathBuf::from) else { return };
     let known = program::identify(&path);
     match known.as_ref().map(|p| &p.answer) {
+        // Whoever cannot run it yet is told what is missing, and gets it with one click.
+        Some(Answer::Yes(Run::Windows(k))) if (go || trusted(&path)) && !able(k) && !(anyway && windows::here()) => {
+            crate::files::launch(&mut Link::connect().ok(), "windows", &[path.to_string_lossy().into_owned()]);
+        }
         Some(Answer::Yes(r)) if go || trusted(&path) => start(&path, r, args.get(go as usize + 1..).unwrap_or(&[])),
         _ => window(Ask::new(path, known)),
     }
@@ -34,6 +40,11 @@ pub fn run(args: &[String]) {
 /// there by something that got one, and renews itself without asking again.
 fn trusted(path: &Path) -> bool {
     program::approved(path) || installed::of_file(&home(), path).is_some()
+}
+
+/// Is all here that such a program needs?
+fn able(k: &program::Kind) -> bool {
+    windows::here() && (!k.net || windows::net_here())
 }
 
 fn name_of(path: &Path) -> String {
@@ -46,6 +57,7 @@ struct Ask {
     path: PathBuf,
     runs: bool,
     text: bool,
+    console: bool,
     title: String,
     /// What it is, how large, and where.
     about: String,
@@ -64,7 +76,7 @@ const GAP: i32 = 10;
 impl Ask {
     fn new(path: PathBuf, known: Option<Program>) -> Ask {
         let name = name_of(&path);
-        let mut a = Ask { runs: false, text: false, title: format!("“{name}” cannot run here"), about: String::new(), words: vec![], facts: vec![], height: 0, link: Link::connect().ok(), shown: None, path };
+        let mut a = Ask { runs: false, text: false, console: false, title: format!("“{name}” cannot run here"), about: String::new(), words: vec![], facts: vec![], height: 0, link: Link::connect().ok(), shown: None, path };
         let size = std::fs::metadata(&a.path).map_or(String::new(), |m| words::size(m.len()));
         let Some(p) = known else {
             a.words.push(if a.path.exists() { "There is nothing in this file that could be run." } else { "This file is not there any more." }.into());
@@ -75,8 +87,14 @@ impl Ask {
         (a.text, a.facts) = (p.text, p.facts);
         match p.answer {
             Answer::No(why) => a.words.push(why),
-            Answer::Yes(_) => {
+            Answer::Yes(how) => {
                 a.runs = true;
+                if let Run::Windows(k) = how {
+                    a.console = k.console;
+                    if !able(&k) {
+                        a.facts.push("It takes something that this PC does not have yet. Candor offers to get it next.".into());
+                    }
+                }
                 a.title = format!("Run “{name}”?");
                 a.words.push("Only run what you trust. Like every app, it can read, change and delete your files and use the internet. It cannot change Candor itself.".into());
                 a.facts.push(match program::stick(&a.path) {
@@ -115,12 +133,15 @@ impl App for Ask {
         r.cut_top(SIDE);
         let mut head = r.cut_top(48);
         let pic = head.cut_left(48);
-        let (ic, color) = match (self.runs, self.text) {
+        let (ic, color) = match (self.runs, self.text || self.console) {
             (true, false) => ("app-window", 0x2B8A9E),
             (true, true) => ("terminal", 0x3E8E7E),
             _ => ("app-window", 0x8A93A3),
         };
-        tile(&mut ui.cv, pic, ic, color);
+        let own = windows::may_have_picture(&self.path) && own_picture(&mut ui.cv, pic, &self.path.to_string_lossy());
+        if !own {
+            tile(&mut ui.cv, pic, ic, color);
+        }
         head.cut_left(14);
         let top = head.cut_top(26);
         ui.heading(top, &self.title);
@@ -199,16 +220,28 @@ fn start(path: &Path, how: &Run, more: &[String]) {
             }
         };
     }
-    crate::x11::attend();
+    // what they share has to be there for as long as this one runs
+    let mut _shared = None;
+    if let Run::Windows(_) = how {
+        match crate::wine::ready() {
+            Ok(s) => _shared = Some(s),
+            Err(why) => {
+                let p = Program { kind: "Windows program".into(), facts: vec![], text: false, answer: Answer::No(why) };
+                return window(Ask::new(path.into(), Some(p)));
+            }
+        }
+    } else {
+        crate::x11::attend();
+    }
     let mut t = Terminal::program(path, &how, more);
-    let windows = program::knows_windows(path, &how);
+    let sure = program::knows_windows(path, &how);
     let mut first = false;
-    if opens_windows(&mut t, windows, path, &mut first) {
+    if opens_windows(&mut t, sure, path, &mut first) {
         t.leave_likewise();
     }
     // The first copy may be gone by now, for example because of what it was
     // told. The steward explains that, and this one has nothing to add.
-    if windows != Windows::No && t.over() && (show_first_copy(path) || first && t.went_well()) {
+    if sure != Windows::No && t.over() && (show_first_copy(path) || first && t.went_well()) {
         return;
     }
     window(t);
@@ -251,7 +284,7 @@ fn own_id() -> String {
     me.trim().rsplit('/').next().unwrap_or("").to_string()
 }
 
-fn open_image(fd: i32) -> Result<String, String> {
+pub fn open_image(fd: i32) -> Result<String, String> {
     let mut link = Link::connect().map_err(|e| format!("The steward does not answer: {e}"))?;
     link.send(&ToSteward::OpenImage { fd });
     let began = Instant::now();
@@ -280,6 +313,7 @@ fn opens_windows(t: &mut Terminal, sure: Windows, path: &Path, first: &mut bool)
 }
 
 fn watch(t: &mut Terminal, sure: Windows, path: &Path, first: &mut bool) -> bool {
+    let for_windows = program::for_windows(path);
     let me = own_id();
     let connect = || {
         let mut l = Link::connect().ok()?;
@@ -342,6 +376,8 @@ fn watch(t: &mut Terminal, sure: Windows, path: &Path, first: &mut bool) -> bool
         // One that knows nothing of windows may still be there only to start one that does.
         let working = worked.elapsed() < Duration::from_secs(2);
         let (talking, silent) = match sure {
+            // what Wine says is seldom about the program
+            Windows::Yes if for_windows => (120, 180),
             Windows::Yes => (45, 60),
             _ if t.over() => (2, 60),
             Windows::Maybe => (2, if working { 30 } else { 12 }),

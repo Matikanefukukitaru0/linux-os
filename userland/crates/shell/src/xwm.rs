@@ -32,7 +32,7 @@ x11rb::atom_manager! {
     pub Atoms: AtomsCookie {
         WM_S0, WM_PROTOCOLS, WM_DELETE_WINDOW, WM_TAKE_FOCUS, WM_STATE, WM_CHANGE_STATE,
         WL_SURFACE_SERIAL, UTF8_STRING, _MOTIF_WM_HINTS,
-        _NET_SUPPORTED, _NET_SUPPORTING_WM_CHECK, _NET_WM_NAME, _NET_CLIENT_LIST, _NET_CLIENT_LIST_STACKING,
+        _NET_SUPPORTED, _NET_SUPPORTING_WM_CHECK, _NET_WM_NAME, _NET_WM_PID, _NET_CLIENT_LIST, _NET_CLIENT_LIST_STACKING,
         _NET_NUMBER_OF_DESKTOPS, _NET_CURRENT_DESKTOP, _NET_DESKTOP_VIEWPORT, _NET_DESKTOP_GEOMETRY, _NET_WORKAREA,
         _NET_ACTIVE_WINDOW, _NET_CLOSE_WINDOW, _NET_MOVERESIZE_WINDOW, _NET_WM_MOVERESIZE, _NET_WM_PING,
         _NET_FRAME_EXTENTS, _NET_REQUEST_FRAME_EXTENTS, _NET_WM_DESKTOP, _NET_WM_ALLOWED_ACTIONS,
@@ -71,6 +71,8 @@ pub struct About {
     /// It answers when asked whether it is still there.
     pub pings: bool,
     pub off_the_bar: bool,
+    /// The process that says it is its own, or 0.
+    pub pid: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -559,6 +561,7 @@ impl Wm {
         let motif = get(a._MOTIF_WM_HINTS, any, 5).ok()?;
         let parent = get(AtomEnum::WM_TRANSIENT_FOR.into(), AtomEnum::WINDOW.into(), 1).ok()?;
         let state = get(a._NET_WM_STATE, atom, 32).ok()?;
+        let pid = get(a._NET_WM_PID, AtomEnum::CARDINAL.into(), 1).ok()?;
         let hints = WmHints::get(c, w).ok()?;
         let sizes = WmSizeHints::get_normal_hints(c, w).ok()?;
 
@@ -604,6 +607,7 @@ impl Wm {
             minimized: hints.is_some_and(|h| matches!(h.initial_state, Some(WmHintsState::Iconic))),
             pings: protocols.contains(&a._NET_WM_PING),
             off_the_bar: is(a._NET_WM_STATE_SKIP_TASKBAR),
+            pid: list(pid.reply()).first().map_or(0, |p| *p as i32),
         };
         let input = hints.and_then(|h| h.input).unwrap_or(true);
         Some((about, [input, protocols.contains(&a.WM_TAKE_FOCUS), protocols.contains(&a.WM_DELETE_WINDOW)]))

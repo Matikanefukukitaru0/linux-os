@@ -22,5 +22,6 @@ pub mod settings;
 pub mod sound;
 pub mod update;
 pub mod why;
+pub mod windows;
 pub mod words;
 pub mod x11;

@@ -5,7 +5,7 @@
 use candor_core::proto::{Act, FromSteward, Link, State, ToSteward};
 use candor_core::settings::Settings;
 use candor_core::program::{self, Answer};
-use candor_core::{apps, clock};
+use candor_core::{apps, clock, windows};
 use std::time::{Duration, Instant};
 
 const HELP: &str = "Tells you how this PC is doing, and why.
@@ -71,6 +71,8 @@ pub fn what(args: &[String]) {
             continue;
         };
         let (runs, why) = match &p.answer {
+            // which is offered as soon as it is opened
+            Answer::Yes(program::Run::Windows(_)) if !windows::here() => ("runs here once you have Wine", ""),
             Answer::Yes(_) => ("runs here", ""),
             Answer::No(why) => ("cannot run here", why.as_str()),
         };

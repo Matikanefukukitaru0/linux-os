@@ -6,12 +6,12 @@ use candor_core::keys::Key;
 use candor_core::proto::{Act, Drive, DriveState, FromSteward, Link, State, ToSteward};
 use candor_core::settings::{home, Settings};
 use candor_core::program::{self, Answer as CanRun};
-use candor_core::{apps, clock, packed, words};
+use candor_core::{apps, clock, packed, windows, words};
 use candor_ui::canvas::rgb;
 use candor_ui::client::App;
 use candor_ui::geom::{rect, Rect};
 use candor_ui::text::Font;
-use candor_ui::ui::{entry, id_of, separator, Align, Button, Cmd, Ev, Kind, Ui};
+use candor_ui::ui::{entry, id_of, own_picture, separator, Align, Button, Cmd, Ev, Kind, Ui};
 use std::collections::BTreeSet;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -655,7 +655,10 @@ impl Files {
                 l = l.inset2(4, 0);
                 let i = l.cut_left(32);
                 let (ic, color) = it.program.map_or_else(|| kind_icon(&it.name, it.dir, th.dim), |p| (p.0, rgb(p.1)));
-                ui.icon(i, ic, 19, color);
+                let pic = rect(i.x + (i.w - 20) / 2, i.y + (i.h - 20) / 2, 20, 20);
+                if !(it.program.is_some() && windows::may_have_picture(&it.path) && own_picture(&mut ui.cv, pic, &it.path.to_string_lossy())) {
+                    ui.icon(i, ic, 19, color);
+                }
                 let size = l.cut_right(cols[1]).inset2(6, 0);
                 if !it.dir {
                     ui.text(size, &words::size(it.size), Font::Ui, 13.0, th.dim, Align::Right);

@@ -165,9 +165,9 @@ impl Desktop {
         cv.round_rect(rect(bar.x, bar.y, bar.w, bar.h + 20), round, if front { th.title } else { th.title_idle });
         let ink = if front { th.text } else { scale(th.dim, 210) };
         app_tile(cv, rect(bar.x + 9, bar.y + 7, 20, 20), self.sign(w));
-        words_in(cv, rect(bar.x + 38, bar.y, bar.w - 38 - 146, TITLE), &w.title, Font::Bold, 13.5, ink);
+        words_in(cv, rect(bar.x + 38, bar.y, bar.w - 38 - 46 * w.buttons() - 8, TITLE), &w.title, Font::Bold, 13.5, ink);
         let max = w.place == Place::Max;
-        for (i, (part, ic)) in [(Part::Close, "x"), (Part::Max, if max { "copy" } else { "square" }), (Part::Min, "minus")].iter().enumerate() {
+        for (i, (part, ic)) in [(Part::Close, "x"), (Part::Max, if max { "copy" } else { "square" }), (Part::Min, "minus")].iter().take(w.buttons() as usize).enumerate() {
             let b = rect(bar.right() - 46 * (i as i32 + 1), bar.y, 46, TITLE);
             let over = *self.target() == Target::Frame(w.id, *part);
             let mut c = if *part == Part::Max && w.fixed() { scale(th.dim, 120) } else { ink };

@@ -15,6 +15,16 @@ pub fn load(path: &Path) -> Result<Picture, String> {
     from_bytes(&std::fs::read(path).map_err(|e| format!("The file could not be read: {e}"))?)
 }
 
+/// The picture that a Windows program or shortcut has in it, for being shown
+/// about `size` points wide.
+pub fn of_program(path: &Path, size: i32) -> Option<Picture> {
+    use candor_core::windows::{picture, Picture as In};
+    match picture(path, size.max(1) as u32)? {
+        In::Png(b) => png(&b).ok(),
+        In::Points(w, h, px) => Some(Picture { px: px.iter().map(|p| crate::canvas::rgba(p & 0xFFFFFF, p >> 24)).collect(), w: w as i32, h: h as i32 }),
+    }
+}
+
 pub fn from_bytes(data: &[u8]) -> Result<Picture, String> {
     if data.starts_with(b"\x89PNG") {
         png(data)

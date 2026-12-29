@@ -9,12 +9,12 @@ use candor_core::settings::home;
 use candor_core::sound::{Ask, Doing};
 use candor_core::why::Level;
 use candor_core::installed::{self, Installed};
-use candor_core::{apps, calc, clock, program, words};
+use candor_core::{apps, calc, clock, program, windows, words};
 use candor_ui::canvas::{rgb, rgba, scale};
 use candor_ui::geom::{rect, Rect};
 use candor_ui::text::{self, Font};
 use candor_ui::theme::bar;
-use candor_ui::ui::{app_tile, draw_pass, entry, event_pass, id_of, separator, tile, Align, Button, Ev, Kind, Mem, MenuItem, Ui};
+use candor_ui::ui::{app_tile, draw_pass, entry, event_pass, id_of, own_picture, separator, tile, Align, Button, Ev, Kind, Mem, MenuItem, Ui};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -257,6 +257,9 @@ impl Desktop {
         if open {
             match id {
                 PanelId::Start => {
+                    if candor_core::windows::here() {
+                        self.read_installed(); // an installer may have just finished
+                    }
                     self.data.query.clear();
                     self.data.chosen = 0;
                     self.data.found = list_files();
@@ -1128,7 +1131,9 @@ impl Desktop {
                         with(d, i, |p| open("files", &[&p.file.parent().unwrap_or(Path::new("/")).to_string_lossy()]))
                     }),
                     (separator(), nothing),
-                    if fetched {
+                    if p.is_some_and(|p| p.for_windows()) {
+                        (entry("trash-2", "Remove it from this PC…", "", true), |_, _| vec![open("windows", &["--list"])])
+                    } else if fetched {
                         (entry("trash-2", "Remove it from this PC…", "", true), |_, _| vec![open("browser", &["--remove"])])
                     } else {
                         (entry("x", "Take it out of this menu", "", p.is_some()), |d, i| with(d, i, |p| Do::Forget(p.entry.clone())))
@@ -1200,7 +1205,11 @@ impl Desktop {
             } else if h.hover {
                 ui.cv.round_rect(c, 6, rgba(0xBFD2FF, 36));
             }
-            tile(&mut ui.cv, rect(c.x + (c.w - 44) / 2, c.y + 8, 44, 44), ic.pic.0, ic.pic.1);
+            let pic = rect(c.x + (c.w - 44) / 2, c.y + 8, 44, 44);
+            let file = ic.args.first().filter(|f| ic.app.is_empty() && windows::may_have_picture(f.as_ref()));
+            if !file.is_some_and(|f| own_picture(&mut ui.cv, pic, f)) {
+                tile(&mut ui.cv, pic, ic.pic.0, ic.pic.1);
+            }
             for (dx, dy, color) in [(0, 1, rgba(0, 190)), (1, 1, rgba(0, 90)), (0, 0, rgb(0xffffff))] {
                 ui.text(rect(c.x + dx, c.y + 56 + dy, c.w, 22), &ic.label, Font::Ui, 13.0, color, Align::Center);
             }

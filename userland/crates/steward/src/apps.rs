@@ -4,7 +4,7 @@
 
 use crate::sys::{self, names, read, set};
 use crate::{Bell, Done, HOME, USER};
-use candor_core::x11;
+use candor_core::{windows, x11};
 use candor_core::proto::{Act, AppState, RunState};
 use candor_core::settings::Settings;
 use candor_core::why::{AppSample, Stuck};
@@ -86,12 +86,14 @@ fn app_name(app: &str, file: Option<&str>) -> (String, Option<String>) {
     if let Some(i) = candor_core::installed::of_file(HOME.as_ref(), file.as_ref()) {
         return (i.name, i.icon.map(|p| p.to_string_lossy().into_owned()));
     }
-    (file.rsplit('/').next().unwrap_or(file).to_string(), None)
+    // whoever shows it takes the picture out of the program
+    let own = windows::may_have_picture(file.as_ref()).then(|| file.to_string());
+    (file.rsplit('/').next().unwrap_or(file).to_string(), own)
 }
 
 /// Which program it is that the app "program" is asked to run.
 fn file_of(app: &str, args: &[String]) -> Option<String> {
-    args.iter().find(|a| *a != "--go").filter(|_| app == "program").cloned()
+    args.iter().find(|a| !["--go", "--anyway"].contains(&a.as_str())).filter(|_| app == "program").cloned()
 }
 
 /// The value after `key` in a "key value" file.
@@ -176,7 +178,11 @@ impl Apps {
         if candor_core::apps::find(app).is_none() {
             return Err("There is no such app.".into());
         }
-        let id = format!("{app}-{}", self.next);
+        // there is one Windows support for all Windows programs
+        let id = if app == windows::HOST { windows::ITS_ID.into() } else { format!("{app}-{}", self.next) };
+        if self.exists(&id) {
+            return Ok(());
+        }
         self.next += 1;
         let dir = format!("{GROUP}/{id}");
         std::fs::create_dir(&dir).map_err(|e| format!("The system would not make room for it: {e}"))?;
@@ -187,7 +193,7 @@ impl Apps {
         c.arg(app).args(args).current_dir(HOME).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
         c.env_clear().env("PATH", "/bin:/sbin").env("LANG", "C.UTF-8").env("HOME", HOME).env("USER", "you").env("SHELL", "/bin/sh");
         c.env("XDG_RUNTIME_DIR", "/run/user").env("WAYLAND_DISPLAY", "wayland-0").env("TZ", &self.settings.zone);
-        if matches!(app, "program" | "terminal") {
+        if matches!(app, "program" | "terminal" | "windows" | "wine") {
             // what programs made for other systems ask about
             c.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", crate::bus::SOCKET));
             c.env("XDG_SESSION_TYPE", "wayland").env("XDG_DATA_DIRS", "/usr/share").env("XDG_CONFIG_DIRS", "/etc/xdg");
@@ -227,7 +233,7 @@ impl Apps {
             Ok(p) => {
                 let mut a = App::new(id, file_of(app, args), app.into(), p.id() as i32, RunState::Running);
                 a.born = Some(Instant::now());
-                a.starting = Some(Instant::now());
+                a.starting = (app != windows::HOST).then(Instant::now);
                 self.list.push(a);
                 let s = self.settings.clone();
                 self.weights(&s);
@@ -255,7 +261,7 @@ impl Apps {
 
     /// Whether there are any that may be using the message bus.
     pub fn any_from_elsewhere(&self) -> bool {
-        self.list.iter().any(|a| ["program", "terminal"].contains(&a.app.as_str()))
+        self.list.iter().any(|a| ["program", "terminal", "windows", "wine"].contains(&a.app.as_str()))
     }
 
     pub fn focus(&mut self, front: Option<String>, visible: &[String], open: &[String], s: &Settings) {
@@ -286,7 +292,8 @@ impl Apps {
         self.settings = s.clone();
         for a in &self.list {
             // whoever is starting was just asked for, and is about to be in front
-            let (cpu, io) = share(s.focus_boost, a.front || a.starting.is_some(), a.visible);
+            // and Windows programs wait for what they share as for themselves
+            let (cpu, io) = share(s.focus_boost, a.front || a.starting.is_some() || a.app == windows::HOST, a.visible);
             a.set("cpu.weight", &if a.slowed { 5 } else { cpu }.to_string());
             a.set("io.bfq.weight", &if a.slowed { 5 } else { io }.to_string());
         }
@@ -395,7 +402,7 @@ impl Apps {
         let a = self
             .list
             .iter()
-            .filter(|a| a.run == RunState::Running && !a.front && a.over.is_none() && a.starting.is_none() && !["install", "browser"].contains(&a.app.as_str()))
+            .filter(|a| a.run == RunState::Running && !a.front && a.over.is_none() && a.starting.is_none() && !["install", "browser", "windows", windows::HOST].contains(&a.app.as_str()))
             .filter(|a| !self.sounding.contains(&a.id))
             .filter(|a| (!a.visible || urgent) && a.last_front.elapsed() > Duration::from_secs(5))
             // putting something tiny to sleep gains nothing

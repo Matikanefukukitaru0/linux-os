@@ -991,26 +991,33 @@ pub fn app_tile(cv: &mut Canvas, r: Rect, app: &str) {
 }
 
 /// A program's picture, kept at the sizes it was drawn in.
-fn own_picture(cv: &mut Canvas, r: Rect, path: &str) -> bool {
+pub fn own_picture(cv: &mut Canvas, r: Rect, path: &str) -> bool {
     use std::{cell::RefCell, collections::HashMap, rc::Rc};
-    type Pictures = HashMap<(String, i32), Rc<Vec<u32>>>;
+    // without one, it is remembered that there is none
+    type Pictures = HashMap<(String, i32), Option<Rc<Vec<u32>>>>;
     thread_local!(static KEPT: RefCell<Pictures> = RefCell::default());
     let key = (path.to_string(), r.w);
     let kept = KEPT.with_borrow(|k| k.get(&key).cloned());
-    let px = kept.or_else(|| {
+    let px = kept.unwrap_or_else(|| {
         // no program needs a larger one, and a huge file is a mistake
-        let small = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() < 2 << 20);
-        let p = small.then(|| crate::image::load(path.as_ref()).ok()).flatten()?;
-        let mut px = vec![0; (r.w * r.h) as usize];
-        Canvas::new(&mut px, r.w, r.h).image(rect(0, 0, r.w, r.h), &p.px, p.w, p.h);
-        let px = Rc::new(px);
+        let small = || std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() < 2 << 20);
+        let p = if candor_core::windows::may_have_picture(path.as_ref()) {
+            crate::image::of_program(path.as_ref(), r.w)
+        } else {
+            small().then(|| crate::image::load(path.as_ref()).ok()).flatten()
+        };
+        let px = p.map(|p| {
+            let mut px = vec![0; (r.w * r.h) as usize];
+            Canvas::new(&mut px, r.w, r.h).image(rect(0, 0, r.w, r.h), &p.px, p.w, p.h);
+            Rc::new(px)
+        });
         KEPT.with_borrow_mut(|k| {
-            if k.len() > 60 {
+            if k.len() > 200 {
                 k.clear();
             }
             k.insert(key, px.clone())
         });
-        Some(px)
+        px
     });
     if let Some(px) = &px {
         cv.blend(r.x, r.y, px, r.w, r.h);

@@ -241,10 +241,12 @@ class VM:
         time.sleep(0.2)
 
     def type(self, text):
-        names = {" ": "spc", ".": "dot", "-": "minus", "/": "slash", "\n": "ret", ",": "comma"}
+        names = {" ": "spc", ".": "dot", "-": "minus", "/": "slash", "\n": "ret", ",": "comma", "\\": "backslash"}
         for c in text:
             if c.isupper():
                 self.keys("shift", c.lower())
+            elif c == ":":
+                self.keys("shift", "semicolon")
             else:
                 self.keys(names.get(c, c))
 

@@ -485,7 +485,7 @@ impl Steward {
     fn act(&mut self, a: Act) {
         match a {
             Act::Open { app, args } => {
-                if app == "program" {
+                if app == "program" || app == candor_core::windows::HOST {
                     self.bus.start();
                 }
                 if let Err(e) = self.apps.open(&app, &args) {

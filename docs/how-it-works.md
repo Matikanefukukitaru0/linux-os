@@ -296,6 +296,32 @@ A second copy of Firefox hands its page to the first one over D-Bus, a message s
 programs. Candor's own apps do not use it. So the steward starts it with the first program from elsewhere, for
 that user only, and stops it 20 seconds after the last one (`steward/src/bus.rs`).
 
+### Programs for Windows
+
+These run with Wine, which is built from its source like everything else (`tools/windows.sh`), for programs of 64 and 32 bits. The
+latter need no 32-bit libraries from Linux. It is not in the image, but in a file of its own, `windows.img`.
+
+- **Getting it.** The image knows the file's address, size and checksum (`image/windows.json`), and as the image is signed, that vouches for
+  the file too. The app "Windows programs" (`apps/src/windows.rs`) fetches it into *Programs/Windows* in your files, adds up the checksum on the way, and
+  throws it away if that is wrong. It needs no rights that you do not have.
+- **Nothing is unpacked.** The steward mounts the file like an AppImage, so 110 MB on the disk do for 700 MB of files.
+- **The C: drive** takes Wine half a minute to make on a slow PC. So it is made while Candor is built, and only copied. Wine fills it with 390 MB of copies of
+  its own files, which programs hardly look at. `tools/windows-prefix.py` turns them into placeholders with nothing but their descriptions and pictures,
+  which Wine knows how to deal with: 62 MB.
+- **One host for all.** An app without a window, `wine` (`apps/src/wine.rs`), runs for as long as any Windows program does and 40 seconds longer. It holds
+  what they share: Wine's server, the X server and Wine's desktop. Each program still is an app of its own for the steward, with its own place in the taskbar, its
+  own share of the PC and its own name in "Why?". Which window belongs to whom, the desktop learns from the process that made it.
+- With them runs one small Windows program of our own, `tools/windows-desk.c`. It keeps the desktop open, and tells which programs are installed the moment that changes.
+- **Before it starts**, Candor reads the program's file (`core/src/program.rs`): for which Windows and processor it was made, whether it is a driver or a mere part of
+  a program, whether it asks for DirectX 12, which is not there, or for .NET. For the latter, Candor offers to fetch what Wine's makers have for that.
+- **After it ended**, the last words of Wine are translated. A number at the end means nothing with Windows programs that have windows, so Candor does not make
+  anything of it.
+- **The Start menu** shows the shortcuts that installers make, except those that lead to texts, web pages or uninstallers. Pictures are read
+  from the programs themselves (`core/src/windows.rs`), with a careful eye on sizes, as such files come from anywhere.
+- **What they open** themselves, texts, pictures, sounds, folders and web pages, goes to Candor's own apps, unless a Windows program has claimed that kind
+  of file. Wine's `winebrowser` hands it to `open`, like programs for Linux do (`tools/windows-prefix.sh`).
+- Waiting for each other, which games do thousands of times a second, is the kernel's work (NTSYNC) and costs little.
+
 ### The shared libraries
 
 Which ones, was decided by counting: `tools/library-survey.py` went through the downloads of 19
@@ -310,7 +336,7 @@ the fonts, a list of file types, a keyboard, and Bash for their start scripts.
 builds first, so nothing is taken from the system that you build on. Candor's own apps use none of it. The
 libraries take room on the disk, but no memory until a program asks for them.
 
-Not there on purpose, for now: Vulkan, and libraries for 32-bit programs.
+Not there on purpose, for now: Vulkan, and libraries for 32-bit Linux programs.
 
 What that comes to, tried with the makers' own downloads in the emulator:
 

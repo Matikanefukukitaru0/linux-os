@@ -6,6 +6,7 @@
 //! run. Whatever can write there has been run before, so starting it from
 //! there asks no more questions.
 
+use crate::windows;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ pub struct Installed {
     /// What follows the program on its command line. None stands for whatever
     /// it is asked to open.
     args: Vec<Option<String>>,
-    /// A PNG picture.
+    /// A PNG picture, or something of Windows' that has one in it.
     pub icon: Option<PathBuf>,
     /// The kinds of files and links that it opens.
     pub opens: Vec<String>,
@@ -42,8 +43,19 @@ pub fn list() -> Vec<Installed> {
 }
 
 pub fn list_of(home: &Path) -> Vec<Installed> {
-    let Ok(d) = std::fs::read_dir(folder_of(home)) else { return vec![] };
-    let mut v: Vec<Installed> = d.flatten().take(500).filter_map(|e| read(&e.path(), home)).collect();
+    let entries = std::fs::read_dir(folder_of(home)).into_iter().flatten().flatten().take(500);
+    let mut v: Vec<Installed> = entries.filter_map(|e| read(&e.path(), home)).collect();
+    if windows::place_in(home).join("windows.img").exists() {
+        v.extend(windows::start_menu(home).into_iter().map(|(name, link, s)| Installed {
+            name: name.chars().take(80).collect(),
+            about: s.about.chars().take(200).collect(),
+            words: "windows".into(),
+            icon: Some(link.clone()),
+            file: link.clone(),
+            entry: link,
+            ..Default::default()
+        }));
+    }
     v.sort_by_key(|i| (i.name.to_lowercase(), i.entry.clone()));
     v
 }
@@ -140,6 +152,11 @@ impl Installed {
             v.push(w.into()); // it did not say where, so at the end
         }
         v
+    }
+
+    /// A Windows program: its removal is up to the program itself.
+    pub fn for_windows(&self) -> bool {
+        self.entry.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
     }
 
     /// The picture's path for `app_tile`, or else the sign all programs share.

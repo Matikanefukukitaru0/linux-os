@@ -37,6 +37,27 @@ pub enum Run {
     Image,
     /// An AppImage that is open in this folder.
     Inside(String),
+    /// With Wine.
+    Windows(Kind),
+}
+
+/// Something for Windows that Wine can run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kind {
+    pub file: Form,
+    /// It counts on .NET, which is a download of its own.
+    pub net: bool,
+    /// It has no windows, only text.
+    pub console: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Form {
+    Program,
+    /// An .msi file
+    Installer,
+    /// An .lnk file
+    Shortcut,
 }
 
 const LOOK_FOR: &str = "If its maker offers it for Linux, as an AppImage or a “64-bit” or “x86_64” download, that one can probably run here.";
@@ -50,6 +71,9 @@ pub fn identify(path: &Path) -> Option<Program> {
     let m = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
     let name = path.file_name()?.to_string_lossy().into_owned();
     let real = std::fs::canonicalize(path).unwrap_or(path.into());
+    if extension(&name) == "lnk" {
+        return shortcut(path);
+    }
     let around = Around { there: &|p| Path::new(p).exists(), load: &load, here: real.parent()?.to_string_lossy().into_owned() };
     examine(&name, &mut File::open(path).ok()?, m.len(), &around)
 }
@@ -59,7 +83,10 @@ pub fn identify(path: &Path) -> Option<Program> {
 pub fn glance(path: &Path) -> Option<(&'static str, u32, bool)> {
     let grey = Some(("app-window", 0x8A93A3, false));
     match extension(&path.to_string_lossy()).as_str() {
-        "exe" | "msi" | "msix" | "bat" | "cmd" | "ps1" | "com" | "deb" | "rpm" | "flatpak" | "flatpakref" | "snap" | "apk" | "jar" | "dmg" => return grey,
+        // these have a picture of their own, which whoever shows them looks for
+        "exe" | "msi" | "lnk" => return Some(("app-window", 0x2B8A9E, true)),
+        "bat" | "cmd" => return Some(("terminal", 0x3E8E7E, true)),
+        "msix" | "ps1" | "com" | "deb" | "rpm" | "flatpak" | "flatpakref" | "snap" | "apk" | "jar" | "dmg" => return grey,
         "txt" | "md" | "csv" | "log" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf" | "mp3" | "mp4" | "zip" | "gz" | "xz" | "html" | "json" | "part" => return None,
         _ => {}
     }
@@ -103,7 +130,7 @@ fn examine(name: &str, f: &mut dyn Source, len: u64, around: &Around) -> Option<
     };
     match b.as_slice() {
         [0x7F, b'E', b'L', b'F', ..] => return elf(&b, f, len, around),
-        [b'M', b'Z', ..] => return windows(&b, f, &system("Windows")),
+        [b'M', b'Z', ..] => return windows(&b, f),
         [b'#', b'!', ..] if !matches!(ext.as_str(), "txt" | "md") => return script(&b, around.there),
         [0xCF | 0xCE, 0xFA, 0xED, 0xFE, ..] => return no("Mac program", &system("the Mac")),
         // Java's files begin the same way, but have a larger number there
@@ -126,14 +153,17 @@ fn examine(name: &str, f: &mut dyn Source, len: u64, around: &Around) -> Option<
         "py" | "pyw" if text => reads("Python"),
         "pl" if text => reads("Perl"),
         "rb" if text => reads("Ruby"),
-        "bat" | "cmd" | "ps1" | "vbs" if text || b.starts_with(&[0xFF, 0xFE]) => {
-            let mut p = no("Windows script", "It is a list of commands for Windows, and most of them do not exist here. You can read it in Notepad.")?;
+        "bat" | "cmd" if text => Some(Program { kind: "Windows script".into(), facts: vec![], text: true, answer: Answer::Yes(Run::Windows(Kind { file: Form::Program, net: false, console: true })) }),
+        "ps1" | "vbs" if text || b.starts_with(&[0xFF, 0xFE]) => {
+            let mut p = no("Windows script", "It is a list of commands for a part of Windows that does not exist here. You can read it in Notepad.")?;
             p.text = true;
             Some(p)
         }
         "flatpakref" => no("Flatpak package", &package("Flatpak")),
-        "msi" if b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) => no("Windows installer", &system("Windows")),
-        "msix" | "appx" | "msixbundle" | "appxbundle" if zip => no("Windows app", &system("Windows")),
+        "msi" if b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) => windows_one("Windows installer", Form::Installer, false),
+        "msix" | "appx" | "msixbundle" | "appxbundle" if zip => {
+            no("app from Microsoft's store", "Only Windows itself can add such an app. If its maker also offers it as an “.exe” or “.msi” file, that one can probably run here.")
+        }
         "apk" | "apkm" | "xapk" if zip => no("Android app", &system("Android")),
         "jar" if zip => no("Java program", "Java programs need Java to run them, and Candor does not have it."),
         "snap" if b.starts_with(b"hsqs") => no("Snap package", &package("Snap")),
@@ -423,10 +453,14 @@ impl Elf {
 
 /// Where in an AppImage its contents begin: right after the program that is
 /// at its front.
+/// Wine has nothing at its front.
 pub fn image_at(f: &mut (impl Read + Seek + ?Sized)) -> Option<u64> {
     let mut b = [0; 64];
     f.seek(SeekFrom::Start(0)).ok()?;
     f.read_exact(&mut b).ok()?;
+    if b.starts_with(b"hsqs") {
+        return Some(0);
+    }
     let at = if b[4] == 2 { num(&b, 40, 8).checked_add(num(&b, 58, 2) * num(&b, 60, 2)) } else { Some(num(&b, 32, 4) + num(&b, 46, 2) * num(&b, 48, 2)) }?;
     f.seek(SeekFrom::Start(at)).ok()?;
     let mut m = [0; 4];
@@ -475,32 +509,62 @@ fn script(b: &[u8], there: &dyn Fn(&str) -> bool) -> Option<Program> {
 
 // ---- Windows ----
 
-fn windows(b: &[u8], f: &mut dyn Source, why: &str) -> Option<Program> {
+/// Something that Wine runs.
+pub fn for_windows(path: &Path) -> bool {
+    ["exe", "msi", "lnk", "bat", "cmd"].contains(&extension(&path.to_string_lossy()).as_str())
+}
+
+pub fn needs_net(path: &Path) -> bool {
+    matches!(identify(path), Some(Program { answer: Answer::Yes(Run::Windows(Kind { net: true, .. })), .. }))
+}
+
+fn windows_one(kind: &str, file: Form, net: bool) -> Option<Program> {
+    Some(Program { kind: kind.into(), facts: vec![], text: false, answer: Answer::Yes(Run::Windows(Kind { file, net, console: false })) })
+}
+
+fn windows(b: &[u8], f: &mut dyn Source) -> Option<Program> {
     let at = num(b, 0x3C, 4);
     let h = part(f, at, 264);
     match h.get(..2) {
         Some(b"PE") => {}
-        Some(b"NE" | b"LE" | b"LX") => return no("program for old Windows", why),
-        _ => return no("DOS program", &why.replace("Windows", "DOS")),
+        Some(b"NE") if num(&h, 0x36, 1) != 1 => {
+            // a flag says that it is not a program, but something for others
+            return if num(&h, 0x0C, 2) & 0x8000 != 0 { part_of_windows() } else { windows_one("program for Windows from before 1995", Form::Program, false) };
+        }
+        Some(b"NE" | b"LX") => return no("program for OS/2", "It was made for a system that nobody has made since 2001. Candor cannot run it."),
+        Some(b"LE") => return part_of_windows(),
+        _ => return no("DOS program", "It was made for DOS, which came before Windows. For games there is DOSBox, which may be had as an AppImage, and runs most of them."),
     }
     let machine = num(&h, 4, 2);
     let (sections, flags, optional) = (num(&h, 6, 2), num(&h, 22, 2), num(&h, 20, 2));
-    let part_of = no("part of a Windows program", "It is not a program, but a part that Windows programs use. There is nothing in it to start.");
-    match num(&h, 24 + 68, 2) {
+    let kind = num(&h, 24 + 68, 2);
+    match kind {
         10..=13 => return no("program for the PC's firmware", "It runs before any system is started, not inside one."),
-        1 => return part_of, // a driver
-        _ if flags & 0x2000 != 0 => return part_of,
+        1 => return part_of_windows(), // a driver
+        _ if flags & 0x2000 != 0 => return part_of_windows(),
         _ => {}
     }
     let bits = match machine {
-        0x14C => ", 32-bit",
-        0x8664 => ", 64-bit",
-        0xAA64 | 0x1C0 | 0x1C4 => " for ARM processors",
-        _ => "",
+        0x14C => "Windows program, 32-bit",
+        0x8664 => "Windows program, 64-bit",
+        0xAA64 | 0x1C0 | 0x1C4 => {
+            let who = "It was made for Windows on ARM processors. This PC's processor does not understand a word of it. The version you need is called “x64” or “x86”.";
+            return no("Windows program for other processors", who);
+        }
+        _ => return no("Windows program for other processors", "It was made for a kind of processor that this PC does not have."),
     };
-    let mut p = no(&format!("Windows program{bits}"), why)?;
-    // it may say what it is, in a section called .rsrc
     let table = part(f, at + 24 + optional, 40 * sections.min(96) as usize);
+    // where in the file something is that has this place in memory
+    let find = |rva: u64| {
+        let s = table.chunks_exact(40).find(|s| (num(s, 12, 4)..num(s, 12, 4) + num(s, 16, 4)).contains(&rva))?;
+        Some(rva - num(s, 12, 4) + num(s, 20, 4))
+    };
+    let folders = 24 + if num(&h, 24, 2) == 0x20B { 112 } else { 96 };
+    let folder = |n: usize| if folders + 8 * n + 4 > 24 + optional as usize { 0 } else { num(&h, folders + 8 * n, 4) };
+    // programs for .NET say so in the fifteenth
+    let mut p = windows_one(bits, Form::Program, folder(14) != 0)?;
+    p.answer = Answer::Yes(Run::Windows(Kind { file: Form::Program, net: folder(14) != 0, console: kind == 3 }));
+    // it may say what it is, in a section called .rsrc
     if let Some(s) = table.chunks_exact(40).find(|s| s.starts_with(b".rsrc")) {
         let r = part(f, num(s, 20, 4), num(s, 16, 4).min(8 << 20) as usize);
         let of = |key| version_word(&r, key);
@@ -511,7 +575,40 @@ fn windows(b: &[u8], f: &mut dyn Source, why: &str) -> Option<Program> {
             });
         }
     }
+    // which libraries it asks for, as far as that says something
+    let list = find(folder(1)).filter(|_| folder(1) != 0).map(|at| part(f, at, 20 * 200)).unwrap_or_default();
+    let mut name = |n: u64| find(n).map(|at| part(f, at, 32)).map(|b| b.iter().take_while(|c| **c != 0).map(|c| c.to_ascii_lowercase() as char).collect::<String>()).unwrap_or_default();
+    if list.chunks_exact(20).map(|e| num(e, 12, 4)).take_while(|n| *n != 0).any(|n| name(n) == "d3d12.dll") {
+        p.facts.push("It draws with DirectX 12. Candor has nothing for that yet, only for the versions before, so it may not get far.".into());
+    }
     Some(p)
+}
+
+fn part_of_windows() -> Option<Program> {
+    no("part of a Windows program", "It is not a program, but a part that Windows programs use. There is nothing in it to start.")
+}
+
+/// A shortcut is what it leads to.
+fn shortcut(path: &Path) -> Option<Program> {
+    const KIND: &str = "Windows shortcut";
+    let s = crate::windows::shortcut(&crate::settings::home(), path)?;
+    if !s.leads_to.exists() {
+        return no(KIND, &format!("It only leads to a program, and that is not here: “{}”.", s.leads_to.display()));
+    }
+    if extension(&s.leads_to.to_string_lossy()) == "lnk" {
+        return None;
+    }
+    match identify(&s.leads_to) {
+        Some(Program { answer: Answer::Yes(Run::Windows(k)), mut facts, text, .. }) => {
+            facts.insert(0, format!("It leads to “{}”", s.leads_to.display()));
+            Some(Program { kind: KIND.into(), facts, text, answer: Answer::Yes(Run::Windows(Kind { file: Form::Shortcut, ..k })) })
+        }
+        Some(mut p) => {
+            p.answer = Answer::No(format!("It only leads to “{}”. Open that instead.", s.leads_to.display()));
+            Some(p)
+        }
+        None => no(KIND, &format!("It only leads to “{}”. Open that instead.", s.leads_to.display())),
+    }
 }
 
 /// The text after `key` in a Windows version description.
@@ -554,6 +651,7 @@ pub fn knows_windows(path: &Path, how: &Run) -> Windows {
     match how {
         Run::With(_) => return Windows::No,
         Run::Image | Run::Inside(_) => return Windows::Yes,
+        Run::Windows(k) => return if k.console { Windows::No } else { Windows::Yes },
         Run::Itself => {}
     }
     let shows = |p: &Path| uses(p).iter().any(|l| SHOWING.contains(&l.as_str()));
@@ -622,6 +720,27 @@ pub fn command(path: &Path, run: &Run) -> Vec<String> {
     match run {
         Run::With(w) => w.iter().cloned().chain([file]).collect(),
         Run::Inside(dir) => vec![format!("{dir}/AppRun")],
+        // a shortcut to what is not there any more has not come this far
+        Run::Windows(Kind { file: Form::Shortcut, .. }) => match crate::windows::shortcut(&crate::settings::home(), path) {
+            Some(s) => {
+                let file = if extension(&s.leads_to.to_string_lossy()) == "msi" { Form::Installer } else { Form::Program };
+                let mut v = command(&s.leads_to, &Run::Windows(Kind { file, net: false, console: false }));
+                v.extend(s.words);
+                v
+            }
+            None => vec![file],
+        },
+        Run::Windows(k) => {
+            let wine = crate::windows::program("wine");
+            let words: &[&str] = match (k.file, extension(&file).as_str()) {
+                (Form::Installer, _) => &["msiexec", "/i"],
+                (_, "bat" | "cmd") => &["cmd", "/c"],
+                _ => &[],
+            };
+            // Wine knows a name with slashes by itself, the others do not
+            let file = if words.is_empty() { file } else { crate::windows::to_windows(path) };
+            std::iter::once(wine.as_str()).chain(words.iter().copied()).chain([file.as_str()]).map(String::from).collect()
+        }
         Run::Itself | Run::Image => {
             if let Ok(m) = std::fs::metadata(path) {
                 let mode = m.permissions().mode();
@@ -632,6 +751,15 @@ pub fn command(path: &Path, run: &Run) -> Vec<String> {
             vec![file]
         }
     }
+}
+
+/// The folder that it expects to start in.
+pub fn folder(path: &Path, run: &Run) -> PathBuf {
+    let own = match run {
+        Run::Windows(Kind { file: Form::Shortcut, .. }) => crate::windows::shortcut(&crate::settings::home(), path).and_then(|s| s.folder.or(Some(s.leads_to.parent()?.into()))),
+        _ => None,
+    };
+    own.or(path.parent().map(PathBuf::from)).unwrap_or("/".into())
 }
 
 /// Why the system would not even start it.
@@ -660,6 +788,26 @@ pub fn hint(said: &str) -> Option<String> {
         if l.contains(".so") {
             return Some(format!("{} Shortly before the end it looked for {l}.", lacking(std::slice::from_ref(&l)).0.replace(": the ones listed below", "")));
         }
+    }
+    // Wine says what a Windows program did not find
+    if let Some((_, l)) = said.split_once(":import_dll Library ") {
+        let l = l.split_whitespace().next().unwrap_or("");
+        return Some(match l.to_ascii_lowercase().as_str() {
+            n if n.starts_with("d3d12") => "It draws with DirectX 12, and Candor has nothing for that yet.".into(),
+            n if n.starts_with("vcruntime") || n.starts_with("msvc") || n.starts_with("mfc") => format!("It counts on a part that Microsoft offers for download, called “Visual C++ Redistributable”. That can be installed here too. It asked for {l}."),
+            _ => format!("It needs a part that is not there: {l}. Often that has to lie next to it, and was left behind when it was copied, or it has to be installed first."),
+        });
+    }
+    if let Some(why) = said.lines().find_map(|l| l.split_once("wine: ").filter(|w| w.1.contains(" at address "))).map(|w| w.1) {
+        let why = why.strip_prefix("Unhandled ").unwrap_or(why);
+        let mistake = "That is a mistake in the program, or in Wine, and not something you did.";
+        return Some(if why.starts_with("page fault") {
+            format!("It tried to use memory that does not belong to it. {mistake}")
+        } else if let Some(f) = why.strip_prefix("Unimplemented function ") {
+            format!("It uses something that Windows has and Wine does not yet: {}.", f.split(" called").next().unwrap_or(f))
+        } else {
+            format!("It ended with “{}”. {mistake}", why.split(" at address").next().unwrap_or(""))
+        });
     }
     let said = said.to_lowercase();
     let display = ["cannot open display", "could not open display", "can't open display", "could not connect to display", "no display", "missing x server", "no x11 display", "x11 display variable"];
@@ -853,6 +1001,12 @@ mod tests {
         let h = hint("implib-gen: libvulkan.so.1: failed to load library 'libvulkan.so.1' via dlopen: libvulkan.so.1: cannot open shared object file: No such file or directory\nIt: Assertion `0' failed.").unwrap();
         assert!(h.contains("Vulkan") && h.ends_with("it looked for libvulkan.so.1."), "{h}");
         assert_eq!(hint(&format!("cannot load libvulkan.so.1: cannot open shared object file\n{}", "it goes on without. ".repeat(30))), None);
+        let h = hint("0024:err:module:import_dll Library FOX.dll (which is needed by L\"Z:\\\\x.exe\") not found\n0024:err:x").unwrap();
+        assert!(h.contains("not there: FOX.dll."), "{h}");
+        let h = hint("wine: Unhandled page fault on read access to 0000000000000000 at address 0000000140001480 (thread 00d4), starting debugger...\n00f4:err:x").unwrap();
+assert!(h.contains("memory that does not belong"), "{h}");
+        assert!(hint("wine: Unimplemented function a.dll.b called at address 0014 (thread 1)").unwrap().ends_with("yet: a.dll.b."));
+        assert!(hint("wine: Unhandled division by zero at address 0014 (thread 1), starting").unwrap().contains("“division by zero”"));
         assert_eq!(hint("all is well"), None);
     }
 
@@ -878,7 +1032,9 @@ mod tests {
         assert!(matches!(run("#!/bin/sh\r\necho\r\n"), Answer::No(w) if w.contains("Windows")));
         assert_eq!(look("x.sh", b"echo hi\n").unwrap().answer, Answer::Yes(sh(&[])));
         assert!(look("x.py", b"print('hi')\n").unwrap().text);
-        assert!(look("x.bat", b"@echo off\r\n").unwrap().text);
+        let p = look("x.bat", b"@echo off\r\n").unwrap();
+        assert!(p.text && matches!(p.answer, Answer::Yes(Run::Windows(_))));
+        assert!(matches!(look("x.ps1", b"Write-Host hi\r\n").unwrap().answer, Answer::No(_)));
         assert_eq!(look("notes.txt", b"#!/bin/sh is how a script begins\n"), None);
     }
 
@@ -902,8 +1058,27 @@ mod tests {
         b[600..600 + words.len()].copy_from_slice(&words);
         let p = look("no-ending", &b).unwrap();
         assert_eq!((p.kind.as_str(), p.facts[0].as_str()), ("Windows program, 64-bit", "It calls itself “Mail & More”, by Sam"));
+        let runs = |net| Answer::Yes(Run::Windows(Kind { file: Form::Program, net, console: net }));
+        assert_eq!(p.answer, runs(false));
+        // one for a black window, for .NET, that asks for a library
+        put(&mut b, 24 + 128 + 68, 3, 2);
+        put(&mut b, 24 + 128, 0x20B, 2);
+        put(&mut b, 24 + 128 + 112 + 14 * 8, 1, 4);
+        put(&mut b, 24 + 128 + 112 + 8, 0x1000 + 300, 4);
+        put(&mut b, s + 12, 0x1000, 4);
+        put(&mut b, 900 + 12, 0x1000 + 350, 4);
+        b[950..960].copy_from_slice(b"D3D12.dll\0");
+        let p = look("x.exe", &b).unwrap();
+        assert_eq!(p.answer, runs(true));
+        assert!(p.facts[1].contains("DirectX 12"));
         put(&mut b, 150, 0x2000, 2);
         assert_eq!(look("x.dll", &b).unwrap().kind, "part of a Windows program");
+
+        let mut b = [b"MZ".to_vec(), vec![0; 58], vec![64, 0, 0, 0], b"NE".to_vec(), vec![0; 200]].concat();
+        assert_eq!(look("x.exe", &b).unwrap().answer, runs(false));
+        b[64 + 0x36] = 1;
+        assert_eq!(look("x.exe", &b).unwrap().kind, "program for OS/2");
+        assert!(matches!(look("x.msi", &[0xD0, 0xCF, 0x11, 0xE0]).unwrap().answer, Answer::Yes(_)));
 
         assert!(why_not(look("x.deb", b"!<arch>\ndebian-binary   ")).contains("package"));
         assert_eq!(look("X.APK", b"PK\x03\x04").unwrap().kind, "Android app");

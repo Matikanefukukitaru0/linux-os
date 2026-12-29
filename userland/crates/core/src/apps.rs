@@ -16,6 +16,7 @@ pub struct AppInfo {
 pub const APPS: &[AppInfo] = &[
     AppInfo { id: "files", name: "Files", about: "Your folders, disks and USB sticks", icon: "folder", color: 0xE0A02B, words: "explorer this pc computer documents downloads browse" },
     AppInfo { id: "browser", name: "Get Firefox", about: "A web browser, straight from the people who make it", icon: "globe", color: 0x3559C7, words: "internet web browser online website google chrome edge explorer www http" },
+    AppInfo { id: "windows", name: "Windows programs", about: "What it takes to run them, and what is installed", icon: "app-window", color: 0x2B6CB8, words: "wine exe msi install uninstall remove programs features add microsoft setup" },
     AppInfo { id: "notepad", name: "Notepad", about: "Write things down. It keeps drafts by itself", icon: "notebook-pen", color: 0x2F7FC1, words: "text editor write note word" },
     AppInfo { id: "pictures", name: "Pictures", about: "Look at photos and images", icon: "image", color: 0x8A5BC7, words: "photo image viewer png jpg" },
     AppInfo { id: "music", name: "Music", about: "Play songs and recordings", icon: "music", color: 0xC2487B, words: "sound audio song player media mp3 flac wav listen" },
@@ -33,8 +34,11 @@ pub const APPS: &[AppInfo] = &[
 /// nothing to show without a file.
 const PROGRAM: AppInfo = AppInfo { id: "program", name: "Program", about: "", icon: "app-window", color: 0x2B8A9E, words: "" };
 
+/// What all Windows programs share while they run. It has no window.
+const WINE: AppInfo = AppInfo { id: "wine", name: "Windows support", about: "", icon: "app-window", color: 0x2B6CB8, words: "" };
+
 pub fn find(id: &str) -> Option<&'static AppInfo> {
-    APPS.iter().chain([&PROGRAM]).find(|a| a.id == id)
+    APPS.iter().chain([&PROGRAM, &WINE]).find(|a| a.id == id)
 }
 
 /// The app that opens a file, judged by what is in it, then by its name.

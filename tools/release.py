@@ -9,6 +9,10 @@
                                                 ssh-keygen -Y sign -f KEY -n candor-update candor.txt
   release.py seal FOLDER updates.json           makes FOLDER/candor.update out of candor.txt and
                                                 candor.txt.sig, if PCs will believe that signature
+  release.py windows IMAGE NAME CHANGES.md windows.json
+                                                writes down what windows.img is and that it comes
+                                                with the newest version, unless it is the same as before
+  release.py check IMAGE windows.json           whether that is this windows.img
 
 It never needs the secret half of the key.
 """
@@ -25,6 +29,7 @@ import tempfile
 BLOCK = 4096
 HEAD = b"candor-update 1"
 PURPOSE = b"candor-update"
+WINDOWS = "https://github.com/matikanefukukitaru0/linux-os/releases/download/v{version}/windows.img"
 
 
 def version(path):
@@ -117,6 +122,22 @@ def seal(folder, source):
         f.write(HEAD + b" " + signature.hex().encode() + b"\n" + body)
 
 
+def windows(image, name, changes, path):
+    new = about(image)[0]
+    old = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+    if old.get("sha256") != new["sha256"]:
+        old = {"name": name, "size": new["size"], "sha256": new["sha256"], "from": WINDOWS.format(version=version(changes)["name"])}
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(old, indent=2) + "\n")
+    print(f"{path}: {old['name']} from {old['from']}")
+
+
+def check(image, path):
+    new, written = about(image)[0], json.load(open(path, encoding="utf-8"))
+    if (new["size"], new["sha256"]) != (written["size"], written["sha256"]):
+        sys.exit(f"{image} is not what {path} says. Run “./build.sh image iso” after “./build.sh windows”.")
+
+
 def right(key, data, signature):
     with tempfile.TemporaryDirectory() as d:
         for name, what in (("key", bytes.fromhex("302a300506032b6570032100") + key), ("data", data), ("sig", signature)):
@@ -137,6 +158,10 @@ def main():
             make(folder, version_file, files)
         case ["seal", folder, source]:
             seal(folder, source)
+        case ["windows", image, name, changes, path]:
+            windows(image, name, changes, path)
+        case ["check", image, path]:
+            check(image, path)
         case _:
             sys.exit(__doc__)
 

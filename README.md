@@ -189,7 +189,28 @@ reason, down to the part that is missing, and which version of it to look for in
 
 In a terminal, `what FILE` says the same.
 
-Try the four above safely with **Troublemaker**, an app in the Start menu that
+### And programs for Windows
+
+Open an `.exe` or `.msi` file, and it runs. What makes that possible is [Wine](https://www.winehq.org), and usually that means to
+install it, to wonder about "prefixes", and to read a wall of text if something fails. Here it takes one click, the first time you open
+such a file. A PC that never sees one carries nothing for it.
+
+![7-Zip and PuTTY for Windows on Candor](docs/windows.png)
+
+- Installers work as they do on Windows. What they install is in the Start menu, with its own picture, and "Windows programs"
+  there lists all of it and removes it again.
+- **You are told what is the matter.** "It needs a part that is not there: UnityPlayer.dll", or "It tried to use memory that does not belong to
+  it", rather than a page of addresses. What cannot run here at all, such as drivers and programs for DOS, says so before it starts.
+- Programs for Windows 3.1 run too, which 64-bit Windows itself gave up long ago.
+- Games that use DirectX up to 11 draw with the graphics chip, where Candor has a driver for it.
+- They see your files. Their C: drive is a folder, *Home > Programs > Windows*, and Documents, Pictures and Downloads are your own.
+- Candor keeps them no further away from your files than any other app, and there are far more harmful programs for Windows than for Linux.
+  So it asks before the first run, and it is right to be picky.
+
+Tried so far: 7-Zip, PuTTY and a program made with .NET. Many more are known to work with Wine, which has
+[a list of its own](https://appdb.winehq.org), and some never will: what checks your PC for cheats, or brings a driver of its own.
+
+Try the four at the top safely with **Troublemaker**, an app in the Start menu that
 misbehaves on purpose.
 
 ## Try it
@@ -227,6 +248,12 @@ Ubuntu 24.04; elsewhere, put the number that your system's `clang` has.
 
 ```bash
 rustup target add x86_64-unknown-linux-musl
+```
+
+Wine is a file of its own, `out/windows.img`, and only `./build.sh windows` builds it. That takes these as well:
+
+```bash
+sudo apt install clang-20 lld-20 llvm-20 squashfs-tools
 ```
 
 ```bash
@@ -274,8 +301,17 @@ Put the `candor.txt.sig` that this makes next to it. The last step checks it:
 ./build.sh seal
 ```
 
+Most of what is in Candor comes with a licence that asks to hand out its source code along with it. This puts all of it into one file, next to the rest:
+
+```bash
+./build.sh sources
+```
+
 `out/release` then holds everything that belongs on the internet. On GitHub, that is a release with the tag `v` and the number, for example `v0.3`.
 The repository has to be public, because PCs fetch from it without an account.
+
+Wine only comes with a version if `out/windows.img` has changed. `./build.sh windows` writes its checksum and its address into `image/windows.json`, so do that
+before the image. `release` then puts `windows.img` next to the rest, and it belongs on the internet too.
 
 ## What it cannot do
 
@@ -290,7 +326,9 @@ This is a first version, and it would be odd for it to hide its limits.
 - **Programs from elsewhere.** It runs Linux programs for 64-bit PCs, AppImages, scripts for
   the shell and Bash, and 32-bit programs that bring everything with them. Programs that only know X11 can do
   without two things here: icons next to the clock, and dragging something from one program into another.
-  Windows programs (.exe), packages (.deb, .rpm) and Python do not run either.
+  Packages (.deb, .rpm) and Python do not run either.
+- **Programs for Windows.** What Wine cannot do, Candor cannot: DirectX 12, drivers, most guards against cheating, and programs from the Microsoft
+  Store. Films inside of games often stay black.
   Files cannot unpack `.7z`, `.rar` and files with a password yet. Emoji show up as little boxes.
 - **Wi-Fi** is there for most cards from Intel, Qualcomm Atheros, Realtek, MediaTek and
   Ralink and some from Broadcom and Marvell, but has only been tested with simulated radios so far. Not

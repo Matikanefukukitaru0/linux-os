@@ -259,6 +259,12 @@ impl Win {
         rect(self.r.x, self.r.y - t, self.r.w, self.r.h + t)
     }
 
+    /// How many buttons its title has: all three, or only the one that closes it
+    /// if there would be no room left for the title itself.
+    pub fn buttons(&self) -> i32 {
+        if self.r.w < 38 + 3 * 46 + 40 { 1 } else { 3 }
+    }
+
     pub fn name(&self) -> &str {
         match apps::find(&self.app_id) {
             // a program from elsewhere has a name of its own
@@ -1361,8 +1367,8 @@ impl Desktop {
                 let b = (f.right() - x) / 46;
                 return Target::Frame(w.id, match b {
                     0 => Part::Close,
-                    1 => Part::Max,
-                    2 => Part::Min,
+                    1 if w.buttons() > 1 => Part::Max,
+                    2 if w.buttons() > 1 => Part::Min,
                     _ => Part::Title,
                 });
             }
@@ -2184,6 +2190,7 @@ impl Desktop {
                 let asking = |s: &State| crate::sounds::waiting(&s.sound).map(|l| l.key.clone()).collect::<Vec<_>>();
                 let question = asking(&self.state) != asking(&s);
                 let trying = self.state.trying != s.trying;
+                let others = self.state.apps.len() != s.apps.len();
                 self.data.net.news(&self.state.wifi, &s.wifi);
                 let asked = self.data.devices.news(&self.state.bluetooth, &s.bluetooth);
                 self.state = *s;
@@ -2200,6 +2207,9 @@ impl Desktop {
                 }
                 if trying {
                     self.read_desktop_folder(); // "Install Candor" comes or goes
+                }
+                if others && candor_core::windows::here() {
+                    self.read_installed(); // it may have been an installer
                 }
                 self.repoint();
             }
